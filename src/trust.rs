@@ -34,24 +34,29 @@ struct Remembered {
 pub struct TrustStore {
     remembered: Remembered,
     session: BTreeMap<PathBuf, Trust>,
+    /// Where remembered answers live. `None` keeps them in memory, which is what
+    /// a test wants and what a machine with no config directory falls back to.
+    path: Option<PathBuf>,
 }
 
 impl TrustStore {
     /// Reads the remembered answers. A missing or unreadable file means nothing
     /// has been remembered yet, which is not an error.
     pub fn load() -> Self {
-        let remembered = Self::path()
+        Self::at(Config::dir().ok().map(|dir| dir.join("trust.toml")))
+    }
+
+    fn at(path: Option<PathBuf>) -> Self {
+        let remembered = path
+            .as_ref()
             .and_then(|path| fs::read_to_string(path).ok())
             .and_then(|text| toml::from_str(&text).ok())
             .unwrap_or_default();
         Self {
             remembered,
             session: BTreeMap::new(),
+            path,
         }
-    }
-
-    fn path() -> Option<PathBuf> {
-        Config::dir().ok().map(|dir| dir.join("trust.toml"))
     }
 
     /// The answer that applies to `cwd`, if the user has given one. A session
@@ -80,14 +85,8 @@ impl TrustStore {
         // An answer replaces its opposite rather than joining it, so a directory
         // can never be remembered as both.
         let (add, remove) = match trust {
-            Trust::Trusted => (
-                &mut self.remembered.trusted,
-                &mut self.remembered.untrusted,
-            ),
-            Trust::Untrusted => (
-                &mut self.remembered.untrusted,
-                &mut self.remembered.trusted,
-            ),
+            Trust::Trusted => (&mut self.remembered.trusted, &mut self.remembered.untrusted),
+            Trust::Untrusted => (&mut self.remembered.untrusted, &mut self.remembered.trusted),
         };
         add.insert(cwd.to_path_buf());
         remove.remove(cwd);
@@ -95,13 +94,13 @@ impl TrustStore {
     }
 
     fn save(&self) -> Result<()> {
-        let Some(path) = Self::path() else {
+        let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, toml::to_string_pretty(&self.remembered)?)?;
+        fs::write(path, toml::to_string_pretty(&self.remembered)?)?;
         Ok(())
     }
 }
@@ -131,18 +130,40 @@ mod tests {
         assert!(store.remembered.trusted.is_empty());
     }
 
+    /// "Don't ask again" has to survive the process, which is the whole point of
+    /// the checkbox.
+    #[test]
+    fn a_remembered_answer_outlives_the_session_that_gave_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trust.toml");
+
+        let mut store = TrustStore::at(Some(file.clone()));
+        store
+            .record(Path::new("/work"), Trust::Trusted, true)
+            .unwrap();
+
+        let reloaded = TrustStore::at(Some(file));
+        assert_eq!(reloaded.decision(Path::new("/work")), Some(Trust::Trusted));
+    }
+
+    /// Changing a remembered answer must not leave the directory in both lists,
+    /// where the read order would decide what the user gets.
     #[test]
     fn a_remembered_answer_replaces_its_opposite() {
-        let mut store = store();
-        store.remembered.untrusted.insert("/work".into());
-        store.session.insert("/work".into(), Trust::Untrusted);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trust.toml");
 
-        store.session.clear();
-        store.remembered.trusted.insert("/work".into());
-        store.remembered.untrusted.remove(Path::new("/work"));
+        let mut store = TrustStore::at(Some(file.clone()));
+        store
+            .record(Path::new("/work"), Trust::Untrusted, true)
+            .unwrap();
+        store
+            .record(Path::new("/work"), Trust::Trusted, true)
+            .unwrap();
 
-        assert_eq!(store.decision(Path::new("/work")), Some(Trust::Trusted));
-        assert!(store.remembered.untrusted.is_empty());
+        let reloaded = TrustStore::at(Some(file));
+        assert_eq!(reloaded.decision(Path::new("/work")), Some(Trust::Trusted));
+        assert!(reloaded.remembered.untrusted.is_empty());
     }
 
     #[test]

@@ -464,10 +464,19 @@ mod tests {
             (ProviderId::Mistral, "--trust"),
         ] {
             let untrusted = args(provider, RunRequest::new("hi", Path::new(".")));
-            assert!(!untrusted.contains(&flag.to_owned()), "{provider} waived a guard unasked");
+            assert!(
+                !untrusted.contains(&flag.to_owned()),
+                "{provider} waived a guard unasked"
+            );
 
-            let trusted = args(provider, RunRequest::new("hi", Path::new(".")).trusted(true));
-            assert!(trusted.contains(&flag.to_owned()), "{provider} ignored the user's trust");
+            let trusted = args(
+                provider,
+                RunRequest::new("hi", Path::new(".")).trusted(true),
+            );
+            assert!(
+                trusted.contains(&flag.to_owned()),
+                "{provider} ignored the user's trust"
+            );
         }
     }
 
@@ -475,7 +484,10 @@ mod tests {
     #[test]
     fn trust_adds_no_flag_to_a_provider_without_a_guard() {
         for provider in [ProviderId::Claude, ProviderId::Gemini] {
-            let trusted = args(provider, RunRequest::new("hi", Path::new(".")).trusted(true));
+            let trusted = args(
+                provider,
+                RunRequest::new("hi", Path::new(".")).trusted(true),
+            );
             assert_eq!(trusted, vec!["--json", "hi"]);
         }
     }

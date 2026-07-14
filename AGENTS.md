@@ -80,14 +80,16 @@ Treat provider output as an evolving external protocol:
 - Keep raw events available behind `/details`, not in the normal conversation.
 - Preserve stderr and exit status sufficiently for useful error messages. A provider explains a refusal on stderr and produces no answer, so a failure message built only from the answer stream is empty exactly when the reason is needed. Failures use `AgentOutput::failure_text`, which includes stderr; `display_text` hides it and is for answers.
 - Ensure cancellation terminates child processes and restores the terminal.
-- Pass model selection at the provider boundary. Standard CLIs use their model argument; Vibe currently uses `VIBE_ACTIVE_MODEL`.
+- Pass model selection at the provider boundary. Standard CLIs use their model argument; Vibe currently uses `VIBE_ACTIVE_MODEL`, which it resolves against the `alias` field of the `[[models]]` entries in its own `~/.vibe/config.toml` and rejects outright otherwise ("Active model not found in configuration"). A Mistral catalog id is one of those aliases, not a Mistral API model name.
 - Never silently fall back from a user-locked exact model. Report the provider error clearly.
 
 A provider's own safety guard is not Ducky's to waive:
 
-- A refusal Ducky can predict belongs in `src/preflight.rs`, checked before a session is created or a request is spent. Codex declines a directory git does not track, because its `workspace-write` edits could not be undone there.
-- Present a predicted refusal as a decision, not as a failed request: state what will happen, why, and the ways out. Never bypass another tool's guard on the user's behalf, and never quietly.
-- A waiver is explicit, session-scoped, and never persisted. `/trust` sets it; nothing writes it to disk. A guard the user waived should expire with the session that waived it.
+- Anything Ducky can predict a provider will do to an unvouched-for directory belongs in `src/preflight.rs`, checked before a session is created or a request is spent. Codex refuses a directory git does not track (`TrustNeed::Refuses`), because its `workspace-write` edits could not be undone there. Vibe runs but drops the project's `AGENTS.md` (`TrustNeed::Degrades`). State the consequence each provider actually has; do not flatten them into one warning.
+- Put it to the user as a question, not a failed request: what will happen, why, and what they are agreeing to. Never bypass another tool's guard on the user's behalf, and never quietly. The prompt that raised the question rides on it, so answering resends the turn instead of making the user retype it.
+- An answer applies to the session. It reaches `~/.config/ducky/trust.toml` only when the user ticks "don't ask again": "yes, just this once" must never become "yes, forever". This is the split Vibe draws between `trusted_folders.toml` and `--trust`.
+- Trust is Ducky's own and is only ever passed outward, per invocation — `--skip-git-repo-check` to Codex, `--trust` to Vibe. Never write to a provider's trust file. Read one only to avoid asking a question that provider has already had answered.
+- Default the dialog's focus to "No" and the checkbox to off. A safety question must not be answerable by a reflex Enter.
 
 Quota data must remain honest:
 

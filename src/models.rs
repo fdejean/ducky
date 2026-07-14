@@ -186,7 +186,12 @@ impl ModelCatalog {
             // own `[[models]]` config, and rejects anything else outright with
             // "Active model not found in configuration". These are aliases, not
             // Mistral's API model names.
-            suggested(Mistral, "mistral-medium-3.5", "Mistral Medium 3.5", Balanced),
+            suggested(
+                Mistral,
+                "mistral-medium-3.5",
+                "Mistral Medium 3.5",
+                Balanced,
+            ),
             suggested(Mistral, "devstral-small", "Devstral Small", Fast),
         ] {
             catalog.upsert(spec);

@@ -7,11 +7,12 @@ use crate::{
     native_session::{NativeExitStatus, PreparedNativeSession},
     native_usage,
     orchestrator::{ChatProgress, ChatResult, NativeSessionSpec, ResumeTarget},
-    preflight::{Blocker, is_version_controlled},
+    preflight::{self, TrustRequest, is_version_controlled},
     quota::{ProviderMetadata, QuotaWindow, extract as extract_quota},
     resume::{PickerAction, ResumePicker},
     routing_policy::{ProviderPolicy, RoutingStrategy, UnknownQuota},
     run_event::{RunEvent, ToolOutcome},
+    trust::Trust,
     usage::{self, UsageSummary},
 };
 use anyhow::Result;
@@ -294,10 +295,33 @@ impl ScrollState {
     }
 }
 
+/// The "do you trust this directory?" question, waiting on an answer.
+///
+/// It holds the prompt that raised it, so answering resends that prompt rather
+/// than making the user retype it. Nothing was spent to get here.
+struct TrustDialog {
+    request: TrustRequest,
+    /// The "don't ask again" checkbox. Off by default: remembering an answer to
+    /// a safety question is the deliberate choice, not the accident.
+    remember: bool,
+    /// Which button is focused. Starts on "No", so a stray Enter cannot trust a
+    /// directory by accident.
+    trust: bool,
+    pending: Option<PendingPrompt>,
+}
+
+/// The prompt a trust question interrupted, ready to be resent once answered.
+struct PendingPrompt {
+    prompt: String,
+    title: String,
+    effort: String,
+}
+
 struct App<'a> {
     orchestrator: &'a Orchestrator,
     catalog: ModelCatalog,
     cwd: PathBuf,
+    trust_dialog: Option<TrustDialog>,
     entries: Vec<Entry>,
     input: String,
     cursor: usize,
@@ -369,6 +393,7 @@ impl<'a> App<'a> {
             gemini_resume_probe: None,
             gemini_resume_supported: None,
             resume_picker: None,
+            trust_dialog: None,
             history_scan: None,
             resume_target: None,
             active_run: None,
@@ -428,6 +453,12 @@ impl<'a> App<'a> {
         }
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
             self.quit = true;
+            return Ok(());
+        }
+        // The trust question is modal, and outranks even the picker: it is a
+        // safety decision, and nothing else may run until it is answered.
+        if self.trust_dialog.is_some() {
+            self.trust_key(key, terminal).await?;
             return Ok(());
         }
         // The picker is modal: it owns every key, including the characters that
@@ -530,33 +561,50 @@ impl<'a> App<'a> {
         } else {
             self.context_prompt(&input)
         };
+        let effort = self.effort_label();
+        self.send(
+            PendingPrompt {
+                prompt,
+                title: input,
+                effort,
+            },
+            terminal,
+        )
+        .await
+    }
+
+    /// Runs one turn, and puts a trust question to the user instead if a
+    /// provider needs this directory vouched for first.
+    ///
+    /// The prompt rides along on the question, so answering it sends the turn
+    /// the user already asked for rather than making them retype it.
+    async fn send(&mut self, pending: PendingPrompt, terminal: &mut DefaultTerminal) -> Result<()> {
         self.status = "routing request".into();
         self.activity =
             "Primary: selecting provider/model  ·  Sub-agent: pending task classification".into();
-        let effort = self.effort_label();
-        match self.wait_for_chat(prompt, terminal).await? {
+        match self.wait_for_chat(pending.prompt.clone(), terminal).await? {
             Some(Ok(result)) => {
-                self.finish_chat(result, input, effort);
+                self.finish_chat(result, pending.title, pending.effort);
             }
-            Some(Err(error)) => {
-                // A provider Ducky knew would refuse is not a failed request:
-                // nothing was spent, and the user has a decision to make.
-                match error.downcast_ref::<Blocker>() {
-                    Some(blocker) => {
-                        self.status_card(&blocker.title, blocker.body.clone());
-                        self.activity = format!(
-                            "Primary: {} declined  ·  awaiting your choice",
-                            blocker.provider
-                        );
+            Some(Err(error)) => match error.downcast_ref::<TrustRequest>() {
+                // Not a failure: nothing was spent. Either the user has a
+                // question to answer, or they already answered it and this
+                // provider cannot work here — which is an outcome, not a crash.
+                Some(request) => {
+                    if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+                        self.status_card("Directory not trusted", request.declined());
+                        self.activity = "Primary: idle".into();
                         self.status = "nothing was sent".into();
-                    }
-                    None => {
-                        self.status_card("Request failed", format!("{error:#}"));
-                        self.activity = "Primary: failed  ·  Sub-agents: not started".into();
-                        self.status = "failed".into();
+                    } else {
+                        self.open_trust_dialog(request.clone(), Some(pending));
                     }
                 }
-            }
+                None => {
+                    self.status_card("Request failed", format!("{error:#}"));
+                    self.activity = "Primary: failed  ·  Sub-agents: not started".into();
+                    self.status = "failed".into();
+                }
+            },
             None => {
                 self.status_card("Request cancelled", "The provider process was stopped.");
                 self.activity = "Primary: cancelled  ·  Sub-agents: not started".into();
@@ -565,6 +613,90 @@ impl<'a> App<'a> {
         }
         self.scroll = ScrollState::Follow;
         Ok(())
+    }
+
+    /// The trust question this directory raises, if any provider raises one.
+    ///
+    /// Codex speaks first because it refuses outright, where Vibe only loses
+    /// AGENTS.md — the harder consequence is the one worth stating.
+    fn trust_question(&self) -> Option<TrustRequest> {
+        ProviderId::ALL
+            .into_iter()
+            .find_map(|provider| preflight::request(provider, &self.cwd))
+    }
+
+    fn open_trust_dialog(&mut self, request: TrustRequest, pending: Option<PendingPrompt>) {
+        self.panel = None;
+        self.resume_picker = None;
+        self.activity = format!("Primary: {} · waiting on you", request.provider);
+        self.status = "nothing was sent".into();
+        self.trust_dialog = Some(TrustDialog {
+            request,
+            remember: false,
+            trust: false,
+            pending,
+        });
+    }
+
+    /// The trust dialog owns every key while it is open.
+    ///
+    /// Enter answers with the focused button, which starts on "No": a safety
+    /// question must not be answerable by a reflex Enter.
+    async fn trust_key(&mut self, key: KeyEvent, terminal: &mut DefaultTerminal) -> Result<()> {
+        let Some(dialog) = self.trust_dialog.as_mut() else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                dialog.trust = !dialog.trust;
+            }
+            KeyCode::Char(' ') => dialog.remember = !dialog.remember,
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                dialog.trust = true;
+                self.answer_trust(terminal).await?;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                dialog.trust = false;
+                self.answer_trust(terminal).await?;
+            }
+            KeyCode::Enter => self.answer_trust(terminal).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Records the answer, then resends the prompt the question interrupted.
+    async fn answer_trust(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let Some(dialog) = self.trust_dialog.take() else {
+            return Ok(());
+        };
+        let trust = if dialog.trust {
+            Trust::Trusted
+        } else {
+            Trust::Untrusted
+        };
+        if let Err(error) =
+            self.orchestrator
+                .answer_directory_trust(&self.cwd, trust, dialog.remember)
+        {
+            self.status_card("Could not save your answer", format!("{error:#}"));
+        }
+        if !dialog.trust {
+            self.status_card("Directory not trusted", dialog.request.declined());
+            self.activity = "Primary: idle".into();
+            self.status = "nothing was sent".into();
+            return Ok(());
+        }
+        self.status = if dialog.remember {
+            "directory trusted · remembered".into()
+        } else {
+            "directory trusted for this session".into()
+        };
+        // The user said yes to the question the prompt raised, so send it.
+        match dialog.pending {
+            Some(pending) => self.send(pending, terminal).await,
+            None => Ok(()),
+        }
     }
 
     /// Close out a finished turn.
@@ -821,27 +953,19 @@ impl<'a> App<'a> {
                         .status_card("Model", "Unknown model. Type /model and use Tab to browse."),
                 },
             },
-            "/trust" => {
-                if is_version_controlled(&self.cwd) {
-                    self.status_card(
-                        "Already under version control",
-                        format!(
-                            "git tracks this directory, so every provider runs here normally and an agent's edits stay recoverable.\n\n  {}",
-                            self.cwd.display()
-                        ),
-                    );
-                } else {
-                    self.orchestrator.trust_working_dir();
-                    self.status = "directory trusted for this session".into();
-                    self.status_card(
-                        "Directory trusted for this session",
-                        format!(
-                            "Providers may now edit this directory even though git does not track it:\n\n  {}\n\nNothing an agent changes here can be undone, and Ducky forgets this the moment it exits. Run git init to get the safety net back.",
-                            self.cwd.display()
-                        ),
-                    );
-                }
-            }
+            // Ask the same question the providers raise, so an answer can be
+            // given or revised on purpose rather than only when something is
+            // blocked.
+            "/trust" => match self.trust_question() {
+                Some(request) => self.open_trust_dialog(request, None),
+                None => self.status_card(
+                    "Nothing to trust here",
+                    format!(
+                        "git tracks this directory and every provider already runs here normally, so an agent's edits stay recoverable.\n\n  {}",
+                        self.cwd.display()
+                    ),
+                ),
+            },
             "/agents" => match parts.next() {
                 Some("on") | Some("auto") => {
                     self.subagents = true;
@@ -2000,6 +2124,17 @@ impl<'a> App<'a> {
 
     fn draw(&self, frame: &mut Frame) {
         let area = frame.area();
+        if let Some(dialog) = &self.trust_dialog {
+            let dialog_area = panel_area(area);
+            let above = Rect {
+                height: dialog_area.y.saturating_sub(area.y),
+                ..area
+            };
+            if above.height > 0 {
+                self.draw_transcript(frame, above);
+            }
+            return self.draw_trust_dialog(frame, dialog, dialog_area);
+        }
         if let Some(picker) = &self.resume_picker {
             // The picker replaces the composer half exactly as a panel does, so
             // the tail of the current conversation stays readable above it.
@@ -2225,6 +2360,73 @@ impl<'a> App<'a> {
     fn composer_height(&self, width: u16) -> u16 {
         composer_height(self.input.chars().count(), width)
     }
+    fn draw_trust_dialog(&self, frame: &mut Frame, dialog: &TrustDialog, area: Rect) {
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .title(Span::styled(
+                " Trust this directory? ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let [body, remember, buttons, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        frame.render_widget(
+            Paragraph::new(dialog.request.body())
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(Color::Gray)),
+            body,
+        );
+
+        let checkbox = if dialog.remember { "[x]" } else { "[ ]" };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{checkbox} "),
+                    Style::default().fg(if dialog.remember {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    }),
+                ),
+                Span::styled(
+                    "Don't ask again for this directory",
+                    Style::default().fg(Color::Gray),
+                ),
+            ])),
+            remember,
+        );
+
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                button(" Yes, trust it ", dialog.trust, Color::Yellow),
+                Span::raw("   "),
+                button(" No ", !dialog.trust, Color::Cyan),
+            ])),
+            buttons,
+        );
+
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "←/→ choose · Space toggles · Enter confirms · y/n answers · Esc declines",
+                Style::default().fg(Color::DarkGray),
+            )),
+            footer,
+        );
+    }
+
     fn draw_resume_picker(&self, frame: &mut Frame, picker: &ResumePicker, area: Rect) {
         frame.render_widget(Clear, area);
         if area.width < MINIMUM_PANEL_WIDTH || area.height < MINIMUM_PANEL_HEIGHT {
@@ -2433,22 +2635,29 @@ impl<'a> App<'a> {
                     .unwrap_or_else(|_| "unavailable".into()),
                 Color::Gray,
             ),
-            // Codex declines an untracked directory, so say so here rather than
-            // letting the user discover it as a failed request.
-            if is_version_controlled(&self.cwd) {
-                row("Version control", "git".to_owned(), Color::Gray)
-            } else if self.orchestrator.untrusted_dir_allowed() {
-                row(
+            // Codex declines an untracked directory and Vibe drops AGENTS.md in
+            // one it does not trust, so say so here rather than letting the user
+            // meet it as a failed request.
+            match (
+                is_version_controlled(&self.cwd),
+                self.orchestrator.directory_trust(&self.cwd),
+            ) {
+                (true, _) => row("Version control", "git".to_owned(), Color::Gray),
+                (false, Some(Trust::Trusted)) => row(
                     "Version control",
-                    "none · trusted for this session · agent edits cannot be undone".to_owned(),
+                    "none · you trust this directory · agent edits cannot be undone".to_owned(),
                     Color::Yellow,
-                )
-            } else {
-                row(
+                ),
+                (false, Some(Trust::Untrusted)) => row(
                     "Version control",
-                    "none · Codex will not run here · git init, or /trust".to_owned(),
+                    "none · not trusted · Codex will not run here · /trust".to_owned(),
                     Color::Yellow,
-                )
+                ),
+                (false, None) => row(
+                    "Version control",
+                    "none · Ducky will ask before Codex or Vibe runs · /trust".to_owned(),
+                    Color::Yellow,
+                ),
             },
             Line::raw(""),
             row("Selection", self.selection_label(), Color::Cyan),
@@ -3314,6 +3523,20 @@ fn heading(title: &str) -> Line<'static> {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     )
+}
+
+/// A dialog button. The focused one is filled, so which key Enter presses is
+/// legible at a glance and on a monochrome terminal.
+fn button(label: &str, focused: bool, color: Color) -> Span<'static> {
+    let style = if focused {
+        Style::default()
+            .fg(Color::Black)
+            .bg(color)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    Span::styled(label.to_owned(), style)
 }
 
 /// Label column, wide enough for the longest field on any tab so values line up

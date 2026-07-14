@@ -204,7 +204,6 @@ impl Orchestrator {
         self.routing_state().quota.clone()
     }
 
-
     fn routing_state(&self) -> std::sync::MutexGuard<'_, RoutingState> {
         self.routing
             .lock()
@@ -299,13 +298,14 @@ impl Orchestrator {
         // have to decode afterwards.
         let trust = self.directory_trust(cwd);
         match (preflight::request(decision.lead, cwd), trust) {
-            // Unanswered: put the question to the user and spend nothing.
+            // Unanswered, or refused and this provider cannot work without it.
+            // Either way the request carries the whole question, and the UI knows
+            // from the recorded answer whether to ask it or report the refusal.
             (Some(request), None) => return Err(request.into()),
-            // Refused, and this provider cannot work without it.
             (Some(request), Some(Trust::Untrusted))
                 if request.need == preflight::TrustNeed::Refuses =>
             {
-                bail!("{}", request.declined())
+                return Err(request.into());
             }
             _ => {}
         }
@@ -313,8 +313,7 @@ impl Orchestrator {
         // A reviewer is an enhancement, so one that cannot run here is dropped
         // rather than failing a primary run that is otherwise fine.
         if decision.reviewer.is_some_and(|reviewer| {
-            !trusted
-                && preflight::trust_need(reviewer, cwd) == Some(preflight::TrustNeed::Refuses)
+            !trusted && preflight::trust_need(reviewer, cwd) == Some(preflight::TrustNeed::Refuses)
         }) {
             decision.reviewer = None;
         }

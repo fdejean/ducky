@@ -21,6 +21,7 @@ pub mod routing_policy;
 pub mod run_event;
 pub mod store;
 pub mod transcode;
+pub mod trust;
 #[path = "tui4.rs"]
 pub mod tui;
 #[path = "usage2.rs"]

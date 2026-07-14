@@ -31,7 +31,7 @@ Type `/` to open command completion. Use Up/Down to select and Tab to complete.
 /routing reset      Restore the configured policy
 /agents auto|off    Control adaptive reviewer sub-agents
 /agents             Open the panel on agent activity
-/trust              Let providers edit this directory when git does not track it
+/trust              Answer, or revise, whether you trust this directory
 /resume [provider]  Restore a stored chat from any provider
 /session [provider] Resume a Ducky chat in its provider CLI
 /details            Toggle raw provider events
@@ -58,11 +58,35 @@ Type `/` to open command completion. Use Up/Down to select and Tab to complete.
 
 Status shows the version, working directory, config path, version control, current routing selection, effort, session tokens, and the captured provider chat. Providers shows per-provider health with quota bars. Usage separates this Ducky session, locally observed requests, and provider-reported limits — observed usage is never labeled as subscription quota. Config is a read-only view of the loaded file, split into Routing, Policy, and Providers sections.
 
-## Version control
+## Trusting a directory
 
-Codex will not edit a directory that git does not track, because nothing it changes there could be undone. The other providers have no such requirement.
+Some providers will not work properly in a directory nobody has vouched for. Codex refuses to edit one that git does not track at all, because nothing it changed there could be undone. Vibe runs, but ignores the project's `AGENTS.md`, so the agent silently works without your instructions. Claude and Gemini have no such requirement.
 
-Ducky checks before it spends a request rather than letting Codex exit 1 with an unexplained error. In an untracked directory it declines the run and offers the choice: `git init`, which restores the safety net and is the recommended answer; `/trust`, which waives the guard for this session only and is never persisted; or `/use claude`, which sends the task to a provider without the requirement. Status reports the state of the working directory either way, so the condition is visible before a prompt is ever sent.
+Rather than letting either surface as a failed request, Ducky asks — before it spends anything:
+
+```text
+┌─ Trust this directory? ───────────────────────────────────────┐
+│ Codex will not edit files here at all, because git does not   │
+│ track this directory and nothing it changed could be undone.  │
+│                                                               │
+│   /home/you/project                                           │
+│                                                               │
+│ Trusting lets providers work here normally. Their edits still │
+│ cannot be undone by git, so trust a directory you would not   │
+│ mind an agent changing.                                       │
+│                                                               │
+│ [ ] Don't ask again for this directory                        │
+│                                                               │
+│  Yes, trust it    No                                          │
+│ ←/→ choose · Space toggles · Enter confirms · y/n · Esc       │
+└───────────────────────────────────────────────────────────────┘
+```
+
+Answering sends the prompt the question interrupted; you never retype it. "No" starts focused, so a reflex Enter cannot trust a directory by accident.
+
+An answer applies for the session. It is written to `~/.config/ducky/trust.toml` only if you tick **Don't ask again** — "yes, just this once" never quietly becomes "yes, forever". This is the same split Vibe draws between its own `trusted_folders.toml` and its `--trust` flag. `/trust` asks the question again whenever you want to give or revise an answer, and Status always shows where the working directory stands.
+
+Trust is Ducky's, and it is only ever passed on: a trusted directory sends `--skip-git-repo-check` to Codex and `--trust` to Vibe, each for that invocation only. Ducky never writes to a provider's own trust file.
 
 ## Resizing
 
