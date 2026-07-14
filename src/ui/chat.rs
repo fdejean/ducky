@@ -1,0 +1,575 @@
+//! One turn: sending it, watching it stream, and settling it when it ends.
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RunPhase {
+    Routing,
+    Working {
+        role: RunRole,
+        provider: ProviderId,
+        model: String,
+        reviewer: Option<ProviderId>,
+    },
+}
+
+/// The turn currently in flight: what Ducky is doing, and which agent in the
+/// transcript each provider's narration belongs to.
+pub(super) struct ActiveRun {
+    pub(super) phase: RunPhase,
+    pub(super) started_at: Instant,
+    pub(super) phase_started_at: Instant,
+    /// Where in the transcript the primary's and the reviewer's runs live, so
+    /// their events can be folded in as they arrive.
+    pub(super) primary: Option<usize>,
+    pub(super) reviewer: Option<usize>,
+}
+
+/// The message a trust question interrupted, ready to be resent once answered.
+pub(super) struct PendingPrompt {
+    pub(super) input: String,
+}
+impl<'a> App<'a> {
+    pub(super) async fn submit(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let input = self.input.trim().to_owned();
+        self.input.clear();
+        self.cursor = 0;
+        self.completion = 0;
+        self.composer_focus = ComposerFocus::Input;
+        if input.is_empty() {
+            return Ok(());
+        }
+        if input.starts_with('/') {
+            self.command(&input, terminal).await;
+            return Ok(());
+        }
+        // A new Ducky task supersedes the idle native-session preview. This
+        // keeps background work bounded to a single useful process.
+        self.prepared_session = None;
+        // Sending is asking to watch. Someone who had scrolled up to re-read
+        // something and then typed a new message would otherwise stay pinned
+        // where they were — the turn streams in below the screen, the transcript
+        // sits frozen on old text for the whole run, and it only snaps to the
+        // answer once the turn ends and the scroll resets.
+        self.scroll = ScrollState::Follow;
+        self.entries.push(Entry::User(input.clone()));
+        // The prompt itself is not built here. Whether the lead is resumed or
+        // handed the conversation as text depends on which provider ends up
+        // serving the turn, and that is not known until it is routed — nor
+        // final, if the first one turns out to be out of quota.
+        self.send(PendingPrompt { input }, terminal).await
+    }
+
+    /// Runs one turn, and puts a trust question to the user instead if a
+    /// provider needs this directory vouched for first.
+    ///
+    /// The message rides along on the question, so answering it sends the turn
+    /// the user already asked for rather than making them retype it.
+    pub(super) async fn send(
+        &mut self,
+        pending: PendingPrompt,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
+        self.status = "routing request".into();
+        self.activity =
+            "Primary: selecting provider/model  ·  Sub-agent: pending task classification".into();
+        let first_entry = self.entries.len();
+        match self.wait_for_chat(pending.input.clone(), terminal).await? {
+            Some(Ok(result)) => {
+                self.finish_chat(result, pending.input, first_entry);
+            }
+            Some(Err(error)) => match error.downcast_ref::<TrustRequest>() {
+                // Not a failure: nothing was spent. Either the user has a
+                // question to answer, or they already answered it and this
+                // provider cannot work here — which is an outcome, not a crash.
+                Some(request) => {
+                    if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+                        self.status_card("Directory not trusted", request.declined());
+                        self.activity = "Primary: idle".into();
+                        self.status = "nothing was sent".into();
+                    } else {
+                        self.open_trust_dialog(request.clone(), Some(pending));
+                    }
+                }
+                None => {
+                    self.status_card("Request failed", format!("{error:#}"));
+                    self.activity = "Primary: failed  ·  Sub-agents: not started".into();
+                    self.status = "failed".into();
+                }
+            },
+            None => {
+                self.status_card("Request cancelled", "The provider process was stopped.");
+                self.activity = "Primary: cancelled  ·  Sub-agents: not started".into();
+                self.status = "cancelled".into();
+            }
+        }
+        self.scroll = ScrollState::Follow;
+        Ok(())
+    }
+
+    /// Close out a finished turn.
+    ///
+    /// The transcript already holds everything the agents said — it was folded
+    /// in as it streamed — so nothing is appended here. What is left is the
+    /// bookkeeping that only the completed run can settle: the model the
+    /// provider actually used, its quota, its tokens, and the session id needed
+    /// to resume it.
+    pub(super) fn finish_chat(&mut self, result: ChatResult, input: String, first_entry: usize) {
+        let requested = &result.primary_model.id;
+        let metadata = extract_model_metadata(&result.primary, Some(requested));
+        let actual = metadata.primary.clone().unwrap_or(ModelIdentity {
+            id: requested.clone(),
+            display_name: result.primary_model.display_name.clone(),
+        });
+        self.active_provider = Some(result.decision.lead);
+        self.active_model = Some(actual.clone());
+        self.quota
+            .insert(result.decision.lead, extract_quota(&result.primary));
+        self.orchestrator.update_quota(&self.quota);
+        if let Ok(sample) = usage::capture(&result.primary, Some(&actual.display_name)) {
+            self.session_input_tokens = self
+                .session_input_tokens
+                .saturating_add(sample.input_tokens)
+                .saturating_add(sample.cache_tokens);
+            self.session_output_tokens = self
+                .session_output_tokens
+                .saturating_add(sample.output_tokens);
+        }
+        self.reload_usage();
+        let native_id = extract_session_id(&result.primary);
+        // The provider names the model it really used only once it is running,
+        // and a sub-agent may have been given a different one. Correct the run
+        // now that the whole stream has been seen.
+        self.retitle_run(RunRole::Primary, &actual);
+        self.name_session(RunRole::Primary, native_id);
+
+        if let Some(review) = result.reviewer {
+            let provider = review.provider;
+            let requested = result.reviewer_model.as_ref().map(|m| m.id.as_str());
+            let meta = extract_model_metadata(&review, requested);
+            let model = meta.primary.or_else(|| {
+                result.reviewer_model.map(|m| ModelIdentity {
+                    id: m.id,
+                    display_name: m.display_name,
+                })
+            });
+            let named = model.as_ref().map(|model| model.display_name.clone());
+            if let Ok(sample) = usage::capture(&review, named.as_deref()) {
+                self.session_input_tokens = self
+                    .session_input_tokens
+                    .saturating_add(sample.input_tokens)
+                    .saturating_add(sample.cache_tokens);
+                self.session_output_tokens = self
+                    .session_output_tokens
+                    .saturating_add(sample.output_tokens);
+            }
+            self.reload_usage();
+            self.quota.insert(provider, extract_quota(&review));
+            self.orchestrator.update_quota(&self.quota);
+            self.reviewer_model = model.clone();
+            if let Some(model) = &model {
+                self.retitle_run(RunRole::Reviewer, model);
+            }
+            self.activity = format!(
+                "Primary: {} / {} · done  │  Reviewer: {} / {} · done",
+                result.decision.lead,
+                actual.display_name,
+                provider,
+                model
+                    .map(|m| m.display_name)
+                    .unwrap_or_else(|| "default model".into())
+            );
+        } else {
+            self.reviewer_model = None;
+            self.activity = format!(
+                "Primary: {} / {} · done  │  Reviewer: skipped by policy",
+                result.decision.lead, actual.display_name
+            );
+        }
+        self.status = "request complete".into();
+        self.record_turn(input, first_entry);
+        self.prewarm_session(self.session_selection);
+    }
+
+    /// Moves the turn that just finished out of the screen and into the
+    /// conversation, then writes the conversation down.
+    ///
+    /// The runs are taken from the transcript rather than rebuilt from the
+    /// provider's output: the tree the user watched being drawn — its tools, its
+    /// sub-agents, its tokens — *is* the turn, and a restored conversation should
+    /// show the same one rather than a summary of it.
+    pub(super) fn record_turn(&mut self, input: String, first_entry: usize) {
+        let runs = self.entries[first_entry.min(self.entries.len())..]
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Run(run) => Some((**run).clone()),
+                Entry::User(_) | Entry::Status(_) => None,
+            })
+            .collect::<Vec<_>>();
+        self.conversation.record(Turn::new(input, runs));
+        self.save_conversation();
+        self.session_selection = self
+            .conversation
+            .providers()
+            .iter()
+            .position(|provider| Some(*provider) == self.conversation.last_provider())
+            .unwrap_or_default();
+    }
+
+    /// Persists the conversation. A failure to write is reported once, in the
+    /// transcript, rather than swallowed: a user who thinks a conversation is
+    /// being saved and finds later that it was not has been lied to.
+    pub(super) fn save_conversation(&mut self) {
+        if self.conversation.is_empty() {
+            return;
+        }
+        if let Err(error) = self.orchestrator.save_conversation(&self.conversation) {
+            self.status_card(
+                "Conversation not saved",
+                format!("This conversation cannot be resumed later: {error:#}"),
+            );
+        }
+    }
+
+    /// Records the provider-native session the finished run belongs to, so the
+    /// conversation knows what there is to resume. A provider that never reported
+    /// one leaves it unset, and the conversation is replayed to it next time.
+    pub(super) fn name_session(&mut self, role: RunRole, session_id: Option<String>) {
+        let Some(session_id) = session_id else { return };
+        let entry = self
+            .active_run
+            .as_ref()
+            .and_then(|run| run.entry(role))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .rposition(|entry| matches!(entry, Entry::Run(run) if run.role == role))
+            });
+        if let Some(Entry::Run(run)) = entry.and_then(|entry| self.entries.get_mut(entry)) {
+            run.session_id = Some(session_id);
+        }
+    }
+
+    /// Record the model a finished run actually used, when the provider only
+    /// revealed it in its final report.
+    pub(super) fn retitle_run(&mut self, role: RunRole, model: &ModelIdentity) {
+        let entry = self.active_run.as_ref().and_then(|run| run.entry(role));
+        // `active_run` is cleared before this point on the normal path, so fall
+        // back to the last run of that role in the transcript.
+        let entry = entry.or_else(|| {
+            self.entries
+                .iter()
+                .rposition(|entry| matches!(entry, Entry::Run(run) if run.role == role))
+        });
+        if let Some(Entry::Run(run)) = entry.and_then(|entry| self.entries.get_mut(entry))
+            && run.root.model.is_none()
+        {
+            run.root.model = Some(model.clone());
+        }
+    }
+
+    pub(super) async fn wait_for_chat(
+        &mut self,
+        input: String,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<Option<Result<ChatResult>>> {
+        // The turn runs against the conversation as it stood when it was sent,
+        // and the snapshot also frees `self` to be mutated by the narration
+        // arriving while it runs.
+        let conversation = self.conversation.clone();
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+        let (interaction_tx, interaction_rx) = mpsc::unbounded_channel();
+        self.interaction_responses = Some(interaction_tx);
+        let request = self.orchestrator.chat(
+            ChatRequest::new(&conversation, &input)
+                .narrated(progress_tx)
+                .interactive(Arc::new(tokio::sync::Mutex::new(interaction_rx))),
+        );
+        tokio::pin!(request);
+        self.active_run = Some(ActiveRun::new());
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                result = &mut request => {
+                    // The turn is over, but its last events may still be in
+                    // flight behind it — including the one that marks each run
+                    // finished. Dropping those would leave the transcript
+                    // spinning forever on an agent that already answered.
+                    // Every sender is gone once the request returns, so this
+                    // drains and ends rather than blocking.
+                    while let Some(progress) = progress_rx.recv().await {
+                        self.progress(progress);
+                    }
+                    self.active_run = None;
+                    self.interaction_dialog = None;
+                    self.interaction_responses = None;
+                    return Ok(Some(result));
+                }
+                Some(progress) = progress_rx.recv() => {
+                    // A busy agent narrates far faster than a terminal can
+                    // usefully repaint, so the queue is drained and drawn once
+                    // rather than redrawn per token.
+                    self.progress(progress);
+                    while let Ok(progress) = progress_rx.try_recv() {
+                        self.progress(progress);
+                    }
+                    terminal.draw(|frame| self.draw(frame))?;
+                }
+                _ = ticker.tick() => {
+                    if self.running_cancel_requested()? {
+                        self.cancel_active_runs();
+                        self.active_run = None;
+                        self.interaction_dialog = None;
+                        self.interaction_responses = None;
+                        return Ok(None);
+                    }
+                    // Redrawn even with nothing new, so spinners and the
+                    // elapsed clocks on running agents keep moving.
+                    terminal.draw(|frame| self.draw(frame))?;
+                }
+            }
+        }
+    }
+
+    /// Fold one thing that happened into the transcript.
+    pub(super) fn progress(&mut self, progress: ChatProgress) {
+        match progress {
+            ChatProgress::Routing => {
+                if let Some(active) = self.active_run.as_mut() {
+                    active.phase(RunPhase::Routing);
+                }
+                self.activity = "Primary: selecting provider/model  ·  Sub-agents: pending".into();
+            }
+            ChatProgress::RunStarting {
+                role,
+                provider,
+                model,
+                reviewer,
+            } => {
+                self.entries.push(Entry::Run(Box::new(AgentRun::new(
+                    role,
+                    provider,
+                    Some(model.clone()),
+                ))));
+                let entry = self.entries.len() - 1;
+                if let Some(active) = self.active_run.as_mut() {
+                    active.track(role, entry);
+                    active.phase(RunPhase::Working {
+                        role,
+                        provider,
+                        model: model.display_name.clone(),
+                        reviewer,
+                    });
+                }
+                if role == RunRole::Primary {
+                    self.active_provider = Some(provider);
+                    self.active_model = Some(model);
+                } else {
+                    self.reviewer_model = Some(model);
+                }
+            }
+            ChatProgress::Event { role, event } => {
+                if let RunEvent::InteractionRequested { request, .. } = &event {
+                    self.open_interaction_dialog(role, request.clone());
+                }
+                let Some(entry) = self.active_run.as_ref().and_then(|run| run.entry(role)) else {
+                    return;
+                };
+                if let Some(Entry::Run(run)) = self.entries.get_mut(entry) {
+                    run.apply(event);
+                }
+            }
+            // The orchestrator knows a run is over whatever its provider did or
+            // did not narrate, which makes this the backstop for a stream that
+            // never says goodbye. A run that already reported its own ending
+            // keeps that ending — including a failure, which this must never
+            // overwrite with success.
+            //
+            // It is a backstop rather than the mechanism: only the run's own
+            // `Finished` carries whether it succeeded, and only it arrives in
+            // order with the rest of the narration. Every transport still has to
+            // send one. This is here because all of them once forgot, and a
+            // transcript that spins forever over finished work is too costly a
+            // way to find that out again.
+            ChatProgress::RunFinished { role } => {
+                self.settle_run(role);
+            }
+            ChatProgress::FailingOver { failover } => {
+                // The abandoned run stays in the transcript exactly as it died.
+                // It is part of what happened, and the card beneath it says why
+                // the answer arrives in another provider's voice.
+                self.entries.push(Entry::Status(format!(
+                    "{} is out of quota, so {} is taking over this conversation.\n{}{}",
+                    provider_title(failover.from),
+                    provider_title(failover.to),
+                    failover.reason,
+                    failover
+                        .resumes_at
+                        .map(|at| format!(
+                            "\n{} should be available again around {}.",
+                            provider_title(failover.from),
+                            at.with_timezone(&chrono::Local).format("%H:%M")
+                        ))
+                        .unwrap_or_default(),
+                )));
+                self.activity = format!(
+                    "Primary: {} out of quota  ·  handing over to {}",
+                    failover.from, failover.to
+                );
+                self.status = format!("switching to {}", failover.to);
+            }
+            ChatProgress::ReviewerSkipped => {
+                self.reviewer_model = None;
+            }
+        }
+    }
+
+    /// Marks a run done if it never said so itself. A run that already reported
+    /// its own outcome — success or failure — is left exactly as it reported it.
+    pub(super) fn settle_run(&mut self, role: RunRole) {
+        let entry = self.active_run.as_ref().and_then(|run| run.entry(role));
+        if let Some(Entry::Run(run)) = entry.and_then(|entry| self.entries.get_mut(entry))
+            && run.state == State::Running
+        {
+            run.apply(RunEvent::Finished {
+                success: true,
+                exit_code: None,
+            });
+        }
+    }
+
+    /// Esc during a turn abandons it. The provider is killed on drop, so the
+    /// agents it left running must be stopped here or they spin forever.
+    pub(super) fn cancel_active_runs(&mut self) {
+        let entries = self
+            .active_run
+            .as_ref()
+            .map(|run| [run.primary, run.reviewer])
+            .unwrap_or_default();
+        for entry in entries.into_iter().flatten() {
+            if let Some(Entry::Run(run)) = self.entries.get_mut(entry) {
+                run.apply(RunEvent::Finished {
+                    success: false,
+                    exit_code: None,
+                });
+            }
+        }
+    }
+
+    /// This is the only reader of the keyboard between the moment a turn starts
+    /// and the moment it ends, so a dialog raised mid-turn has to be driven from
+    /// here. `App::key` does not run again until the turn is over, and a turn
+    /// blocked on an approval request never gets there on its own.
+    pub(super) fn running_cancel_requested(&mut self) -> Result<bool> {
+        while event::poll(Duration::ZERO)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    match running_key(key, self.interaction_dialog.is_some()) {
+                        RunningKey::Quit => {
+                            self.quit = true;
+                            return Ok(true);
+                        }
+                        RunningKey::Cancel => return Ok(true),
+                        RunningKey::Dialog => self.interaction_key(key),
+                        RunningKey::Ignore => {}
+                    }
+                }
+                // The run loop redraws on every tick, so the new size reaches the
+                // screen without a redraw here.
+                Event::Resize(columns, rows) => self.resize((columns, rows)),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// What a keypress means while a turn is running.
+#[derive(Debug, PartialEq, Eq)]
+enum RunningKey {
+    Quit,
+    Cancel,
+    Dialog,
+    Ignore,
+}
+
+/// Split out from [`App::running_cancel_requested`] so the routing can be tested
+/// without a terminal: the reader around it owns a real crossterm event queue,
+/// which a test cannot feed.
+fn running_key(key: KeyEvent, dialog_open: bool) -> RunningKey {
+    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        return RunningKey::Quit;
+    }
+    if dialog_open {
+        return RunningKey::Dialog;
+    }
+    if key.code == KeyCode::Esc {
+        return RunningKey::Cancel;
+    }
+    RunningKey::Ignore
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// The regression: a turn blocked on an approval is still a running turn, so
+    /// this reader is the only thing holding the keyboard. It used to drop every
+    /// key but Esc and Ctrl+C, which left the dialog on screen and unanswerable.
+    #[test]
+    fn an_open_dialog_gets_the_keys_that_answer_it() {
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+        ] {
+            assert_eq!(running_key(press(code), true), RunningKey::Dialog);
+        }
+    }
+
+    /// Esc is overloaded: it cancels the turn, but only when there is no dialog
+    /// asking a question. With one open it is that question's answer — declining
+    /// the command must not also kill the turn that asked.
+    #[test]
+    fn esc_declines_a_dialog_but_cancels_a_bare_turn() {
+        assert_eq!(running_key(press(KeyCode::Esc), true), RunningKey::Dialog);
+        assert_eq!(running_key(press(KeyCode::Esc), false), RunningKey::Cancel);
+    }
+
+    /// Ctrl+C outranks the dialog: a modal must never be able to trap the user.
+    #[test]
+    fn ctrl_c_quits_even_with_a_dialog_open() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(running_key(ctrl_c, true), RunningKey::Quit);
+        assert_eq!(running_key(ctrl_c, false), RunningKey::Quit);
+    }
+
+    /// Typing while a turn runs and nothing is asking must not do anything.
+    #[test]
+    fn stray_keys_are_ignored_when_nothing_is_asking() {
+        assert_eq!(
+            running_key(press(KeyCode::Char('y')), false),
+            RunningKey::Ignore
+        );
+    }
+
+    /// Each run in flight is folded into its own place in the transcript, so the
+    /// reviewer's narration can never be appended to the primary's answer.
+    #[test]
+    fn each_role_streams_into_its_own_entry() {
+        let mut run = ActiveRun::new();
+        run.track(RunRole::Primary, 4);
+        run.track(RunRole::Reviewer, 5);
+        assert_eq!(run.entry(RunRole::Primary), Some(4));
+        assert_eq!(run.entry(RunRole::Reviewer), Some(5));
+    }
+}

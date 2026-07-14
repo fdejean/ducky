@@ -1,3 +1,8 @@
+//! Isolated git worktrees for `ducky run`.
+//!
+//! A scripted run works in its own branch so its changes can be reviewed before
+//! they reach the primary checkout, and discarded without touching it.
+
 use anyhow::{Context, Result, bail};
 use std::{
     path::{Path, PathBuf},

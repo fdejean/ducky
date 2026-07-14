@@ -7,7 +7,7 @@
 //! conversation; `system`, `user` and `tool` messages are scaffolding.
 
 use super::Transcoder;
-use crate::run_event::{AgentPath, RunEvent, ToolOutcome};
+use crate::agent::event::{AgentPath, RunEvent, ToolOutcome};
 use serde_json::Value;
 
 pub struct Vibe;

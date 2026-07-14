@@ -1,0 +1,524 @@
+//! The five pages the panel draws.
+//!
+//! Each is a pure function from Ducky's current state to the text of one tab.
+//! None of them fetches anything: the panel refreshes provider status, and these
+//! only report what it found.
+
+use super::*;
+
+impl<'a> App<'a> {
+    pub(super) fn freshness(&self) -> String {
+        if self.status_refresh.is_some() {
+            return "refreshing…".into();
+        }
+        self.status_refreshed_at
+            .map(|at| format!("updated {} ago", format_elapsed(at.elapsed())))
+            .unwrap_or_else(|| "not refreshed yet".into())
+    }
+    pub(super) fn status_text(&self) -> Text<'static> {
+        let sessions = self.provider_sessions();
+        let session = sessions.get(self.session_selection);
+        let mut text = Text::from(vec![
+            row("Version", env!("CARGO_PKG_VERSION").to_owned(), Color::Gray),
+            row("Working dir", self.cwd.display().to_string(), Color::Gray),
+            row(
+                "Config",
+                crate::Config::path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "unavailable".into()),
+                Color::Gray,
+            ),
+            // Codex declines an untracked directory and Vibe drops AGENTS.md in
+            // one it does not trust, so say so here rather than letting the user
+            // meet it as a failed request.
+            match (
+                is_version_controlled(&self.cwd),
+                self.orchestrator.directory_trust(&self.cwd),
+            ) {
+                (true, _) => row("Version control", "git".to_owned(), Color::Gray),
+                (false, Some(Trust::Trusted)) => row(
+                    "Version control",
+                    "none · you trust this directory · agent edits cannot be undone".to_owned(),
+                    Color::Yellow,
+                ),
+                (false, Some(Trust::Untrusted)) => row(
+                    "Version control",
+                    "none · not trusted · Codex will not run here · /trust".to_owned(),
+                    Color::Yellow,
+                ),
+                (false, None) => row(
+                    "Version control",
+                    "none · Ducky will ask before Codex or Vibe runs · /trust".to_owned(),
+                    Color::Yellow,
+                ),
+            },
+            Line::raw(""),
+            row("Selection", self.selection_label(), Color::Cyan),
+            row(
+                "Provider",
+                self.footer_provider()
+                    .map(|provider| provider_title(provider).to_owned())
+                    .unwrap_or_else(|| "auto".into()),
+                Color::Cyan,
+            ),
+            row("Model", self.footer_model(), Color::Cyan),
+            row("Effort", self.effort_label(), Color::Gray),
+            row(
+                "Approval",
+                self.conversation.approval.label().to_owned(),
+                Color::Gray,
+            ),
+            row(
+                "Sub-agents",
+                if self.conversation.subagents {
+                    "adaptive"
+                } else {
+                    "off"
+                }
+                .to_owned(),
+                Color::Gray,
+            ),
+            Line::raw(""),
+            row(
+                "Session tokens",
+                format!(
+                    "{} in · {} out",
+                    compact_number(self.session_input_tokens),
+                    compact_number(self.session_output_tokens)
+                ),
+                Color::Gray,
+            ),
+            row(
+                "Provider chat",
+                session
+                    .map(|session| {
+                        format!(
+                            "{} · {} · {}",
+                            session.title,
+                            session.status,
+                            provider_title(session.provider)
+                        )
+                    })
+                    .unwrap_or_else(|| "none captured yet".into()),
+                Color::Gray,
+            ),
+            row(
+                "Session ID",
+                session
+                    .and_then(|session| session.native_id.clone())
+                    .unwrap_or_else(|| "not exposed by the provider".into()),
+                Color::DarkGray,
+            ),
+        ]);
+        text.push_line("");
+        text.push_line(row(
+            "Live quota",
+            format!(
+                "{}/{} providers reporting · {}",
+                self.providers_reporting_quota(),
+                ProviderId::ALL.len(),
+                self.freshness()
+            ),
+            Color::Gray,
+        ));
+        text
+    }
+    pub(super) fn providers_reporting_quota(&self) -> usize {
+        self.quota
+            .values()
+            .filter(|metadata| {
+                metadata
+                    .quota_windows
+                    .iter()
+                    .any(|window| window.used_percent.is_some())
+            })
+            .count()
+    }
+    pub(super) fn providers_text(&self, width: u16) -> Text<'static> {
+        let mut text = Text::default();
+        for provider in ProviderId::ALL {
+            for line in self.status_block(provider, width) {
+                text.push_line(line);
+            }
+        }
+        text.push_line(Line::styled(
+            format!(
+                "{}/{} providers report live quota · {} · r to refresh",
+                self.providers_reporting_quota(),
+                ProviderId::ALL.len(),
+                self.freshness()
+            ),
+            Style::default().fg(Color::DarkGray),
+        ));
+        text
+    }
+    pub(super) fn usage_text(&self, width: u16) -> Text<'static> {
+        let mut text = Text::default();
+        text.push_line(heading("This Ducky session"));
+        text.push_line(row(
+            "Tokens",
+            format!(
+                "{} input · {} output",
+                compact_number(self.session_input_tokens),
+                compact_number(self.session_output_tokens)
+            ),
+            Color::Gray,
+        ));
+        text.push_line(row(
+            "Provider chats",
+            self.provider_sessions().len().to_string(),
+            Color::Gray,
+        ));
+        text.push_line("");
+
+        text.push_line(heading("Observed locally"));
+        text.push_line(Line::styled(
+            "Requests Ducky itself made from this machine. This is not subscription quota.",
+            Style::default().fg(Color::DarkGray),
+        ));
+        for provider in ProviderId::ALL {
+            let value = self
+                .observed_usage
+                .get(&provider)
+                .map(|summary| {
+                    format!(
+                        "{} req · {} tokens · ${:.4}",
+                        summary.requests,
+                        compact_number(
+                            summary
+                                .input_tokens
+                                .saturating_add(summary.output_tokens)
+                                .saturating_add(summary.cache_tokens)
+                        ),
+                        summary.cost_usd
+                    )
+                })
+                .unwrap_or_else(|| "no local requests".into());
+            text.push_line(row(provider_title(provider), value, Color::Gray));
+        }
+        text.push_line("");
+
+        text.push_line(heading("Provider-reported limits"));
+        for provider in ProviderId::ALL {
+            let windows = self
+                .quota
+                .get(&provider)
+                .map(|metadata| visible_windows(&metadata.quota_windows))
+                .unwrap_or_default();
+            if windows.is_empty() {
+                continue;
+            }
+            text.push_line(Line::styled(
+                provider_title(provider),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            for window in windows {
+                text.push_line(quota_line(window, width));
+            }
+            text.push_line("");
+        }
+        if self.providers_reporting_quota() == 0 {
+            text.push_line(Line::styled(
+                "No provider CLI reported a usable percentage. Press r to refresh.",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        text
+    }
+    pub(super) fn config_text(&self, section: usize) -> Text<'static> {
+        let config = self.orchestrator.config();
+        let mut text = Text::default();
+        match section {
+            0 => {
+                let routing = &config.routing;
+                text.push_line(row(
+                    "Adaptive team",
+                    routing.adaptive_team.to_string(),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Review risky tasks",
+                    routing.review_risky_tasks.to_string(),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Cooldown",
+                    format!("{}s", routing.cooldown_seconds),
+                    Color::Gray,
+                ));
+                // The session may have overridden the configured policy.
+                let policy = self.orchestrator.provider_policy();
+                text.push_line(row("Strategy", policy.strategy.to_string(), Color::Gray));
+                text.push_line(row(
+                    "Quota limit",
+                    policy
+                        .max_quota_used_percent
+                        .map_or_else(|| "none".into(), |limit| format!("{limit:.0}% used")),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Unknown quota",
+                    policy.unknown_quota.to_string(),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Prefer",
+                    provider_list(&policy.prefer, "no preference"),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Avoid",
+                    provider_list(&policy.avoid, "none"),
+                    Color::Gray,
+                ));
+            }
+            1 => {
+                let policy = &config.policy;
+                text.push_line(row(
+                    "Launch approval",
+                    policy.require_launch_approval.to_string(),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Integration approval",
+                    policy.require_integration_approval.to_string(),
+                    Color::Gray,
+                ));
+                text.push_line(row(
+                    "Network tools",
+                    policy.allow_network_tools.to_string(),
+                    Color::Gray,
+                ));
+            }
+            _ => {
+                for (provider, settings) in &config.providers {
+                    text.push_line(Line::from(vec![
+                        Span::styled(
+                            format!("{:<12}", provider_title(*provider)),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            if settings.enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                            Style::default().fg(if settings.enabled {
+                                Color::Green
+                            } else {
+                                Color::DarkGray
+                            }),
+                        ),
+                    ]));
+                    text.push_line(row("  command", settings.command.clone(), Color::Gray));
+                    if !settings.strengths.is_empty() {
+                        text.push_line(row(
+                            "  strengths",
+                            settings.strengths.join(", "),
+                            Color::DarkGray,
+                        ));
+                    }
+                    if let Some(limit) = settings.daily_request_limit {
+                        text.push_line(row(
+                            "  daily limit",
+                            format!("{limit} requests"),
+                            Color::DarkGray,
+                        ));
+                    }
+                    text.push_line("");
+                }
+            }
+        }
+        text.push_line("");
+        text.push_line(Line::styled(
+            "Read-only. Edit the config file to change these values.",
+            Style::default().fg(Color::DarkGray),
+        ));
+        text
+    }
+    /// One compact provider block: a health line, one small bar per quota
+    /// window, and locally observed usage.
+    pub(super) fn status_block(&self, provider: ProviderId, width: u16) -> Vec<Line<'static>> {
+        let status = self.provider_statuses.get(&provider);
+        let (dot, health) = match status {
+            None => (Color::DarkGray, "not checked"),
+            Some(status) if status.available() => (Color::Green, "available"),
+            Some(status) if !status.installed => (Color::Red, "not installed"),
+            Some(status) if !status.enabled => (Color::DarkGray, "disabled"),
+            Some(_) => (Color::Yellow, "cooling down"),
+        };
+        let observed = self
+            .observed_usage
+            .get(&provider)
+            .map(observed_usage_label)
+            .unwrap_or_else(|| "no local requests".into());
+        let mut lines = vec![Line::from(vec![
+            Span::styled("● ", Style::default().fg(dot)),
+            Span::styled(
+                format!("{:<8}", provider_title(provider)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{health:<14}"), Style::default().fg(dot)),
+            Span::styled(observed, Style::default().fg(Color::DarkGray)),
+        ])];
+        let windows = self
+            .quota
+            .get(&provider)
+            .map(|metadata| visible_windows(&metadata.quota_windows))
+            .unwrap_or_default();
+        if windows.is_empty() {
+            lines.push(Line::styled(
+                "  no live quota reported by this CLI",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        for window in windows {
+            lines.push(quota_line(window, width));
+        }
+        lines.push(Line::raw(""));
+        lines
+    }
+    pub(super) fn agents_text(&self) -> Text<'static> {
+        let mut text = Text::from(vec![
+            heading("Primary"),
+            row(
+                "Provider",
+                self.active_provider
+                    .map(|provider| provider_title(provider).to_owned())
+                    .unwrap_or_else(|| "not selected".into()),
+                Color::Cyan,
+            ),
+            row(
+                "Model",
+                self.active_model
+                    .as_ref()
+                    .map(|model| model.display_name.clone())
+                    .unwrap_or_else(|| "not resolved".into()),
+                Color::Gray,
+            ),
+            row("State", self.activity.clone(), Color::Gray),
+            Line::raw(""),
+            heading("Reviewer"),
+            row(
+                "Policy",
+                match self.conversation.review_mode() {
+                    ReviewMode::Always => "every turn · /review",
+                    ReviewMode::Never => "off",
+                    ReviewMode::Auto => "adaptive · risky tasks only",
+                }
+                .to_owned(),
+                Color::Magenta,
+            ),
+            row(
+                "Model",
+                self.reviewer_model
+                    .as_ref()
+                    .map(|model| model.display_name.clone())
+                    .unwrap_or_else(|| "none used".into()),
+                Color::Magenta,
+            ),
+        ]);
+        let runs = self.latest_runs();
+        if !runs.is_empty() {
+            text.push_line("");
+            text.push_line(heading("This turn"));
+            for run in runs {
+                for agent in run.agents() {
+                    // The root of a run is the agent Ducky started; everything
+                    // deeper is one the provider spawned for itself.
+                    let name = if agent.path.is_root() {
+                        format!("{} · {}", run.role.title(), provider_title(run.provider))
+                    } else {
+                        [agent.kind.clone(), Some(agent.label.clone())]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    };
+                    let state = match agent.state {
+                        State::Running => "running",
+                        State::Done => "done",
+                        State::Failed => "stopped",
+                    };
+                    let detail = [
+                        agent
+                            .model
+                            .as_ref()
+                            .map(|model| model.display_name.clone())
+                            .unwrap_or_else(|| "model unreported".into()),
+                        state.to_owned(),
+                        format!("{} out", compact_number(agent.usage.output_tokens)),
+                        format_elapsed(agent.elapsed()),
+                    ]
+                    .join(" · ");
+                    text.push_line(Line::from(vec![
+                        Span::styled(
+                            format!("  {}{name}  ", "  ".repeat(agent.path.depth())),
+                            Style::default().fg(if agent.path.is_root() {
+                                match run.role {
+                                    RunRole::Primary => Color::Cyan,
+                                    RunRole::Reviewer => Color::Magenta,
+                                }
+                            } else {
+                                Color::Blue
+                            }),
+                        ),
+                        Span::styled(detail, Style::default().fg(Color::DarkGray)),
+                    ]));
+                }
+            }
+        }
+
+        text.push_line("");
+        text.push_line(Line::styled(
+            "Ducky adds an independent Fast-tier reviewer only for risky tasks. Reviewer output is labeled separately and stays out of the conversation context. Agents nested below a run are ones the provider spawned for itself.",
+            Style::default().fg(Color::DarkGray),
+        ));
+        text.push_line("");
+        text.push_line(Line::styled(
+            "/agents auto enables adaptive review · /agents off disables it",
+            Style::default().fg(Color::DarkGray),
+        ));
+        text
+    }
+    /// The runs belonging to the most recent turn: the primary, the reviewer if
+    /// one was used, and any agents they spawned.
+    pub(super) fn latest_runs(&self) -> Vec<&AgentRun> {
+        let turn = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .map(|start| start + 1)
+            .unwrap_or_default();
+        self.entries[turn..]
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Run(run) => Some(run.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every page lines a label up against its value. A label that runs into its
+    /// value makes the column unreadable, and the longest one is the test.
+    #[test]
+    fn a_long_label_never_runs_into_its_value() {
+        let line = row("Integration approval", "true".into(), Color::Gray).to_string();
+        assert!(line.starts_with("Integration approval "));
+        assert!(line.ends_with(" true"));
+        assert!(
+            row("Cooldown", "300s".into(), Color::Gray)
+                .to_string()
+                .starts_with("Cooldown  ")
+        );
+    }
+}

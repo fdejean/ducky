@@ -7,7 +7,7 @@
 
 use super::Transcoder;
 use crate::{
-    run_event::{AgentPath, RunEvent, ToolOutcome},
+    agent::event::{AgentPath, RunEvent, ToolOutcome},
     usage::UsageSample,
 };
 use serde_json::Value;

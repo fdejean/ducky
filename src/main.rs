@@ -1,6 +1,8 @@
+//! The `ducky` binary: the TUI, plus the scripted subcommands around it.
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use ducky_cli::{Config, Orchestrator, ProviderId, tui};
+use ducky_cli::{Config, Orchestrator, ProviderId, ui};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -53,20 +55,22 @@ enum ProviderCommands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    if let Some(Commands::Config { init }) = &cli.command {
-        let path = Config::init()?;
-        println!(
-            "{}{}",
-            if *init { "Initialized " } else { "Config: " },
-            path.display()
-        );
-        return Ok(());
-    }
-    let orchestrator = Orchestrator::new(Config::load()?, cli.yes)?;
-    match cli.command {
+    let Cli { yes, path, command } = Cli::parse();
+    // `config` is the one subcommand that must still work when the config file
+    // is missing or unparseable, so it never builds an orchestrator. Every other
+    // arm does, which is why this is lazy rather than hoisted.
+    let orchestrator = || Orchestrator::new(Config::load()?, yes);
+    match command {
+        Some(Commands::Config { init }) => {
+            let path = Config::init()?;
+            println!(
+                "{}{}",
+                if init { "Initialized " } else { "Config: " },
+                path.display()
+            );
+        }
         Some(Commands::Run { task, agent, cwd }) => {
-            let result = orchestrator.run(&task.join(" "), agent, &cwd).await?;
+            let result = orchestrator()?.run(&task.join(" "), agent, &cwd).await?;
             println!(
                 "\nSession: {}\nLead: {}\nIntegrated: {}",
                 result.session_id, result.decision.lead, result.integrated
@@ -75,20 +79,30 @@ async fn main() -> Result<()> {
                 println!("Worktree: {}", path.display());
             }
         }
-        Some(Commands::Status) => show_status(&orchestrator, true).await?,
+        Some(Commands::Status) => show_status(&orchestrator()?, true).await?,
         Some(Commands::Providers {
             command: ProviderCommands::Doctor,
-        }) => show_status(&orchestrator, false).await?,
+        }) => show_doctor(&orchestrator()?).await,
         None => {
-            let cwd = cli
-                .path
-                .unwrap_or(std::env::current_dir()?)
-                .canonicalize()?;
-            tui::run(&orchestrator, cwd).await?;
+            let cwd = path.unwrap_or(std::env::current_dir()?).canonicalize()?;
+            ui::run(&orchestrator()?, cwd).await?;
         }
-        Some(Commands::Config { .. }) => unreachable!(),
     }
     Ok(())
+}
+
+async fn show_doctor(orchestrator: &Orchestrator) {
+    let report = orchestrator.doctor().await;
+    println!("Ducky provider compatibility");
+    for result in report.providers {
+        println!("\n{}", result.provider);
+        println!("  installed: {}", result.installed_text());
+        println!("  compatibility: {}", result.compatibility);
+        println!("  update: {}", result.update);
+        if let Some(detail) = result.detail {
+            println!("  detail: {detail}");
+        }
+    }
 }
 
 async fn show_status(orchestrator: &Orchestrator, sessions: bool) -> Result<()> {
@@ -108,8 +122,14 @@ async fn show_status(orchestrator: &Orchestrator, sessions: bool) -> Result<()> 
     }
     if sessions {
         println!("\nRecent sessions:");
-        for (id, lead, status, created) in orchestrator.recent_sessions()? {
-            println!("{}  {:<8} {:<9} {}", &id[..8], lead, status, created);
+        for session in orchestrator.recent_sessions()? {
+            // Not `&id[..8]`: that indexes bytes, so a short or non-ASCII id
+            // read back from the ledger would panic the whole status command.
+            let short: String = session.id.chars().take(8).collect();
+            println!(
+                "{short:8}  {:<8} {:<9} {}",
+                session.provider, session.status, session.created_at
+            );
         }
     }
     Ok(())

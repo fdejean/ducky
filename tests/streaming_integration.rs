@@ -9,9 +9,9 @@
 //! lines, which is what a slow agent looks like from the outside.
 
 use ducky_cli::{
+    agent::event::RunEvent,
     config::ProviderConfig,
     provider::{AgentAdapter, CommandAdapter, ProviderId, RunRequest},
-    run_event::RunEvent,
 };
 use std::{path::Path, time::Duration};
 use tokio::sync::mpsc;

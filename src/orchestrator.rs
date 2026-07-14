@@ -1,0 +1,1169 @@
+//! Driving one turn from a prompt to an answer.
+//!
+//! The orchestrator is what sits between the UI and the providers. It routes the
+//! turn, asks whether the directory may be worked in, spends the request, runs a
+//! reviewer if one is warranted, and records the whole thing in the ledger.
+//!
+//! It narrates as it goes ([`ChatProgress`]) rather than returning only at the
+//! end, so a caller can show an answer while it is still being written. A caller
+//! that passes no progress channel simply gets the finished [`ChatResult`].
+//!
+//! **A turn may outlive the provider that started it.** If the lead runs out of
+//! quota, that is not a failed turn: the provider is put in cooldown, the turn is
+//! re-routed to one that has quota left, and the new provider is handed the whole
+//! conversation ([`Conversation::continue_with`]) so it picks up where the other
+//! left off. This is why the orchestrator is given the conversation rather than a
+//! finished prompt string — only something that can rebuild the prompt for a
+//! different provider can change its mind about who is serving the turn.
+
+use crate::{
+    agent::event::RunEvent,
+    agent::tree::RunRole,
+    config::Config,
+    confirm::Confirmations,
+    provider::catalog::{ModelCatalog, ModelTier, ResolvedModel, SelectionMode},
+    provider::limits::{self, Exhaustion},
+    provider::metadata::ModelIdentity,
+    provider::{
+        AgentAdapter, AgentOutput, CommandAdapter, EventSink, InteractionReceiver, ProviderId,
+        ProviderStatus, RunRequest,
+        doctor::{Doctor, DoctorReport},
+    },
+    routing::policy::{ProviderPolicy, QuotaSnapshot},
+    routing::{RouteDecision, RouteRequest, route},
+    session::Conversation,
+    store::{ConversationSummary, DuckyStatistics, SessionRecord, SessionStatus, Store},
+    trust::preflight,
+    trust::{Trust, TrustStore},
+    usage::quota::ProviderMetadata,
+    worktree::WorktreeManager,
+};
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    process::Command,
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+    time::{Duration, timeout},
+};
+
+/// How long a status probe may take before the panel gives up and draws what it
+/// has. Short: the user is watching a frame render.
+const UI_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+/// The same probe when routing depends on the answer. Longer, because picking
+/// the wrong provider costs more than the wait.
+const ROUTING_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget for shelling out to a provider's `--help` to sniff a feature flag.
+const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Orchestrator {
+    config: Config,
+    adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>,
+    store: Store,
+    confirm: Confirmations,
+    catalog: ModelCatalog,
+    /// Routing inputs that change while Ducky runs: the quota the providers
+    /// last reported, and a session override of the configured policy.
+    routing: Mutex<RoutingState>,
+    /// The directories the user has vouched for, and those they have refused.
+    trust: Mutex<TrustStore>,
+}
+
+#[derive(Debug, Default)]
+struct RoutingState {
+    quota: QuotaSnapshot,
+    policy_override: Option<ProviderPolicy>,
+    /// Providers that told Ducky they are out of quota, and when they said they
+    /// would serve again. Routing already skips a provider whose
+    /// [`ProviderStatus::cooldown_until`] is in the future; this is what finally
+    /// sets it.
+    cooldowns: BTreeMap<ProviderId, DateTime<Utc>>,
+}
+pub struct ChatResult {
+    pub decision: RouteDecision,
+    pub primary: AgentOutput,
+    pub primary_model: ResolvedModel,
+    pub reviewer: Option<AgentOutput>,
+    pub reviewer_model: Option<ResolvedModel>,
+    /// Providers that ran out of quota mid-turn and were replaced. Empty for the
+    /// ordinary turn; the UI says so when it is not.
+    pub failovers: Vec<Failover>,
+}
+
+/// A provider handing a turn over because its quota is spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failover {
+    pub from: ProviderId,
+    pub to: ProviderId,
+    pub reason: String,
+    pub resumes_at: Option<DateTime<Utc>>,
+}
+/// What the UI hears while a turn is in flight.
+///
+/// `Event` carries the provider's narration as it arrives, so the transcript
+/// fills in live. The other variants are Ducky's own orchestration — routing and
+/// the decision to review — which no provider knows about.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatProgress {
+    Routing,
+    RunStarting {
+        role: RunRole,
+        provider: ProviderId,
+        model: ModelIdentity,
+        reviewer: Option<ProviderId>,
+    },
+    Event {
+        role: RunRole,
+        event: RunEvent,
+    },
+    RunFinished {
+        role: RunRole,
+    },
+    /// The lead ran out of quota and the turn is moving to another provider,
+    /// which will be handed the conversation so far.
+    FailingOver {
+        failover: Failover,
+    },
+    ReviewerSkipped,
+}
+
+/// One turn, as the caller asks for it: continue this conversation with this
+/// message, and narrate it here.
+///
+/// The conversation carries the rest — the directory, the provider or model the
+/// user locked, the approval mode, whether sub-agents are wanted — because those
+/// are properties of the conversation being had, not of one message in it, and
+/// because a turn that re-routes itself has to be able to ask the conversation
+/// how a *different* provider should be spoken to.
+pub struct ChatRequest<'a> {
+    pub conversation: &'a Conversation,
+    pub input: &'a str,
+    pub progress: Option<mpsc::UnboundedSender<ChatProgress>>,
+    pub interactions: Option<InteractionReceiver>,
+}
+
+impl<'a> ChatRequest<'a> {
+    pub fn new(conversation: &'a Conversation, input: &'a str) -> Self {
+        Self {
+            conversation,
+            input,
+            progress: None,
+            interactions: None,
+        }
+    }
+
+    /// Narrate the turn to `progress` while it runs.
+    pub fn narrated(mut self, progress: mpsc::UnboundedSender<ChatProgress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    pub fn interactive(mut self, interactions: InteractionReceiver) -> Self {
+        self.interactions = Some(interactions);
+        self
+    }
+}
+
+/// How one provider's go at a turn ended. A third possibility — it broke — is an
+/// `Err`, because that is what it is.
+enum Attempt<'a> {
+    Answered {
+        output: AgentOutput,
+        model: ResolvedModel,
+        session: SessionLifecycle<'a>,
+    },
+    /// The provider declined: its quota is spent. Nothing is wrong, and the turn
+    /// is not over.
+    Exhausted {
+        exhaustion: Exhaustion,
+        output: AgentOutput,
+    },
+}
+
+/// Routing failed. If providers dropped out of the running on the way here, that
+/// is the reason, and it is the one worth reporting.
+fn exhausted_everything(error: anyhow::Error, failovers: &[Failover]) -> anyhow::Error {
+    let Some(first) = failovers.first() else {
+        return error;
+    };
+    anyhow::anyhow!(
+        "every provider that could take this conversation is out of quota: {}.\n\n{error}",
+        failovers
+            .iter()
+            .map(|failover| failover.from.to_string())
+            .chain(std::iter::once(first.to.to_string()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSessionSpec {
+    pub provider: ProviderId,
+    pub model: ResolvedModel,
+    pub command: String,
+    pub args: Vec<String>,
+    pub environment: Vec<(String, String)>,
+}
+struct SessionLifecycle<'a> {
+    store: &'a Store,
+    id: String,
+    finished: bool,
+}
+
+impl<'a> SessionLifecycle<'a> {
+    fn new(store: &'a Store, id: String) -> Self {
+        Self {
+            store,
+            id,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, status: SessionStatus) -> Result<()> {
+        self.store.finish_session(&self.id, status)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for SessionLifecycle<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self
+                .store
+                .finish_session(&self.id, SessionStatus::Cancelled);
+        }
+    }
+}
+pub struct RunResult {
+    pub session_id: String,
+    pub decision: RouteDecision,
+    pub lead: AgentOutput,
+    pub review: Option<AgentOutput>,
+    pub worktree: Option<PathBuf>,
+    pub integrated: bool,
+}
+
+impl Orchestrator {
+    pub fn new(config: Config, assume_yes: bool) -> Result<Self> {
+        Ok(Self::with_store(config, assume_yes, Store::open()?))
+    }
+
+    /// An orchestrator writing to a store of the caller's choosing. Tests use it
+    /// to keep their turns out of the user's own ledger.
+    pub fn with_store(config: Config, assume_yes: bool, store: Store) -> Self {
+        let adapters = config
+            .providers
+            .iter()
+            .map(|(id, provider)| {
+                (
+                    *id,
+                    Arc::new(CommandAdapter::new(*id, provider.clone())) as Arc<dyn AgentAdapter>,
+                )
+            })
+            .collect();
+        Self {
+            confirm: Confirmations::new(config.policy.clone(), assume_yes),
+            config,
+            adapters,
+            store,
+            catalog: ModelCatalog::default(),
+            routing: Mutex::new(RoutingState::default()),
+            trust: Mutex::new(TrustStore::load()),
+        }
+    }
+
+    /// The user's answer for `cwd`, if they have given one.
+    pub fn directory_trust(&self, cwd: &Path) -> Option<Trust> {
+        self.trust_store().decision(cwd)
+    }
+
+    /// Records the user's answer. `remember` is the "don't ask again" checkbox;
+    /// without it the answer applies to this session only.
+    pub fn answer_directory_trust(&self, cwd: &Path, trust: Trust, remember: bool) -> Result<()> {
+        self.trust_store().record(cwd, trust, remember)
+    }
+
+    fn trust_store(&self) -> std::sync::MutexGuard<'_, TrustStore> {
+        self.trust
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The provider-selection policy in force: the session override when the
+    /// user set one with `/routing`, otherwise the configured policy.
+    pub fn provider_policy(&self) -> ProviderPolicy {
+        self.routing_state()
+            .policy_override
+            .clone()
+            .unwrap_or_else(|| self.config.routing.provider_policy.clone())
+    }
+
+    /// Overrides the configured policy for this session only. `None` restores
+    /// the policy from `config.toml`.
+    pub fn set_provider_policy(&self, policy: Option<ProviderPolicy>) {
+        self.routing_state().policy_override = policy;
+    }
+
+    /// Feeds freshly observed provider quota into routing. Only account-level
+    /// windows are kept; see [`QuotaSnapshot`].
+    pub fn update_quota(&self, metadata: &BTreeMap<ProviderId, ProviderMetadata>) {
+        let snapshot = QuotaSnapshot::from_metadata(metadata);
+        if !snapshot.is_empty() {
+            self.routing_state().quota = snapshot;
+        }
+    }
+
+    pub fn quota_snapshot(&self) -> QuotaSnapshot {
+        self.routing_state().quota.clone()
+    }
+
+    /// Takes a provider out of the running until its quota resets.
+    ///
+    /// Recorded rather than acted on: the cooldown is stamped onto the provider's
+    /// status, and every existing routing rule already refuses an unavailable
+    /// provider. Nothing here needs to know how routing works.
+    pub fn begin_cooldown(&self, exhaustion: &Exhaustion) -> DateTime<Utc> {
+        let fallback = chrono::Duration::seconds(
+            self.config
+                .routing
+                .cooldown_seconds
+                .try_into()
+                .unwrap_or(i64::MAX),
+        );
+        let until = exhaustion.cooldown_until(fallback, Utc::now());
+        self.routing_state()
+            .cooldowns
+            .insert(exhaustion.provider, until);
+        until
+    }
+
+    /// The providers currently sitting out, and until when. `/status` reports it.
+    pub fn cooldowns(&self) -> BTreeMap<ProviderId, DateTime<Utc>> {
+        let now = Utc::now();
+        let mut state = self.routing_state();
+        state.cooldowns.retain(|_, until| *until > now);
+        state.cooldowns.clone()
+    }
+
+    fn routing_state(&self) -> std::sync::MutexGuard<'_, RoutingState> {
+        self.routing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub fn catalog(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn spawn_statuses(&self) -> JoinHandle<BTreeMap<ProviderId, ProviderStatus>> {
+        let adapters = self.adapters.clone();
+        tokio::spawn(async move { probe_statuses(adapters, UI_STATUS_TIMEOUT).await })
+    }
+    /// The executable configured for each provider. Anything that spawns a
+    /// provider CLI outside of an [`AgentAdapter`] must go through this rather
+    /// than guessing the binary's name.
+    pub fn provider_commands(&self) -> BTreeMap<ProviderId, String> {
+        self.config
+            .providers
+            .iter()
+            .map(|(id, provider)| (*id, provider.command.clone()))
+            .collect()
+    }
+    pub fn spawn_gemini_resume_support(&self) -> JoinHandle<Option<bool>> {
+        let command = self
+            .config
+            .providers
+            .get(&ProviderId::Gemini)
+            .map(|provider| provider.command.clone());
+        tokio::spawn(async move {
+            let command = command?;
+            let output = timeout(
+                HELP_PROBE_TIMEOUT,
+                Command::new(command)
+                    .arg("--help")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(resume_help_exposes_flag(&output.stdout, &output.stderr))
+        })
+    }
+    /// What every provider looks like right now: whether it is installed, and
+    /// whether it is serving. A provider that ran out of quota is *installed and
+    /// not serving*, which is a state `ProviderStatus` already knows how to be.
+    pub async fn statuses(&self) -> BTreeMap<ProviderId, ProviderStatus> {
+        let mut result = probe_statuses(self.adapters.clone(), ROUTING_STATUS_TIMEOUT).await;
+        let cooldowns = self.cooldowns();
+        for status in result.values_mut() {
+            if let Some(until) = cooldowns.get(&status.id) {
+                status.cooldown_until = Some(*until);
+            }
+            let _ = self.store.observe(status);
+        }
+        result
+    }
+
+    /// Checks installed provider CLIs against Ducky's compatibility policy and public release registries.
+    /// This is separate from routing's quick availability probe because it may use the network.
+    pub async fn doctor(&self) -> DoctorReport {
+        Doctor::new().check(self.statuses().await).await
+    }
+
+    /// Runs one turn of `conversation`, and keeps running it until a provider
+    /// with quota left has served it.
+    ///
+    /// A provider that reports itself out of quota has not failed the turn — it
+    /// has declined it. It goes into cooldown, the turn is re-routed, and the
+    /// provider that takes over is handed the conversation so far, so the user's
+    /// next answer continues the same conversation in a different voice rather
+    /// than starting a new one. A provider is tried once: it is in cooldown by
+    /// the time the turn comes back around, so the loop always terminates.
+    pub async fn chat(&self, request: ChatRequest<'_>) -> Result<ChatResult> {
+        let ChatRequest {
+            conversation,
+            input,
+            progress,
+            interactions,
+        } = request;
+        let cwd = conversation.cwd.clone();
+        let mut failovers: Vec<Failover> = Vec::new();
+        loop {
+            notify(&progress, ChatProgress::Routing);
+            let statuses = self.statuses().await;
+            let decision = self
+                .decide(conversation, input, &statuses)
+                .map_err(|error| exhausted_everything(error, &failovers))?;
+            let trusted = self.vouched_for(decision.lead, &cwd)?;
+            let attempt = self
+                .attempt(
+                    conversation,
+                    input,
+                    &decision,
+                    trusted,
+                    &progress,
+                    interactions.clone(),
+                )
+                .await?;
+            let (primary, primary_model, mut session) = match attempt {
+                Attempt::Answered {
+                    output,
+                    model,
+                    session,
+                } => (output, model, session),
+                Attempt::Exhausted { exhaustion, output } => {
+                    let failover = self
+                        .hand_over(conversation, input, exhaustion, output)
+                        .await?;
+                    notify(
+                        &progress,
+                        ChatProgress::FailingOver {
+                            failover: failover.clone(),
+                        },
+                    );
+                    failovers.push(failover);
+                    continue;
+                }
+            };
+            notify(
+                &progress,
+                ChatProgress::RunFinished {
+                    role: RunRole::Primary,
+                },
+            );
+            let (reviewer, reviewer_model) = self
+                .review(&decision, input, &cwd, trusted, &progress, &mut session)
+                .await?;
+            session.finish(SessionStatus::Complete)?;
+            return Ok(ChatResult {
+                decision,
+                primary,
+                primary_model,
+                reviewer,
+                reviewer_model,
+                failovers,
+            });
+        }
+    }
+
+    /// Who serves this turn.
+    ///
+    /// Routing decides, with one addition: the provider that answered the
+    /// previous turn keeps the conversation if it still can. Continuity is worth
+    /// something — it is the difference between resuming a provider's session and
+    /// replaying the conversation at it — but it is not worth more than the
+    /// policy, so a provider that is in cooldown, over its quota limit, or
+    /// excluded loses the conversation to whoever routing picks instead. That
+    /// sentence is the whole of "switch provider when one runs out".
+    fn decide(
+        &self,
+        conversation: &Conversation,
+        input: &str,
+        statuses: &BTreeMap<ProviderId, ProviderStatus>,
+    ) -> Result<RouteDecision> {
+        let policy = self.provider_policy();
+        let quota = self.quota_snapshot();
+        let mut decision = route(
+            &self.config,
+            statuses,
+            &RouteRequest::new(
+                input,
+                &conversation.selection,
+                &self.catalog,
+                &quota,
+                &policy,
+            )
+            .review(conversation.review_mode()),
+        )
+        .context("no provider satisfies the routing policy and is currently available")?;
+        if let Some(previous) = conversation.last_provider()
+            && previous != decision.lead
+            && conversation
+                .selection
+                .provider()
+                .is_none_or(|locked| locked == previous)
+            && statuses
+                .get(&previous)
+                .is_some_and(ProviderStatus::available)
+            && decision
+                .scores
+                .iter()
+                .find(|score| score.provider == previous)
+                .is_none_or(|score| score.eligible())
+        {
+            decision.lead = previous;
+            decision.reason = format!("continuing the conversation with {previous}");
+        }
+        Ok(decision)
+    }
+
+    /// Spends one request with the lead provider.
+    ///
+    /// The prompt is not the caller's to choose: [`Conversation::continue_with`]
+    /// decides whether this provider is resumed or told the conversation, and it
+    /// answers differently for the provider that has been serving the chat and
+    /// for one that has just taken it over.
+    async fn attempt(
+        &self,
+        conversation: &Conversation,
+        input: &str,
+        decision: &RouteDecision,
+        trusted: bool,
+        progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
+        interactions: Option<InteractionReceiver>,
+    ) -> Result<Attempt<'_>> {
+        let model = self
+            .catalog
+            .resolve(&conversation.selection, decision.lead)?;
+        let continuation = conversation.continue_with(decision.lead, input);
+        notify(
+            progress,
+            ChatProgress::RunStarting {
+                role: RunRole::Primary,
+                provider: decision.lead,
+                model: identity(&model),
+                reviewer: decision.reviewer,
+            },
+        );
+        let adapter = self
+            .adapters
+            .get(&decision.lead)
+            .context("primary adapter missing")?;
+        let session_id = self
+            .store
+            .create_session(input, decision.lead, decision.reviewer)?;
+        let mut session = SessionLifecycle::new(&self.store, session_id);
+        let output = adapter
+            .execute(
+                RunRequest::new(&continuation.prompt, &conversation.cwd)
+                    .model(Some(&model.id))
+                    .resume(continuation.resume.as_deref())
+                    .trusted(trusted)
+                    .approval(conversation.approval)
+                    .interactions(interactions),
+                narrate(progress, RunRole::Primary),
+            )
+            .await;
+        match output {
+            Ok(output) if output.success => Ok(Attempt::Answered {
+                output,
+                model,
+                session,
+            }),
+            Ok(output) => {
+                session.finish(SessionStatus::Failed)?;
+                match limits::exhausted(&output) {
+                    Some(exhaustion) => Ok(Attempt::Exhausted { exhaustion, output }),
+                    None => bail!(
+                        "{} exited with {:?}:\n\n{}",
+                        decision.lead,
+                        output.exit_code,
+                        output.failure_text()
+                    ),
+                }
+            }
+            Err(error) => {
+                let _ = session.finish(SessionStatus::Failed);
+                Err(error)
+            }
+        }
+    }
+
+    /// Puts an exhausted provider in cooldown and works out who takes the turn
+    /// over. Fails only when nobody can: a conversation that cannot be continued
+    /// by anyone is the one case where the user has to be told rather than
+    /// quietly served by someone else.
+    async fn hand_over(
+        &self,
+        conversation: &Conversation,
+        input: &str,
+        exhaustion: Exhaustion,
+        output: AgentOutput,
+    ) -> Result<Failover> {
+        let resumes_at = self.begin_cooldown(&exhaustion);
+        // A provider the user locked is a decision, not a suggestion. Routing
+        // around it would be Ducky quietly spending a different subscription
+        // than the one it was told to spend, so the lock is reported and the
+        // user decides.
+        if conversation.selection.provider() == Some(exhaustion.provider) {
+            bail!(
+                "{} is out of quota, and it is the provider you locked.\n{}\nRun /use auto to let Ducky continue this conversation with another provider.",
+                exhaustion.provider,
+                exhaustion.reason,
+            );
+        }
+        let statuses = self.statuses().await;
+        let successor = self.decide(conversation, input, &statuses).map_err(|_| {
+            anyhow::anyhow!(
+                "{} is out of quota ({}), and no other provider can take the conversation over.\n\n{}",
+                exhaustion.provider,
+                exhaustion.reason,
+                output.failure_text()
+            )
+        })?;
+        Ok(Failover {
+            from: exhaustion.provider,
+            to: successor.lead,
+            reason: exhaustion.reason,
+            resumes_at: Some(resumes_at),
+        })
+    }
+
+    /// The user's answer about this directory, as a provider needs it.
+    ///
+    /// A provider that needs this directory vouched for raises a question the
+    /// user answers, not an exit code they have to decode afterwards.
+    fn vouched_for(&self, provider: ProviderId, cwd: &Path) -> Result<bool> {
+        let trust = self.directory_trust(cwd);
+        match (preflight::request(provider, cwd), trust) {
+            // Unanswered, or refused and this provider cannot work without it.
+            // Either way the request carries the whole question, and the UI knows
+            // from the recorded answer whether to ask it or report the refusal.
+            (Some(request), None) => Err(request.into()),
+            (Some(request), Some(Trust::Untrusted))
+                if request.need == preflight::TrustNeed::Refuses =>
+            {
+                Err(request.into())
+            }
+            _ => Ok(trust == Some(Trust::Trusted)),
+        }
+    }
+
+    async fn review(
+        &self,
+        decision: &RouteDecision,
+        input: &str,
+        cwd: &Path,
+        trusted: bool,
+        progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
+        session: &mut SessionLifecycle<'_>,
+    ) -> Result<(Option<AgentOutput>, Option<ResolvedModel>)> {
+        // A reviewer is an enhancement, so one that cannot run here is dropped
+        // rather than failing a primary run that is otherwise fine.
+        let reviewer = decision.reviewer.filter(|reviewer| {
+            trusted || preflight::trust_need(*reviewer, cwd) != Some(preflight::TrustNeed::Refuses)
+        });
+        let Some(provider) = reviewer else {
+            notify(progress, ChatProgress::ReviewerSkipped);
+            return Ok((None, None));
+        };
+        let selection = SelectionMode::Provider {
+            provider,
+            tier: ModelTier::Fast,
+        };
+        let model = match self.catalog.resolve(&selection, provider) {
+            Ok(model) => model,
+            Err(error) => {
+                let _ = session.finish(SessionStatus::Failed);
+                return Err(error.into());
+            }
+        };
+        notify(
+            progress,
+            ChatProgress::RunStarting {
+                role: RunRole::Reviewer,
+                provider,
+                model: identity(&model),
+                reviewer: None,
+            },
+        );
+        let review_prompt = format!(
+            "Act as an independent reviewer. Do not modify files. Review the primary agent's work for: {input}\nReport only concrete correctness, security, and testing issues."
+        );
+        let Some(adapter) = self.adapters.get(&provider) else {
+            let _ = session.finish(SessionStatus::Failed);
+            bail!("reviewer adapter missing");
+        };
+        // The reviewer does not inherit the turn's approval mode. It was asked to
+        // critique without touching anything, so autonomy it has no use for is
+        // autonomy worth not granting — and plan mode is what it already does.
+        let output = adapter
+            .execute(
+                RunRequest::new(&review_prompt, cwd)
+                    .review(true)
+                    .model(Some(&model.id))
+                    .trusted(trusted),
+                narrate(progress, RunRole::Reviewer),
+            )
+            .await;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = session.finish(SessionStatus::Failed);
+                return Err(error);
+            }
+        };
+        notify(
+            progress,
+            ChatProgress::RunFinished {
+                role: RunRole::Reviewer,
+            },
+        );
+        Ok((Some(output), Some(model)))
+    }
+
+    pub fn resume_session(
+        &self,
+        provider: ProviderId,
+        session_id: &str,
+        model_id: &str,
+        model_name: &str,
+    ) -> Result<NativeSessionSpec> {
+        if session_id.trim().is_empty() {
+            bail!("{provider} did not report a resumable session identifier");
+        }
+        let config = self
+            .config
+            .providers
+            .get(&provider)
+            .context("provider configuration missing")?;
+        let args = native_resume_args(provider, session_id);
+        Ok(NativeSessionSpec {
+            provider,
+            model: ResolvedModel {
+                provider,
+                id: model_id.into(),
+                display_name: model_name.into(),
+                tier: None,
+                confidence: None,
+            },
+            command: config.command.clone(),
+            args,
+            environment: Vec::new(),
+        })
+    }
+
+    pub async fn run(
+        &self,
+        prompt: &str,
+        forced: Option<ProviderId>,
+        cwd: &Path,
+    ) -> Result<RunResult> {
+        let statuses = self.statuses().await;
+        let selection = forced.map_or(SelectionMode::default(), |provider| {
+            SelectionMode::Provider {
+                provider,
+                tier: ModelTier::Balanced,
+            }
+        });
+        let policy = self.provider_policy();
+        let quota = self.quota_snapshot();
+        let decision = route(
+            &self.config,
+            &statuses,
+            &RouteRequest::new(prompt, &selection, &self.catalog, &quota, &policy),
+        )
+        .context("no provider satisfies the routing policy and is currently available")?;
+        self.confirm.approve_launch(&format!(
+            "Lead: {}\nReviewer: {}\nReason: {}",
+            decision.lead,
+            decision
+                .reviewer
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "none".into()),
+            decision.reason
+        ))?;
+        let session_id = self
+            .store
+            .create_session(prompt, decision.lead, decision.reviewer)?;
+        let result = self
+            .execute(&session_id, prompt, decision.clone(), cwd)
+            .await;
+        if result.is_err() {
+            let _ = self
+                .store
+                .finish_session(&session_id, SessionStatus::Failed);
+        }
+        result
+    }
+    async fn execute(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        decision: RouteDecision,
+        cwd: &Path,
+    ) -> Result<RunResult> {
+        let manager = WorktreeManager::discover(cwd).await?;
+        let (lead_dir, isolated) = if let Some(ref manager) = manager {
+            let (path, branch) = manager.create("lead").await?;
+            eprintln!("Lead worktree: {} ({branch})", path.display());
+            (path, true)
+        } else {
+            (cwd.to_path_buf(), false)
+        };
+        let lead = self
+            .adapters
+            .get(&decision.lead)
+            .context("lead adapter missing")?
+            .run(prompt, &lead_dir, false)
+            .await?;
+        print_output(&lead);
+        if !lead.success {
+            bail!("{} exited with {:?}", decision.lead, lead.exit_code);
+        }
+        let review = if let Some(reviewer) = decision.reviewer {
+            let review_prompt = format!(
+                "Review the work for this task without modifying files: {prompt}\nReport correctness, security, and missing tests."
+            );
+            let output = self
+                .adapters
+                .get(&reviewer)
+                .context("reviewer adapter missing")?
+                .run(&review_prompt, &lead_dir, true)
+                .await?;
+            print_output(&output);
+            Some(output)
+        } else {
+            None
+        };
+        let mut integrated = false;
+        if let Some(ref manager) = manager {
+            let diff = manager.diff(&lead_dir).await?;
+            if !diff.trim().is_empty() {
+                let summary = format!(
+                    "Worktree {} produced {} diff lines.",
+                    lead_dir.display(),
+                    diff.lines().count()
+                );
+                if self.confirm.approve_integration(&summary)? {
+                    manager.apply_to_primary(&diff).await?;
+                    integrated = true;
+                    eprintln!("Changes applied to the primary checkout.");
+                } else {
+                    eprintln!("Changes remain isolated at {}.", lead_dir.display());
+                }
+            }
+        }
+        self.store
+            .finish_session(session_id, SessionStatus::Complete)?;
+        Ok(RunResult {
+            session_id: session_id.into(),
+            decision,
+            lead,
+            review,
+            worktree: isolated.then_some(lead_dir),
+            integrated,
+        })
+    }
+    pub fn recent_sessions(&self) -> Result<Vec<SessionRecord>> {
+        self.store.recent_sessions(20)
+    }
+
+    /// Local, all-time activity totals for the interactive Stats panel.
+    pub fn statistics(&self) -> Result<DuckyStatistics> {
+        self.store.statistics()
+    }
+
+    /// Writes a conversation down, so that closing Ducky is not losing it.
+    pub fn save_conversation(&self, conversation: &Conversation) -> Result<()> {
+        self.store.save_conversation(conversation)
+    }
+
+    /// The conversations Ducky can pick back up. `cwd` is `None` for every
+    /// directory.
+    pub fn recent_conversations(
+        &self,
+        cwd: Option<&Path>,
+        limit: usize,
+    ) -> Result<Vec<ConversationSummary>> {
+        self.store.recent_conversations(cwd, limit)
+    }
+
+    pub fn load_conversation(&self, id: &str) -> Result<Conversation> {
+        self.store.load_conversation(id)
+    }
+}
+
+fn native_resume_args(provider: ProviderId, session_id: &str) -> Vec<String> {
+    match provider {
+        ProviderId::Claude | ProviderId::Gemini | ProviderId::Mistral => {
+            vec!["--resume".into(), session_id.into()]
+        }
+        ProviderId::Codex => vec!["resume".into(), session_id.into()],
+    }
+}
+
+fn resume_help_exposes_flag(stdout: &[u8], stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout).contains("--resume")
+        || String::from_utf8_lossy(stderr).contains("--resume")
+}
+
+fn notify(progress: &Option<mpsc::UnboundedSender<ChatProgress>>, event: ChatProgress) {
+    if let Some(progress) = progress {
+        let _ = progress.send(event);
+    }
+}
+
+fn identity(model: &ResolvedModel) -> ModelIdentity {
+    ModelIdentity {
+        id: model.id.clone(),
+        display_name: model.display_name.clone(),
+    }
+}
+
+/// A sink that tags a provider's narration with the agent Ducky started it as,
+/// and relays it to the UI. Returns `None` when nobody is watching, which tells
+/// the adapter it can skip transcoding entirely.
+fn narrate(
+    progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
+    role: RunRole,
+) -> Option<EventSink> {
+    let progress = progress.clone()?;
+    let (sink, mut events) = mpsc::unbounded_channel::<RunEvent>();
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if progress.send(ChatProgress::Event { role, event }).is_err() {
+                break;
+            }
+        }
+    });
+    Some(sink)
+}
+
+async fn probe_statuses(
+    adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>,
+    status_timeout: Duration,
+) -> BTreeMap<ProviderId, ProviderStatus> {
+    let mut tasks = JoinSet::new();
+    for (id, adapter) in adapters {
+        tasks.spawn(async move {
+            let status = timeout(status_timeout, adapter.status()).await;
+            let status = status.unwrap_or_else(|_| ProviderStatus {
+                id,
+                enabled: true,
+                installed: false,
+                version: None,
+                quota: crate::provider::QuotaKnowledge::Unknown,
+                cooldown_until: None,
+                last_error: Some("status check timed out".into()),
+            });
+            (id, status)
+        });
+    }
+    let mut result = BTreeMap::new();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((id, status)) = joined {
+            result.insert(id, status);
+        }
+    }
+    result
+}
+fn print_output(output: &AgentOutput) {
+    eprintln!("\n--- {} ---", output.provider);
+    let text = output.display_text(false);
+    if !text.is_empty() {
+        println!("{text}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent::event::RunEvent,
+        agent::tree::AgentRun,
+        provider::{AgentEvent, QuotaKnowledge},
+        session::Turn,
+    };
+
+    fn orchestrator() -> (tempfile::TempDir, Orchestrator) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open_at(temp.path().join("test.db")).unwrap();
+        (
+            temp,
+            Orchestrator::with_store(Config::default(), true, store),
+        )
+    }
+
+    fn statuses() -> BTreeMap<ProviderId, ProviderStatus> {
+        ProviderId::ALL
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    ProviderStatus {
+                        id,
+                        enabled: true,
+                        installed: true,
+                        version: None,
+                        quota: QuotaKnowledge::Unknown,
+                        cooldown_until: None,
+                        last_error: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn answered_by(provider: ProviderId) -> Conversation {
+        let mut conversation = Conversation::new(PathBuf::from("/work/app"));
+        let mut run = AgentRun::new(RunRole::Primary, provider, None);
+        run.apply(RunEvent::Started {
+            session_id: Some(format!("{provider}-1")),
+            model: None,
+        });
+        conversation.record(Turn::new("fix the parser".into(), vec![run]));
+        conversation
+    }
+
+    /// The provider that has been serving the conversation keeps it, even when
+    /// routing would have picked someone else for this prompt on its own.
+    #[test]
+    fn a_conversation_stays_with_the_provider_that_has_been_serving_it() {
+        let (_temp, orchestrator) = orchestrator();
+        let conversation = answered_by(ProviderId::Claude);
+
+        let decision = orchestrator
+            .decide(&conversation, "implement the fix", &statuses())
+            .unwrap();
+
+        assert_eq!(
+            decision.lead,
+            ProviderId::Claude,
+            "an implementation prompt routes to codex on its own, but this \
+             conversation is claude's"
+        );
+    }
+
+    /// The feature, in one test: a provider that reports itself out of quota is
+    /// put in cooldown, and the conversation moves to someone who has quota left.
+    /// Nothing here mentions routing rules — the cooldown makes the provider
+    /// unavailable, and every existing rule already refuses an unavailable one.
+    #[tokio::test]
+    async fn an_exhausted_provider_loses_the_conversation_to_one_with_quota_left() {
+        let (_temp, orchestrator) = orchestrator();
+        let conversation = answered_by(ProviderId::Claude);
+        let exhaustion = limits::exhausted(&AgentOutput {
+            provider: ProviderId::Claude,
+            events: vec![AgentEvent::Stderr("Claude usage limit reached".into())],
+            success: false,
+            exit_code: Some(1),
+        })
+        .expect("claude said it is out of quota");
+
+        orchestrator.begin_cooldown(&exhaustion);
+        let mut statuses = statuses();
+        for (id, status) in &mut statuses {
+            status.cooldown_until = orchestrator.cooldowns().get(id).copied();
+        }
+        let decision = orchestrator
+            .decide(&conversation, "implement the fix", &statuses)
+            .unwrap();
+
+        assert_ne!(
+            decision.lead,
+            ProviderId::Claude,
+            "an exhausted provider must not be handed the next turn"
+        );
+        assert!(
+            orchestrator.cooldowns().contains_key(&ProviderId::Claude),
+            "the provider is left alone until its quota resets"
+        );
+        // And the provider taking over is told the conversation, because its own
+        // session has never seen it.
+        let continuation = conversation.continue_with(decision.lead, "implement the fix");
+        assert!(
+            !continuation.resumes(),
+            "a provider that never served this conversation has nothing to resume"
+        );
+        assert!(continuation.prompt.contains("fix the parser"));
+    }
+
+    #[test]
+    fn native_resume_arguments_preserve_the_exact_session_id() {
+        let id = "session-123";
+        assert_eq!(
+            native_resume_args(ProviderId::Claude, id),
+            vec!["--resume", id]
+        );
+        assert_eq!(
+            native_resume_args(ProviderId::Codex, id),
+            vec!["resume", id]
+        );
+        assert_eq!(
+            native_resume_args(ProviderId::Gemini, id),
+            vec!["--resume", id]
+        );
+        assert_eq!(
+            native_resume_args(ProviderId::Mistral, id),
+            vec!["--resume", id]
+        );
+    }
+
+    #[test]
+    fn detects_gemini_resume_support_from_either_help_stream() {
+        assert!(resume_help_exposes_flag(b"-r, --resume <session>", b""));
+        assert!(resume_help_exposes_flag(b"", b"gemini --resume latest"));
+        assert!(!resume_help_exposes_flag(b"gemini [options]", b""));
+    }
+
+    #[test]
+    fn dropped_chat_session_is_marked_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open_at(temp.path().join("orchestrator.db")).unwrap();
+        let id = store
+            .create_session("test", ProviderId::Claude, None)
+            .unwrap();
+        {
+            let _session = SessionLifecycle::new(&store, id);
+        }
+        assert_eq!(
+            store.recent_sessions(1).unwrap()[0].status,
+            SessionStatus::Cancelled
+        );
+    }
+}

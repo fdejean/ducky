@@ -31,28 +31,99 @@ Check the 80-column layout as well as a wider terminal. Verify `/` completion, c
 
 ## Architecture
 
-- `src/main.rs`: command-line entry point and non-interactive subcommands.
-- `src/tui4.rs`: full-screen Ratatui application, input editing, command completion, views, rendering, and interaction state.
-- `src/orchestrator3.rs`: provider/model resolution, routing, primary execution, and adaptive reviewer execution.
-- `src/provider3.rs`: provider process adapters, command construction, streamed events, cancellation, and doctor checks.
-- `src/run_event.rs`: `RunEvent`, the one vocabulary every provider's output is translated into, and `AgentPath`, which names an agent by the calls that spawned it.
-- `src/transcode/`: one state machine per provider translating its wire format into `RunEvent`. **The only place that parses a provider's JSON.** Each is tested against a real recorded stream in `tests/fixtures/streams/`; re-record those rather than hand-editing them.
-- `src/agent_tree.rs`: the tree a run folds into — agents owning prose, tool calls, and other agents — and the per-agent token attribution the UI renders.
-- `src/models.rs`: provider-independent selection modes, model tiers, catalog entries, aliases, and friendly model labels.
-- `src/metadata.rs`: extraction of actual and additional model names from structured provider output.
-- `src/native_session.rs`: bounded provider PTY prewarming, buffered screen replay, terminal resizing, raw input forwarding, and cleanup.
-- `src/history.rs`: discovery and parsing of each provider's own on-disk chat store, behind one `ProviderHistory` trait.
-- `src/resume.rs`: selection state for the restore picker: filtering, scope, and what a keypress means.
-- `src/quota_fixed.rs`: conservative parsing of provider quota/rate-limit events.
-- `src/usage2.rs`: locally observed request, token, and cost accounting.
-- `src/router.rs`: task classification and route decisions.
-- `src/routing_policy.rs`: the user-defined provider-selection policy, quota snapshots, and provider scoring.
-- `src/policy.rs`: review and approval policy.
-- `src/config.rs`: persisted configuration.
-- `src/store.rs`: SQLite-backed local state.
-- `src/worktree.rs`: isolated Git worktree workflow for scripted runs.
+`docs/user-stories.md` is what Ducky does, from the user's side, with a code pointer on
+every story. Read it first if you are new here: it is the fastest way to find the module
+that owns a behaviour, and it states what Ducky deliberately does *not* do.
 
-Some active modules use numbered filenames while the public module names remain stable through `#[path = ...]` declarations in `src/lib.rs`. Do not accidentally revive older draft implementations. If renaming these files, do it as a focused mechanical change and update `src/lib.rs` in the same commit.
+The crate is layered, and the layers only point downwards. Every module carries a
+`//!` header saying what it is for; read that before changing it.
+
+**The provider boundary**
+
+- `src/provider/`: a coding-agent CLI, as a subprocess. `mod.rs` is the only thing that spawns one: it renders the command line, streams the child's stdout through a transcoder, and returns the raw event log. `catalog.rs` (which models it offers), `approval.rs` (how much it may do without asking, and how each CLI spells that), `metadata.rs` (what it says it used), `display.rs` (raw output for `/details`), `handoff.rs` (giving the terminal to its interactive CLI).
+
+  The `ApprovalMode` on a `RunRequest` is the autonomy the turn is granted. Shift+Tab in the composer cycles it, and nothing else may put a permission flag on a command line — the same rule `trust_flag` follows.
+
+- `src/provider/interactive/`: the transports over which a provider can *ask something back*. `mod.rs` holds the `InteractiveTransport` trait and `transport_for`, which is the **only** table of which providers can be asked — nothing else may name a provider to decide this. `codex.rs` (app-server JSON-RPC), `claude.rs` (stream-json control protocol) and `acp.rs` (the Agent Client Protocol, a standard rather than one vendor's, which is why it is named for the protocol) are the three that can; each maps its protocol to `agent::interaction` and back.
+
+  Who can be asked, and why:
+
+  | Provider | Transport | Notes |
+  |---|---|---|
+  | Codex | `app-server` JSON-RPC over stdio | `codex exec --json` is one-shot and cannot |
+  | Claude | `--input-format stream-json` + `--permission-prompt-tool stdio` | `--verbose` is mandatory alongside `--print`; `claude --print` alone cannot |
+  | Vibe | ACP (JSON-RPC) via the **`vibe-acp`** binary | a *separate* executable shipped beside `vibe`, not `vibe acp` — which is swallowed as a prompt |
+  | Gemini | none wired | dropped by decision, not capability — it also speaks ACP |
+
+  A cautionary tale, because it was written into this file as fact: `vibe acp` opening the
+  TUI was taken as proof Vibe had no ACP mode, and "do not plan a transport for it" became
+  a rule here. The entry point was simply a different binary, already installed. **One
+  negative probe is not a capability audit** — check the provider's own docs before
+  recording something as impossible, and prefer "not wired yet" to "impossible" unless you
+  have looked.
+
+  Rules for anything added here:
+
+  - **A question nobody can answer is declined, never guessed.** No interaction channel, a cancelled turn, or an answer whose id does not match the question all mean `decline`. Fabricating an approval is the one bug that lets an agent do what the user never agreed to.
+  - **Verify the mapping against the live CLI, not against a fixture.** Fixtures prove the shape and nothing else. An interactive transport that passes every fixture and asks nothing is the expected failure here, and it is silent. Ground the protocol from the source — `codex app-server generate-json-schema --out <dir>` dumps Codex's whole contract, and the installed `@anthropic-ai/claude-agent-sdk` is the reference for Claude's — then prove it with the ignored live tests:
+    ```sh
+    cargo test --test codex_live  -- --ignored --nocapture
+    cargo test --test claude_live -- --ignored --nocapture
+    cargo test --test vibe_live   -- --ignored --nocapture
+    cargo test --lib -- --ignored --nocapture   # the real dialog against all three
+    ```
+  - **A live test that stops at `RunEvent`s does not test the transcript.** Every question can be carried correctly and the screen still be wrong. Fold the events into an `AgentRun` — the same tree the TUI renders — and assert on what the user would see: each tool drawn once, no tool named after a message type, nothing left spinning. That assertion is what found Vibe re-announcing one `tool_call` id twice to refine its title, which no `RunEvent`-level count would have shown.
+  - **A live test must use a command that mutates.** Claude auto-allows read-only Bash (`cat`, `ls`), so a test built on one passes while proving nothing — "it didn't ask" is not evidence the transport is broken. The Claude tests assert on a file that must or must not still exist, which is the only thing a response that never arrived cannot fake.
+  - **Do not add a second parser — but do check which transcoder you need.** Notifications go to `transcode/`, never re-read here. Which one is a real question: Claude's stream-json is the same shape `--print` emits, so it reuses `transcode::for_provider`, while Codex's app-server and ACP each have their own (`transcode::codex_app_server`, `transcode::acp`).
+
+    A second cautionary tale, because this too was written into this file as fact — "both transports carry the same payloads their one-shot modes emit". Codex's do not. `codex exec --json` says `agent_message` and `command_execution`; the app-server says `agentMessage` and `commandExecution`, adds items for the user's own message, and streams prose as deltas. The two were close enough to look identical and were wired together. **Nothing failed.** Every unrecognised item fell through the transcoder's "must be a tool call" arm, so the turn ran, the questions worked, the answer arrived — and the transcript showed a `✓ userMessage` tool, a `reasoning` tool spinning forever, and every command drawn twice. A test asserted the wiring and passed, because it fed the app-server transcoder an `exec --json` payload the app-server never sends. **Two formats being nearly the same is a reason to keep them apart, not to merge them**, and a fallback arm that renders the unknown will hide the mistake from everything except a screenshot.
+  - **Narrate the end of the turn.** A transport owns its whole turn, so nothing above it knows when the turn is over — call `interactive::finish`, which sends `RunEvent::Finished`. All three transports forgot at once, and nothing failed there either: the runs simply kept their spinner and their "thinking" label forever, and never printed what they cost. `ChatProgress::RunFinished` settles a run the orchestrator knows has ended, but it is a backstop — only the run's own `Finished` knows whether it *succeeded*.
+  - The providers' asking policies are not degrees of one thing. Codex: `untrusted` asks before running an untrusted command (this is "ask each time"), while `on-request` only asks when the model wants out of the sandbox — a sandboxed turn under it asks nothing. Claude: `--permission-prompt-tool stdio` is what routes decisions to Ducky at all; without it Claude decides for itself.
+  - `ExitPlanMode` is the one tool call that is really a question, and it is why `InteractionKind::PlanReview` exists. Rejecting a plan sends the user's feedback back as the denial message, so Claude re-plans instead of stopping.
+- `src/transcode/`: one state machine per **wire format**, translating it into `RunEvent`. **This is the layer that is supposed to be the only place parsing a provider's JSON** — see the debt note below. Each is tested against a real recorded stream in `tests/fixtures/streams/`; re-record those rather than hand-editing them.
+
+  Per format, not per provider: `for_provider` covers each CLI's own stdout, while `acp()` and `codex_app_server()` are keyed by protocol because a provider can speak more than one. Codex speaks two, Vibe speaks its own and ACP, and ACP is a standard any agent may speak. Which transcoder a turn needs therefore depends on *how it was run*, and that is the transport's business rather than the provider's.
+- `src/config.rs`: the persisted config, including each provider's non-interactive command line.
+
+**The domain**
+
+- `src/agent/`: what a run *is*, independent of who ran it. `event.rs` holds `RunEvent`, the one vocabulary every provider's output is translated into, and `AgentPath`, which names an agent by the calls that spawned it. `tree.rs` folds those events into the tree the UI renders: agents owning prose, tool calls, and other agents, with per-agent token attribution. The tree is serializable and wall-clocked, because `session` stores it and reads it back.
+- `src/session/`: **a Ducky conversation, which is not a provider conversation.** A provider's session holds only the turns that provider served; a Ducky conversation outlives that, because it moves between providers. `Conversation::continue_with` is the single rule for how any given provider is spoken to: the one that answered last is *resumed* (it already holds the context), and anyone else is *handed the conversation as text*. That is what makes a quota failover lossless, and it is why prompt assembly lives here and not in the UI — only something that can rebuild the prompt for a different provider can change its mind about who serves a turn.
+- `src/routing/`: `mod.rs` classifies the task and decides the route; `policy.rs` holds the user-defined provider policy, quota snapshots, and scoring.
+- `src/trust/`: whether agents may work in this directory. `mod.rs` remembers the answer, `preflight.rs` works out whether the question needs asking and for which provider.
+- `src/usage/`: `mod.rs` is what Ducky observed, `quota.rs` is what a provider reported about its own limits, `native.rs` asks the provider's account API. Three different things; keep them apart.
+- `src/history/`: each provider's own on-disk chat store behind one `ProviderHistory` trait, one reader per provider. This is the *other* kind of restore: prose only, and only that provider's half of the conversation.
+- `src/orchestrator.rs`: drives one turn end to end and narrates it as it goes — including re-routing it. A lead that reports itself out of quota (`provider::limits`) has not failed the turn: it goes into cooldown, and the turn is re-run by whoever routing picks instead. The cooldown is the whole mechanism — it stamps `ProviderStatus::cooldown_until`, and every routing rule already refuses an unavailable provider, so nothing in `routing/` needed to learn about quota exhaustion. A provider the user *locked* is never routed around; that is reported instead.
+- `src/store.rs`: Ducky's own records — the ledger of turns it ran (`SessionRecord`), and the conversations it is having, stored whole as JSON documents.
+- `src/confirm.rs`, `src/worktree.rs`: the non-interactive `ducky run` path. `confirm.rs` asks the user the y/N questions that path needs, and is the **only** module in the crate that reads stdin.
+
+**The interface**
+
+- `src/ui/`: the terminal. `mod.rs` owns `App` and the event loop; each sibling owns one job and holds its own slice of `impl App`: `chat.rs` (a turn: send, stream, settle), `command.rs` (slash commands), `composer.rs` (the prompt line and footer), `transcript.rs` (the conversation, including nested sub-agents), `panel.rs` + `pages.rs` (the overlay and its five tabs), `gauge.rs` (quota bars), `session.rs` (native session strip), `picker.rs` + `restore.rs` (restoring a chat), `trust.rs` (the trust dialog), `format.rs` (shared formatting). Nothing below `ui` knows the UI exists.
+
+  `App::conversation` is the session state, and it is the *only* copy of it: the selection, the approval mode, the sub-agent switch and the provider sessions all live on the `Conversation`, so that resuming one restores what it was being had under. `App::entries` is the screen — the same turns plus the status cards and the run currently streaming — and is derived from the conversation, never the other way round. Anything that starts to look like a second copy of conversation state (a `resume_target`, a session list kept alongside) belongs on the `Conversation` instead; that duplication is what the session module was introduced to end.
+
+Items moved out of `ui/mod.rs` are `pub(super)`, which is visible inside `ui` and
+nowhere else. Keep it that way: if something in `ui` needs to be `pub`, that is a
+sign it belongs in the domain, not the interface.
+
+**Known debt.** `transcode/` is *not yet* the only JSON parser: `provider/metadata.rs`,
+`usage/quota.rs`, `usage/mod.rs` and `provider/display.rs` still sniff provider JSON
+independently, and `ui/chat.rs::finish_chat` re-derives the session id, model, and
+usage from the raw log even though the stream already delivered them as `RunEvent`s.
+`retitle_run` exists only to reconcile the two. Collapse these into the stream rather
+than adding a sixth parser.
+
+*Approval* now means exactly one thing: `provider::approval::ApprovalMode`, how much a
+turn may do without asking. The y/N questions `ducky run` puts to the user on the
+terminal are `crate::confirm`, which is the asking. Keep those two apart.
+
+`CommandAdapter` still branches on the provider it is running: `--model` is withheld
+from Mistral, and `resume_args` matches on the id. Each such branch is provider
+knowledge living outside `config.toml`, and is why adding a provider still touches more
+than one file. `strengths` is matched against `TaskKind::strength` by string equality,
+so a word outside that vocabulary is silently inert rather than an error; the shipped
+defaults are covered by a test, but a user's `config.toml` is not validated.
 
 ## Product vocabulary
 
@@ -85,7 +156,7 @@ Treat provider output as an evolving external protocol:
 
 A provider's own safety guard is not Ducky's to waive:
 
-- Anything Ducky can predict a provider will do to an unvouched-for directory belongs in `src/preflight.rs`, checked before a session is created or a request is spent. Codex refuses a directory git does not track (`TrustNeed::Refuses`), because its `workspace-write` edits could not be undone there. Vibe runs but drops the project's `AGENTS.md` (`TrustNeed::Degrades`). State the consequence each provider actually has; do not flatten them into one warning.
+- Anything Ducky can predict a provider will do to an unvouched-for directory belongs in `src/trust/preflight.rs`, checked before a session is created or a request is spent. Codex refuses a directory git does not track (`TrustNeed::Refuses`), because its `workspace-write` edits could not be undone there. Vibe runs but drops the project's `AGENTS.md` (`TrustNeed::Degrades`). State the consequence each provider actually has; do not flatten them into one warning.
 - Put it to the user as a question, not a failed request: what will happen, why, and what they are agreeing to. Never bypass another tool's guard on the user's behalf, and never quietly. The prompt that raised the question rides on it, so answering resends the turn instead of making the user retype it.
 - An answer applies to the session. It reaches `~/.config/ducky/trust.toml` only when the user ticks "don't ask again": "yes, just this once" must never become "yes, forever". This is the split Vibe draws between `trusted_folders.toml` and `--trust`.
 - Trust is Ducky's own and is only ever passed outward, per invocation — `--skip-git-repo-check` to Codex, `--trust` to Vibe. Never write to a provider's trust file. Read one only to avoid asking a question that provider has already had answered.
@@ -100,7 +171,7 @@ Quota data must remain honest:
 - Only provider-reported account windows may steer routing. A session-context metric, such as Vibe's, is not subscription quota. A provider that reports nothing stays `unknown`; the routing policy decides how to rank it and must never invent a percentage.
 - Do not combine incompatible windows into a global percentage. A global summary may report how many providers have known data.
 
-Live status collectors are in `src/native_usage.rs`: Claude uses the OAuth service behind `/usage`, Codex uses app-server `account/rateLimits/read`, Gemini uses Code Assist `retrieveUserQuota`, and Vibe uses ACP/persisted session context usage. Keep credentials out of process arguments and logs. Treat Vibe context usage as a session-context metric, not an account subscription quota.
+Live status collectors are in `src/usage/native.rs`: Claude uses the OAuth service behind `/usage`, Codex uses app-server `account/rateLimits/read`, Gemini uses Code Assist `retrieveUserQuota`, and Vibe uses ACP/persisted session context usage. Keep credentials out of process arguments and logs. Treat Vibe context usage as a session-context metric, not an account subscription quota.
 
 Provider CLI behavior and model IDs change. Before changing command flags or hard-coded models, verify against the installed CLI help and current official provider documentation.
 
@@ -168,7 +239,7 @@ Two different things are called a sub-agent, and both are drawn by the same code
 - **Ducky's reviewer.** A second provider CLI Ducky runs against the same task. Optional, controlled by `/agents auto|off`; in automatic mode routing policy decides whether a task warrants review. Do not imply that every task launches multiple agents.
 - **A provider's own sub-agents.** Agents a provider spawns for itself, such as Claude's `Agent` tool. Ducky does not request these and cannot control them; it only reports them.
 
-Both are an [`AgentRun`](src/agent_tree.rs) with a root agent, so the transcript, the `/agents` roster, and per-agent token attribution treat them alike. A run is a *tree*: an agent owns prose, tool calls, and other agents, in the order they happened.
+Both are an [`AgentRun`](src/agent/tree.rs) with a root agent, so the transcript, the `/agents` roster, and per-agent token attribution treat them alike. A run is a *tree*: an agent owns prose, tool calls, and other agents, in the order they happened.
 
 Nesting is detected from the shape of the stream, never from a tool's name. A tool call becomes an agent when the provider says so (Claude's `subagent_type`) **or** when events start arriving that claim it as their parent. The spawning tool was called `Task` and is now called `Agent`; keying on the name would break on the next rename.
 

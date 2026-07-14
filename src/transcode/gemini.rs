@@ -7,9 +7,9 @@
 
 use super::Transcoder;
 use crate::{
-    metadata::{ModelIdentity, friendly_model_name},
+    agent::event::{AgentPath, RunEvent, ToolOutcome},
     provider::ProviderId,
-    run_event::{AgentPath, RunEvent, ToolOutcome},
+    provider::metadata::{ModelIdentity, friendly_model_name},
     usage::UsageSample,
 };
 use serde_json::Value;

@@ -5,12 +5,14 @@
 //! because a stream only becomes a tree once earlier lines are remembered: a
 //! tool call is just a tool call until something claims it as a parent.
 
+mod acp;
 mod claude;
 mod codex;
+mod codex_app_server;
 mod gemini;
 mod vibe;
 
-use crate::{provider::ProviderId, run_event::RunEvent};
+use crate::{agent::event::RunEvent, provider::ProviderId};
 
 /// Turns one provider's output stream into Ducky's narration.
 ///
@@ -30,6 +32,7 @@ pub trait Transcoder: Send {
     }
 }
 
+/// The transcoder for a provider's *own* stdout format.
 pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
     match provider {
         ProviderId::Claude => Box::new(claude::Claude::default()),
@@ -37,6 +40,29 @@ pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
         ProviderId::Gemini => Box::new(gemini::Gemini),
         ProviderId::Mistral => Box::new(vibe::Vibe),
     }
+}
+
+/// The transcoder for the Agent Client Protocol.
+///
+/// Not keyed by provider, because ACP is a standard: a provider speaks it or it
+/// does not, and the ones that do all sound the same. Vibe reaches it through
+/// `vibe-acp`, which emits ACP rather than its own `--output streaming` format —
+/// so which transcoder a Vibe turn needs depends on how it was run, and that is
+/// the transport's business rather than the provider's.
+pub fn acp() -> Box<dyn Transcoder> {
+    Box::new(acp::Acp)
+}
+
+/// The transcoder for `codex app-server`'s JSON-RPC notifications.
+///
+/// Separate from [`for_provider`]'s Codex, which reads `codex exec --json`. The
+/// two look alike enough to be mistaken for one — both narrate "items" — but the
+/// app-server's are camelCase, include the user's own message, and stream prose
+/// as deltas. Feeding one to the other loses nothing loudly; it just draws
+/// nonsense. Which transcoder a Codex turn needs depends on how it was run, and
+/// that is the transport's business rather than the provider's.
+pub fn codex_app_server() -> Box<dyn Transcoder> {
+    Box::new(codex_app_server::AppServer::default())
 }
 
 /// Collect every event a recorded stream produces. Used by the fixture tests and
@@ -55,7 +81,7 @@ pub fn transcode_all(provider: ProviderId, stream: &str) -> Vec<RunEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_event::AgentPath;
+    use crate::agent::event::AgentPath;
 
     /// Every provider must at least narrate the assistant's prose, or the
     /// transcript is empty no matter how good the tree is.

@@ -1,0 +1,358 @@
+//! Compatibility and update diagnostics for provider CLIs.
+//!
+//! This module owns version policy and public release lookups. It never starts a
+//! provider CLI: `CommandAdapter` remains the subprocess boundary.
+
+use super::{ProviderId, ProviderStatus};
+use reqwest::Client;
+use serde::Deserialize;
+use std::{cmp::Ordering, collections::BTreeMap, fmt, time::Duration};
+
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A provider CLI release number, parsed independently of each CLI's prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+impl Version {
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// Finds the first `major.minor[.patch]` sequence in `--version` output.
+    pub fn parse(text: &str) -> Option<Self> {
+        for word in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+            let word = word.trim_matches('.');
+            let mut parts = word.split('.');
+            let Some(major) = parts.next().and_then(|part| part.parse().ok()) else {
+                continue;
+            };
+            let Some(minor) = parts.next().and_then(|part| part.parse().ok()) else {
+                continue;
+            };
+            let patch = match parts.next() {
+                Some(part) => match part.parse() {
+                    Ok(patch) => patch,
+                    Err(_) => continue,
+                },
+                None => 0,
+            };
+            if parts.next().is_none() {
+                return Some(Self::new(major, minor, patch));
+            }
+        }
+        None
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch))
+    }
+}
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Compatibility {
+    NotInstalled,
+    UnreadableVersion,
+    Unsupported {
+        installed: Version,
+        minimum: Version,
+    },
+    Supported {
+        installed: Version,
+        minimum: Version,
+    },
+}
+impl fmt::Display for Compatibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInstalled => f.write_str("not installed"),
+            Self::UnreadableVersion => f.write_str("cannot parse the CLI version"),
+            Self::Unsupported { installed, minimum } => {
+                write!(f, "unsupported ({installed}; requires >= {minimum})")
+            }
+            Self::Supported { installed, minimum } => {
+                write!(f, "supported ({installed}; minimum {minimum})")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    NotChecked,
+    Current { version: Version },
+    Available { installed: Version, latest: Version },
+    CouldNotCheck,
+}
+impl fmt::Display for UpdateStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotChecked => {
+                f.write_str("not checked (CLI is not installed or version is unreadable)")
+            }
+            Self::Current { version } => write!(f, "current ({version})"),
+            Self::Available { installed, latest } => {
+                write!(f, "available ({installed} -> {latest})")
+            }
+            Self::CouldNotCheck => f.write_str("could not check public release registry"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderDoctorResult {
+    pub provider: ProviderId,
+    pub compatibility: Compatibility,
+    pub update: UpdateStatus,
+    pub detail: Option<String>,
+}
+impl ProviderDoctorResult {
+    pub fn installed_text(&self) -> &'static str {
+        if matches!(self.compatibility, Compatibility::NotInstalled) {
+            "no"
+        } else {
+            "yes"
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    pub providers: Vec<ProviderDoctorResult>,
+}
+
+/// The public release-query boundary, so diagnostics stay testable offline.
+#[async_trait::async_trait]
+pub trait ReleaseLookup: Send + Sync {
+    async fn latest(&self, provider: ProviderId) -> Result<Version, ()>;
+}
+
+pub struct Doctor<L = RegistryLookup> {
+    lookup: L,
+}
+impl Doctor<RegistryLookup> {
+    pub fn new() -> Self {
+        Self {
+            lookup: RegistryLookup::new(),
+        }
+    }
+}
+impl Default for Doctor<RegistryLookup> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<L: ReleaseLookup> Doctor<L> {
+    pub fn with_lookup(lookup: L) -> Self {
+        Self { lookup }
+    }
+
+    pub async fn check(&self, statuses: BTreeMap<ProviderId, ProviderStatus>) -> DoctorReport {
+        let (claude, codex, gemini, mistral) = tokio::join!(
+            self.check_provider(ProviderId::Claude, statuses.get(&ProviderId::Claude)),
+            self.check_provider(ProviderId::Codex, statuses.get(&ProviderId::Codex)),
+            self.check_provider(ProviderId::Gemini, statuses.get(&ProviderId::Gemini)),
+            self.check_provider(ProviderId::Mistral, statuses.get(&ProviderId::Mistral)),
+        );
+        DoctorReport {
+            providers: vec![claude, codex, gemini, mistral],
+        }
+    }
+
+    async fn check_provider(
+        &self,
+        provider: ProviderId,
+        status: Option<&ProviderStatus>,
+    ) -> ProviderDoctorResult {
+        let Some(status) = status.filter(|status| status.installed) else {
+            return result(
+                provider,
+                Compatibility::NotInstalled,
+                UpdateStatus::NotChecked,
+                None,
+            );
+        };
+        let Some(installed) = status.version.as_deref().and_then(Version::parse) else {
+            return result(
+                provider,
+                Compatibility::UnreadableVersion,
+                UpdateStatus::NotChecked,
+                status.last_error.clone(),
+            );
+        };
+        let minimum = minimum_version(provider);
+        let compatibility = if installed < minimum {
+            Compatibility::Unsupported { installed, minimum }
+        } else {
+            Compatibility::Supported { installed, minimum }
+        };
+        let update = match self.lookup.latest(provider).await {
+            Ok(latest) if latest > installed => UpdateStatus::Available { installed, latest },
+            Ok(_) => UpdateStatus::Current { version: installed },
+            Err(()) => UpdateStatus::CouldNotCheck,
+        };
+        result(provider, compatibility, update, status.last_error.clone())
+    }
+}
+
+fn result(
+    provider: ProviderId,
+    compatibility: Compatibility,
+    update: UpdateStatus,
+    detail: Option<String>,
+) -> ProviderDoctorResult {
+    ProviderDoctorResult {
+        provider,
+        compatibility,
+        update,
+        detail,
+    }
+}
+
+/// Minimum releases that support Ducky's non-interactive stream invocation.
+/// Gemini 0.12 is additionally the first release Ducky supports for exact
+/// non-interactive resume (0.11 lacked that capability).
+fn minimum_version(provider: ProviderId) -> Version {
+    match provider {
+        ProviderId::Claude => Version::new(1, 0, 0),
+        ProviderId::Codex => Version::new(0, 1, 0),
+        ProviderId::Gemini => Version::new(0, 12, 0),
+        ProviderId::Mistral => Version::new(0, 1, 0),
+    }
+}
+
+pub struct RegistryLookup {
+    client: Client,
+}
+impl RegistryLookup {
+    fn new() -> Self {
+        Self {
+            client: Client::builder()
+                .timeout(UPDATE_TIMEOUT)
+                .build()
+                .expect("valid HTTP client"),
+        }
+    }
+}
+#[derive(Deserialize)]
+struct NpmRelease {
+    version: String,
+}
+#[derive(Deserialize)]
+struct PypiRelease {
+    info: PypiInfo,
+}
+#[derive(Deserialize)]
+struct PypiInfo {
+    version: String,
+}
+
+#[async_trait::async_trait]
+impl ReleaseLookup for RegistryLookup {
+    async fn latest(&self, provider: ProviderId) -> Result<Version, ()> {
+        let version = match provider {
+            ProviderId::Claude => npm(&self.client, "@anthropic-ai%2Fclaude-code").await?,
+            ProviderId::Codex => npm(&self.client, "@openai%2Fcodex").await?,
+            ProviderId::Gemini => npm(&self.client, "@google%2Fgemini-cli").await?,
+            ProviderId::Mistral => pypi(&self.client).await?,
+        };
+        Version::parse(&version).ok_or(())
+    }
+}
+
+async fn npm(client: &Client, package: &str) -> Result<String, ()> {
+    client
+        .get(format!("https://registry.npmjs.org/{package}/latest"))
+        .send()
+        .await
+        .map_err(|_| ())?
+        .error_for_status()
+        .map_err(|_| ())?
+        .json::<NpmRelease>()
+        .await
+        .map_err(|_| ())
+        .map(|release| release.version)
+}
+async fn pypi(client: &Client) -> Result<String, ()> {
+    client
+        .get("https://pypi.org/pypi/mistral-vibe/json")
+        .send()
+        .await
+        .map_err(|_| ())?
+        .error_for_status()
+        .map_err(|_| ())?
+        .json::<PypiRelease>()
+        .await
+        .map_err(|_| ())
+        .map(|release| release.info.version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::QuotaKnowledge;
+    use super::*;
+
+    struct StaticLookup(Result<Version, ()>);
+    #[async_trait::async_trait]
+    impl ReleaseLookup for StaticLookup {
+        async fn latest(&self, _: ProviderId) -> Result<Version, ()> {
+            self.0
+        }
+    }
+    fn status(provider: ProviderId, version: &str) -> ProviderStatus {
+        ProviderStatus {
+            id: provider,
+            enabled: true,
+            installed: true,
+            version: Some(version.into()),
+            quota: QuotaKnowledge::Unknown,
+            cooldown_until: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn parses_versions_embedded_in_cli_output() {
+        assert_eq!(
+            Version::parse("codex-cli 0.45.2 (abc)"),
+            Some(Version::new(0, 45, 2))
+        );
+        assert_eq!(Version::parse("v2.4"), Some(Version::new(2, 4, 0)));
+        assert_eq!(Version::parse("version unknown"), None);
+    }
+    #[tokio::test]
+    async fn identifies_unsupported_gemini_and_an_update() {
+        let doctor = Doctor::with_lookup(StaticLookup(Ok(Version::new(0, 13, 0))));
+        let item = doctor
+            .check_provider(
+                ProviderId::Gemini,
+                Some(&status(ProviderId::Gemini, "0.11.0")),
+            )
+            .await;
+        assert!(matches!(
+            item.compatibility,
+            Compatibility::Unsupported { .. }
+        ));
+        assert!(matches!(item.update, UpdateStatus::Available { .. }));
+    }
+}

@@ -14,6 +14,7 @@ Type `/` to open command completion. Use Up/Down to select and Tab to complete.
 
 ```text
 /status             Open the panel on session and routing state
+/stats              Open the panel on all-time local activity
 /usage              Open the panel on observed usage
 /usage <provider>   Print locally observed requests/tokens/cost
 /config             Open the panel on the loaded configuration
@@ -41,22 +42,22 @@ Type `/` to open command completion. Use Up/Down to select and Tab to complete.
 
 ## The panel
 
-`/status`, `/usage`, `/agents`, and `/config` all open one interactive panel over the transcript. Every tab is reachable from any of them with Tab/Shift-Tab, including Providers:
+`/status`, `/stats`, `/usage`, `/agents`, and `/config` all open one interactive panel over the transcript. Every tab is reachable from any of them with Tab/Shift-Tab, including Providers:
 
 ```text
- Status   Providers   Usage   Agents   Config
+ Status   Stats   Providers   Usage   Agents   Config
 ```
 
 | Key | Action |
 | --- | --- |
 | `←` `→` `Tab` `Shift-Tab` | Switch tab |
-| `1`–`5` | Jump straight to a tab |
+| `1`–`6` | Jump straight to a tab |
 | `s`, `Shift-←/→` | Switch section on a tab that has sub-tabs, such as Config |
 | `↑` `↓` `PgUp` `PgDn` `Home` `End` | Scroll; the panel reports how many lines are hidden above and below |
 | `r` | Refresh provider status and quota |
 | `Esc` `q` | Close |
 
-Status shows the version, working directory, config path, version control, current routing selection, effort, session tokens, and the captured provider chat. Providers shows per-provider health with quota bars. Usage separates this Ducky session, locally observed requests, and provider-reported limits — observed usage is never labeled as subscription quota. Config is a read-only view of the loaded file, split into Routing, Policy, and Providers sections.
+Status shows the version, working directory, config path, version control, current routing selection, effort, session tokens, and the captured provider chat. Stats provides all-time local session, conversation, outcome, provider, token, and cost totals. Providers shows per-provider health with quota bars. Usage separates this Ducky session, locally observed requests, and provider-reported limits — observed usage is never labeled as subscription quota. Config is a read-only view of the loaded file, split into Routing, Policy, and Providers sections.
 
 ## Trusting a directory
 
@@ -198,3 +199,8 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Tests never invoke external models or consume subscription quota.
+
+`ducky providers doctor` checks every configured CLI version against Ducky's
+supported minimum and consults its public release registry for an available newer
+version. It never installs or updates anything; unavailable release data is
+reported as `could not check`.
