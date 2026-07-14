@@ -1,0 +1,158 @@
+//! `vibe -p --output streaming`.
+//!
+//! Vibe speaks OpenAI chat messages rather than a bespoke event protocol: each
+//! line is a message with a `role`. There is no `type` field at all, which is
+//! why the old pointer-guessing display tipped Vibe's entire system prompt into
+//! the transcript — `/content` matched it. Only the assistant's turns are
+//! conversation; `system`, `user` and `tool` messages are scaffolding.
+
+use super::Transcoder;
+use crate::run_event::{AgentPath, RunEvent, ToolOutcome};
+use serde_json::Value;
+
+pub struct Vibe;
+
+impl Transcoder for Vibe {
+    fn line(&mut self, line: &str, out: &mut Vec<RunEvent>) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            // Vibe can also be configured to print for a human. That output is
+            // the answer, so it is shown rather than discarded.
+            if !line.trim().is_empty() {
+                out.push(RunEvent::Text {
+                    path: AgentPath::root(),
+                    chunk: line.to_owned(),
+                });
+            }
+            return;
+        };
+        let root = AgentPath::root();
+        match value.get("role").and_then(Value::as_str) {
+            Some("assistant") => {
+                if let Some(text) = value.get("reasoning_content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    out.push(RunEvent::Reasoning {
+                        path: root.clone(),
+                        chunk: text.to_owned(),
+                    });
+                }
+                if let Some(text) = value.get("content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    out.push(RunEvent::Text {
+                        path: root.clone(),
+                        chunk: text.to_owned(),
+                    });
+                }
+                for call in value
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map(|calls| calls.iter())
+                    .unwrap_or_default()
+                {
+                    let Some(id) = call.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let function = call.get("function");
+                    let name = function
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    out.push(RunEvent::ToolStarted {
+                        path: root.clone(),
+                        call: id.to_owned(),
+                        name: name.to_owned(),
+                        summary: arguments_summary(function).unwrap_or_else(|| name.to_owned()),
+                    });
+                }
+            }
+            Some("tool") => {
+                if let Some(call) = value.get("tool_call_id").and_then(Value::as_str) {
+                    out.push(RunEvent::ToolFinished {
+                        path: root,
+                        call: call.to_owned(),
+                        outcome: ToolOutcome::Ok,
+                    });
+                }
+            }
+            // The system prompt and the prompt Ducky just sent are not the
+            // assistant speaking.
+            _ => out.push(RunEvent::Note(line.to_owned())),
+        }
+    }
+}
+
+/// Vibe passes tool arguments as a JSON string, so the subject has to be pulled
+/// back out of it.
+fn arguments_summary(function: Option<&Value>) -> Option<String> {
+    let raw = function?.get("arguments")?;
+    let parsed = match raw {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok()?,
+        value => value.clone(),
+    };
+    ["file_path", "path", "command", "pattern", "query", "url"]
+        .iter()
+        .find_map(|key| parsed.get(*key).and_then(Value::as_str).map(str::to_owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{provider::ProviderId, transcode::transcode_all};
+
+    const STREAM: &str = include_str!("../../tests/fixtures/streams/vibe_tool.jsonl");
+
+    #[test]
+    fn only_the_assistant_speaks() {
+        let text = transcode_all(ProviderId::Mistral, STREAM)
+            .into_iter()
+            .filter_map(|event| match event {
+                RunEvent::Text { chunk, .. } => Some(chunk),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(text, "`pick_provider`, `classify`");
+    }
+
+    #[test]
+    fn the_read_it_performed_is_a_tool_call_that_completes() {
+        let events = transcode_all(ProviderId::Mistral, STREAM);
+        let started = events
+            .iter()
+            .find_map(|event| match event {
+                RunEvent::ToolStarted {
+                    call,
+                    name,
+                    summary,
+                    ..
+                } => Some((call.clone(), name.clone(), summary.clone())),
+                _ => None,
+            })
+            .expect("vibe read the file");
+        assert_eq!(started.1, "read");
+        assert!(started.2.contains("router.py"), "{:?}", started.2);
+        assert!(events.iter().any(|event| {
+            matches!(event, RunEvent::ToolFinished { call, .. } if *call == started.0)
+        }));
+    }
+
+    #[test]
+    fn its_thinking_is_kept_apart_from_its_answer() {
+        assert!(
+            transcode_all(ProviderId::Mistral, STREAM)
+                .iter()
+                .any(|event| matches!(event, RunEvent::Reasoning { .. })),
+            "vibe reports reasoning_content and it is not prose"
+        );
+    }
+
+    /// Vibe printing for a human is a supported configuration, not a protocol
+    /// error, so the answer still reaches the transcript.
+    #[test]
+    fn plain_text_output_is_still_shown() {
+        let events = transcode_all(ProviderId::Mistral, "just a sentence\n");
+        assert!(events.iter().any(
+            |event| matches!(event, RunEvent::Text { chunk, .. } if chunk == "just a sentence")
+        ));
+    }
+}

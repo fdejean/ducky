@@ -1,0 +1,5 @@
+/target
+/.ducky
+*.db
+*.db-shm
+*.db-wal

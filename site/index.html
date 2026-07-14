@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ducky — one CLI to rule them all</title>
+<meta name="description" content="One terminal for Claude Code, Codex, Gemini CLI and Mistral Vibe. Routes by quota. Ejects into the native CLI." />
+<meta property="og:title" content="Ducky — one CLI to rule them all" />
+<meta property="og:description" content="Sick of switching agents?" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🦆</text></svg>" />
+<style>
+  :root{
+    --bg:#0a0b0d; --fg:#eef2f7; --dim:#5f6875; --line:#1b1f26;
+    --duck:#f5c542; --pond:#3ec3d5; --ok:#4ec9a0; --warn:#e8b04b; --bad:#e2685f;
+    --claude:#d97757; --codex:#c9d1dc; --gemini:#6ea8fe; --mistral:#ff8205;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{background:var(--bg);color:var(--fg);font-family:var(--sans);line-height:1.5;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+    background:radial-gradient(760px 520px at 72% -10%,rgba(245,197,66,.10),transparent 70%),
+               radial-gradient(640px 520px at 6% 8%,rgba(62,195,213,.06),transparent 70%);}
+  .w{width:100%;max-width:1080px;margin:0 auto;padding:0 28px;position:relative;z-index:1}
+  a{color:inherit;text-decoration:none}
+  code,pre{font-family:var(--mono)}
+
+  /* ---- nav ---- */
+  nav{display:flex;align-items:center;gap:22px;height:64px}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:600;margin-right:auto;letter-spacing:-.01em}
+  .brand span.d{font-size:19px;filter:drop-shadow(0 0 12px rgba(245,197,66,.5))}
+  nav a.g{font-family:var(--mono);font-size:12.5px;color:var(--dim);transition:color .2s}
+  nav a.g:hover{color:var(--fg)}
+
+  /* ---- hero ---- */
+  .hero{padding:110px 0 40px;text-align:center}
+  @media(max-width:700px){.hero{padding:70px 0 30px}}
+  h1{font-size:clamp(40px,7.4vw,84px);line-height:.98;letter-spacing:-.045em;font-weight:700}
+  h1 .q{display:block;color:var(--dim);font-size:clamp(16px,2vw,22px);font-weight:500;letter-spacing:-.01em;margin-bottom:20px}
+  h1 .r{background:linear-gradient(96deg,var(--duck),#ffe291 46%,#f2794b);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .cmd{margin:38px auto 0;display:inline-flex;align-items:center;gap:12px;font-family:var(--mono);font-size:13.5px;
+       border:1px solid var(--line);border-radius:10px;padding:11px 15px;background:#0e1014}
+  .cmd .p{color:var(--duck)}
+  .cmd button{border:0;background:transparent;color:var(--dim);font-family:var(--mono);font-size:11px;cursor:pointer;padding:3px 6px;border-radius:5px}
+  .cmd button:hover{color:var(--fg);background:#171b21}
+
+  /* ---- sections ---- */
+  section{padding:120px 0}
+  @media(max-width:700px){section{padding:78px 0}}
+  .tag{font-family:var(--mono);font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--dim);text-align:center;margin-bottom:56px}
+  .tag b{color:var(--duck);font-weight:400}
+  h2{font-size:clamp(24px,3.2vw,34px);letter-spacing:-.03em;font-weight:650;text-align:center;line-height:1.2}
+  h2 em{font-style:normal;color:var(--dim)}
+  .cap{margin:22px auto 0;text-align:center;color:var(--dim);font-size:14.5px;max-width:34ch}
+
+  /* ---- router graphic ---- */
+  .board{margin:0 auto;max-width:820px}
+  .lane{display:grid;grid-template-columns:96px 1fr 96px;align-items:center;gap:16px;padding:13px 0;
+        opacity:.34;transition:opacity .5s ease}
+  .lane.on{opacity:1}
+  .lane .who{font-family:var(--mono);font-size:13px;display:flex;align-items:center;gap:8px;justify-content:flex-end}
+  .lane .who i{width:7px;height:7px;border-radius:2px;display:block}
+  .wire{position:relative;height:2px;background:var(--line);border-radius:2px;overflow:visible}
+  .wire .fill{position:absolute;inset:0;width:0;border-radius:2px;background:linear-gradient(90deg,transparent,var(--duck));transition:width .55s cubic-bezier(.4,0,.2,1)}
+  .lane.on .wire .fill{width:100%}
+  .lane.on .wire::after{content:"";position:absolute;right:-3px;top:-3px;width:8px;height:8px;border-radius:50%;
+        background:var(--duck);box-shadow:0 0 14px var(--duck);animation:blip 1.6s ease-in-out infinite}
+  @keyframes blip{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(.7);opacity:.6}}
+  .lane .verdict{font-family:var(--mono);font-size:11.5px;color:var(--dim);text-align:left;white-space:nowrap}
+  .lane.on .verdict{color:var(--ok)}
+  .lane.blocked .verdict{color:var(--bad)}
+  .gauge{width:26px;height:26px;flex:none}
+  .gauge circle{fill:none;stroke-width:3}
+  .gauge .bgc{stroke:#1e232b}
+  .gauge .fgc{stroke:var(--ok);stroke-linecap:round;transform:rotate(-90deg);transform-origin:50% 50%;transition:stroke-dashoffset .7s ease,stroke .4s}
+  .lane.hot .gauge .fgc{stroke:var(--warn)}
+  .lane.blocked .gauge .fgc{stroke:var(--bad)}
+  .lane.unknown .gauge .fgc{stroke:#2a3039}
+
+  .prompt{font-family:var(--mono);font-size:14px;color:var(--fg);text-align:center;margin-bottom:34px;min-height:22px}
+  .prompt .c{color:var(--duck)}
+  .prompt .k{color:var(--dim)}
+
+  /* ---- eject ---- */
+  .stage{position:relative;max-width:760px;margin:0 auto;height:330px;perspective:1400px}
+  .pane{position:absolute;inset:0;border:1px solid var(--line);border-radius:14px;background:#0d0f13;
+        font-family:var(--mono);font-size:12.5px;overflow:hidden;
+        box-shadow:0 40px 90px -40px rgba(0,0,0,.9);transition:transform .9s cubic-bezier(.22,.61,.36,1),opacity .7s ease}
+  .pane .bar{display:flex;gap:7px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .pane .bar i{width:9px;height:9px;border-radius:50%;display:block}
+  .pane .bar b{margin-left:6px;color:var(--dim);font-weight:400;font-size:11.5px}
+  .pane .body{padding:16px 18px;line-height:1.7}
+  .row{white-space:pre;overflow:hidden}
+  .d{color:var(--dim)}.y{color:var(--duck)}.g{color:var(--ok)}.o{color:#f2794b}.p{color:var(--pond)}
+  #ducky{transform:translateZ(0) rotateX(0) translateY(0);opacity:1;z-index:2}
+  #native{transform:translateY(38px) scale(.96);opacity:0;z-index:1}
+  .stage.eject #ducky{transform:rotateX(9deg) translateY(-26px) scale(.97);opacity:0}
+  .stage.eject #native{transform:none;opacity:1}
+  .key{display:flex;justify-content:center;margin-top:26px;font-family:var(--mono);font-size:12px;color:var(--dim);gap:10px;align-items:center}
+  .key kbd{border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:2px 8px;color:var(--duck);background:#0e1014}
+
+  /* ---- matrix ---- */
+  .grid{max-width:820px;margin:0 auto;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#0d0f13}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;font-family:var(--mono)}
+  th,td{padding:15px 18px;text-align:left;border-bottom:1px solid var(--line)}
+  thead th{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);font-weight:400}
+  tbody tr:last-child td{border-bottom:0}
+  td{color:var(--dim)}
+  td.t{color:var(--duck)}
+
+  /* ---- commands ---- */
+  .keys{max-width:820px;margin:0 auto;display:flex;flex-wrap:wrap;gap:9px;justify-content:center}
+  .keys span{font-family:var(--mono);font-size:13px;color:var(--dim);border:1px solid var(--line);border-radius:8px;
+    padding:7px 12px;transition:color .2s,border-color .2s,transform .2s;cursor:default}
+  .keys span:hover{color:var(--duck);border-color:#3a3320;transform:translateY(-1px)}
+
+  /* ---- install ---- */
+  .install{max-width:560px;margin:0 auto;border:1px solid var(--line);border-radius:14px;background:#0d0f13;padding:22px 24px;
+    font-family:var(--mono);font-size:13.5px;line-height:2.1}
+  .install .p{color:var(--duck);user-select:none}
+  .install .c{color:var(--dim)}
+
+  /* ---- close ---- */
+  .close{text-align:center;padding:130px 0 110px}
+  .close .duck{font-size:46px;display:block;margin-bottom:26px;animation:bob 3.8s ease-in-out infinite;filter:drop-shadow(0 14px 40px rgba(245,197,66,.35))}
+  @keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-9px)}}
+  footer{border-top:1px solid var(--line);padding:26px 0;font-family:var(--mono);font-size:12px;color:var(--dim)}
+  .foot{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+  .foot a:hover{color:var(--fg)}
+
+  .rv{opacity:0;transform:translateY(16px);transition:opacity .7s cubic-bezier(.22,.61,.36,1),transform .7s cubic-bezier(.22,.61,.36,1)}
+  .rv.in{opacity:1;transform:none}
+  @media(prefers-reduced-motion:reduce){
+    .rv{opacity:1;transform:none;transition:none}
+    .close .duck,.lane.on .wire::after{animation:none}
+    html{scroll-behavior:auto}
+  }
+</style>
+</head>
+<body>
+
+<div class="w"><nav>
+  <a class="brand" href="#"><span class="d">🦆</span> Ducky</a>
+  <a class="g" href="https://github.com/flocoding/ducky">github ↗</a>
+</nav></div>
+
+<header class="hero w">
+  <h1>
+    <span class="q">Sick of switching agents?</span>
+    <span class="r">One CLI to<br />rule them all.</span>
+  </h1>
+  <div class="cmd">
+    <span class="p">$</span><code id="i">cargo install ducky-cli</code>
+    <button id="cp">copy</button>
+  </div>
+</header>
+
+<!-- ROUTER -->
+<section>
+  <div class="w">
+    <div class="tag rv">one prompt <b>→</b> the right subscription</div>
+    <div class="board rv">
+      <div class="prompt" id="prompt"></div>
+
+      <div class="lane" data-p="claude">
+        <div class="who"><svg class="gauge" viewBox="0 0 32 32"><circle class="bgc" cx="16" cy="16" r="13"/><circle class="fgc" cx="16" cy="16" r="13" stroke-dasharray="81.7" stroke-dashoffset="81.7"/></svg><i style="background:var(--claude)"></i>claude</div>
+        <div class="wire"><span class="fill"></span></div>
+        <div class="verdict"></div>
+      </div>
+      <div class="lane" data-p="codex">
+        <div class="who"><svg class="gauge" viewBox="0 0 32 32"><circle class="bgc" cx="16" cy="16" r="13"/><circle class="fgc" cx="16" cy="16" r="13" stroke-dasharray="81.7" stroke-dashoffset="81.7"/></svg><i style="background:var(--codex)"></i>codex</div>
+        <div class="wire"><span class="fill"></span></div>
+        <div class="verdict"></div>
+      </div>
+      <div class="lane" data-p="gemini">
+        <div class="who"><svg class="gauge" viewBox="0 0 32 32"><circle class="bgc" cx="16" cy="16" r="13"/><circle class="fgc" cx="16" cy="16" r="13" stroke-dasharray="81.7" stroke-dashoffset="81.7"/></svg><i style="background:var(--gemini)"></i>gemini</div>
+        <div class="wire"><span class="fill"></span></div>
+        <div class="verdict"></div>
+      </div>
+      <div class="lane" data-p="vibe">
+        <div class="who"><svg class="gauge" viewBox="0 0 32 32"><circle class="bgc" cx="16" cy="16" r="13"/><circle class="fgc" cx="16" cy="16" r="13" stroke-dasharray="81.7" stroke-dashoffset="81.7"/></svg><i style="background:var(--mistral)"></i>vibe</div>
+        <div class="wire"><span class="fill"></span></div>
+        <div class="verdict"></div>
+      </div>
+    </div>
+    <p class="cap rv">Rings are real quota. Empty means the provider reported nothing — never zero.</p>
+  </div>
+</section>
+
+<!-- EJECT -->
+<section style="border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:rgba(255,255,255,.012)">
+  <div class="w">
+    <div class="tag rv">and when you want the real thing <b>→</b> eject</div>
+
+    <div class="stage rv" id="stage">
+      <div class="pane" id="ducky">
+        <div class="bar"><i style="background:#e2685f"></i><i style="background:#e8b04b"></i><i style="background:#4ec9a0"></i><b>ducky</b></div>
+        <div class="body">
+<div class="row"><span class="d">┌──────────────────────────────────────────────┐</span></div>
+<div class="row"><span class="d">│</span> <span class="y">›</span>                                            <span class="d">│</span></div>
+<div class="row"><span class="d">└──────────────────────────────────────────────┘</span></div>
+<div class="row">&nbsp;</div>
+<div class="row"><span class="y">  ●</span> claude <span class="g">ready</span>   <span class="d">○ codex   ○ gemini   ○ vibe</span></div>
+<div class="row"><span class="d">  session 9f3c…21ab</span></div>
+<div class="row">&nbsp;</div>
+<div class="row"><span class="d">  ←/→ select</span>   <span class="o">⏎</span> <span class="d">open in native cli</span></div>
+        </div>
+      </div>
+
+      <div class="pane" id="native">
+        <div class="bar"><i style="background:#e2685f"></i><i style="background:#e8b04b"></i><i style="background:#4ec9a0"></i><b>claude</b></div>
+        <div class="body">
+<div class="row"><span class="o">✻</span> <span class="d">Welcome back to Claude Code</span></div>
+<div class="row">&nbsp;</div>
+<div class="row"><span class="d">  resumed</span> <span class="p">9f3c…21ab</span> <span class="d">— same conversation</span></div>
+<div class="row">&nbsp;</div>
+<div class="row"><span class="d">  ⏵⏵ payment retries · 3 files · +148 −37</span></div>
+<div class="row">&nbsp;</div>
+<div class="row"><span class="d">╭──────────────────────────────────────────────╮</span></div>
+<div class="row"><span class="d">│</span> <span class="o">&gt;</span>                                            <span class="d">│</span></div>
+<div class="row"><span class="d">╰──────────────────────────────────────────────╯</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="key rv"><kbd>⏎</kbd> same session · zero copy-paste · <kbd>Esc</kbd> back</div>
+  </div>
+</section>
+
+<!-- TIERS -->
+<section>
+  <div class="w">
+    <div class="tag rv">ask for capability <b>→</b> not a model id</div>
+    <div class="grid rv">
+      <table>
+        <thead><tr><th></th><th>claude</th><th>codex</th><th>gemini</th><th>vibe</th></tr></thead>
+        <tbody>
+          <tr><td class="t">/tier frontier</td><td>Opus</td><td>GPT-5.6 Sol</td><td>Pro</td><td>Medium</td></tr>
+          <tr><td class="t">/tier balanced</td><td>Sonnet</td><td>GPT-5.6 Terra</td><td>Flash</td><td>Medium</td></tr>
+          <tr><td class="t">/tier fast</td><td>Haiku</td><td>GPT-5.6 Luna</td><td>Flash Lite</td><td>Devstral Small</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- COMMANDS -->
+<section style="padding-top:0">
+  <div class="w">
+    <div class="tag rv">type <b>/</b></div>
+    <div class="keys rv">
+      <span>/provider</span><span>/model</span><span>/tier</span><span>/routing</span><span>/resume</span>
+      <span>/session</span><span>/providers</span><span>/usage</span><span>/status</span><span>/agents</span>
+      <span>/config</span><span>/details</span><span>/new</span><span>/quit</span>
+    </div>
+  </div>
+</section>
+
+<!-- INSTALL -->
+<section id="install" style="border-top:1px solid var(--line);background:rgba(255,255,255,.012)">
+  <div class="w">
+    <div class="tag rv">install</div>
+    <div class="install rv">
+<div><span class="p">$</span> cargo install ducky-cli</div>
+<div><span class="p">$</span> ducky config --init</div>
+<div><span class="p">$</span> ducky</div>
+<div style="height:10px"></div>
+<div class="c"># bring your own subscriptions:</div>
+<div class="c"># claude · codex · gemini · vibe</div>
+    </div>
+  </div>
+</section>
+
+<section class="close">
+  <div class="w">
+    <span class="duck">🦆</span>
+    <h2>Stop switching. <em>Start shipping.</em></h2>
+  </div>
+</section>
+
+<footer><div class="w foot">
+  <span>🦆 ducky-cli 0.3.0 · MIT · rust</span>
+  <span><a href="https://github.com/flocoding/ducky">github</a> · <a href="https://crates.io/crates/ducky-cli">crates.io</a></span>
+  <span>no telemetry</span>
+</div></footer>
+
+<script>
+(function(){
+  var reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  document.getElementById('cp').onclick = function(){
+    navigator.clipboard.writeText(document.getElementById('i').textContent).then(function(){
+      var b = document.getElementById('cp'); b.textContent='copied';
+      setTimeout(function(){ b.textContent='copy'; },1400);
+    });
+  };
+
+  var io = new IntersectionObserver(function(es){
+    es.forEach(function(e){ if(e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target); } });
+  },{threshold:.12, rootMargin:'0px 0px -6% 0px'});
+  document.querySelectorAll('.rv').forEach(function(el){ io.observe(el); });
+
+  /* ---------- router switchboard ---------- */
+  var C = 2*Math.PI*13;
+  var lanes = {};
+  document.querySelectorAll('.lane').forEach(function(l){ lanes[l.dataset.p] = l; });
+
+  var scenes = [
+    { ask:'refactor the payment retry logic',
+      s:{ claude:{q:39,v:'implementation · picked',pick:1},
+          codex :{q:84,v:'84% used · over limit',block:1},
+          gemini:{q:23,v:'no frontier model'},
+          vibe  :{q:null,v:'quota unknown'} } },
+    { ask:'audit auth for injection paths',
+      s:{ claude:{q:71,v:'preserving quota',hot:1},
+          codex :{q:18,v:'review · picked',pick:1},
+          gemini:{q:23,v:'weaker task fit'},
+          vibe  :{q:null,v:'quota unknown'} } },
+    { ask:'compare these two schema designs',
+      s:{ claude:{q:88,v:'88% used · over limit',block:1},
+          codex :{q:62,v:'weaker task fit',hot:1},
+          gemini:{q:23,v:'research · picked',pick:1},
+          vibe  :{q:null,v:'quota unknown'} } },
+    { ask:'/provider vibe',
+      s:{ claude:{q:88,v:'locked out by you',block:1},
+          codex :{q:62,v:'locked out by you',block:1},
+          gemini:{q:23,v:'locked out by you',block:1},
+          vibe  :{q:null,v:'your lock always wins',pick:1} } }
+  ];
+
+  var promptEl = document.getElementById('prompt');
+  var n = 0, started = false;
+
+  function paint(scene){
+    promptEl.innerHTML = '<span class="c">›</span> ' + scene.ask + ' <span class="k">▏</span>';
+    Object.keys(scene.s).forEach(function(k){
+      var st = scene.s[k], l = lanes[k];
+      l.className = 'lane' + (st.pick?' on':'') + (st.block?' blocked':'') + (st.hot?' hot':'') + (st.q===null?' unknown':'');
+      l.querySelector('.verdict').textContent = st.v;
+      var ring = l.querySelector('.fgc');
+      var pct = st.q === null ? 0 : st.q;
+      ring.setAttribute('stroke-dashoffset', C - C*(pct/100));
+    });
+  }
+
+  function typeAsk(text, done){
+    var i = 0;
+    (function step(){
+      promptEl.innerHTML = '<span class="c">›</span> ' + text.slice(0,i++) + '<span class="k">▏</span>';
+      if(i<=text.length) setTimeout(step, 24); else setTimeout(done, 260);
+    })();
+  }
+
+  function clearLanes(){
+    Object.keys(lanes).forEach(function(k){
+      var l = lanes[k];
+      l.className = 'lane';
+      l.querySelector('.verdict').textContent = '';
+      l.querySelector('.fgc').setAttribute('stroke-dashoffset', C);
+    });
+  }
+
+  function cycle(){
+    var scene = scenes[n % scenes.length];
+    clearLanes();
+    typeAsk(scene.ask, function(){
+      paint(scene);
+      n++;
+      setTimeout(cycle, 3400);
+    });
+  }
+
+  var boardIO = new IntersectionObserver(function(es){
+    es.forEach(function(e){
+      if(e.isIntersecting && !started){
+        started = true;
+        if(reduced){ paint(scenes[0]); } else { cycle(); }
+      }
+    });
+  },{threshold:.35});
+  boardIO.observe(document.querySelector('.board'));
+
+  /* ---------- eject ---------- */
+  var stage = document.getElementById('stage'), loop;
+  var stageIO = new IntersectionObserver(function(es){
+    es.forEach(function(e){
+      if(e.isIntersecting && !loop && !reduced){
+        loop = setInterval(function(){ stage.classList.toggle('eject'); }, 2900);
+        setTimeout(function(){ stage.classList.add('eject'); }, 900);
+      }
+    });
+  },{threshold:.4});
+  stageIO.observe(stage);
+})();
+</script>
+
+</body>
+</html>

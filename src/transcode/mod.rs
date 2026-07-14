@@ -1,0 +1,177 @@
+//! Translation from each provider's stdout into [`RunEvent`].
+//!
+//! This is the only layer that knows what a provider's JSON looks like. Each
+//! transcoder is a state machine over the provider's line-delimited output,
+//! because a stream only becomes a tree once earlier lines are remembered: a
+//! tool call is just a tool call until something claims it as a parent.
+
+mod claude;
+mod codex;
+mod gemini;
+mod vibe;
+
+use crate::{provider::ProviderId, run_event::RunEvent};
+
+/// Turns one provider's output stream into Ducky's narration.
+///
+/// `line` is called for every line the provider writes to stdout, in order, and
+/// `finish` once the process exits. Both append rather than return so that one
+/// provider line can expand into several events — a Claude message carrying
+/// text, a tool call, and token counts is one line but three events.
+pub trait Transcoder: Send {
+    fn line(&mut self, line: &str, out: &mut Vec<RunEvent>);
+
+    fn stderr(&mut self, line: &str, out: &mut Vec<RunEvent>) {
+        out.push(RunEvent::Note(line.to_owned()));
+    }
+
+    fn finish(&mut self, success: bool, exit_code: Option<i32>, out: &mut Vec<RunEvent>) {
+        out.push(RunEvent::Finished { success, exit_code });
+    }
+}
+
+pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
+    match provider {
+        ProviderId::Claude => Box::new(claude::Claude::default()),
+        ProviderId::Codex => Box::new(codex::Codex),
+        ProviderId::Gemini => Box::new(gemini::Gemini),
+        ProviderId::Mistral => Box::new(vibe::Vibe),
+    }
+}
+
+/// Collect every event a recorded stream produces. Used by the fixture tests and
+/// by any caller that wants a whole run rather than a live feed.
+#[cfg(test)]
+pub fn transcode_all(provider: ProviderId, stream: &str) -> Vec<RunEvent> {
+    let mut transcoder = for_provider(provider);
+    let mut events = Vec::new();
+    for line in stream.lines() {
+        transcoder.line(line, &mut events);
+    }
+    transcoder.finish(true, Some(0), &mut events);
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_event::AgentPath;
+
+    /// Every provider must at least narrate the assistant's prose, or the
+    /// transcript is empty no matter how good the tree is.
+    #[test]
+    fn every_provider_yields_the_assistant_answer() {
+        for (provider, fixture, expected) in [
+            (
+                ProviderId::Claude,
+                include_str!("../../tests/fixtures/streams/claude_subagent.jsonl"),
+                "Explore agent found three functions",
+            ),
+            (
+                ProviderId::Codex,
+                include_str!("../../tests/fixtures/streams/codex_tool.jsonl"),
+                "pick_provider",
+            ),
+            (
+                ProviderId::Gemini,
+                include_str!("../../tests/fixtures/streams/gemini_tool.jsonl"),
+                "pick_provider",
+            ),
+            (
+                ProviderId::Mistral,
+                include_str!("../../tests/fixtures/streams/vibe_tool.jsonl"),
+                "pick_provider",
+            ),
+        ] {
+            let events = transcode_all(provider, fixture);
+            let text = events
+                .iter()
+                .filter_map(|event| match event {
+                    RunEvent::Text { path, chunk } if path.is_root() => Some(chunk.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert!(
+                text.contains(expected),
+                "{provider} lost the answer; root text was {text:?}"
+            );
+        }
+    }
+
+    /// The prompt Ducky sent, the provider's system prompt, and tool results are
+    /// not the assistant talking. Leaking them into the transcript is what the
+    /// old text-flattening display did.
+    #[test]
+    fn no_provider_echoes_the_prompt_or_its_own_scaffolding_as_assistant_text() {
+        for (provider, fixture) in [
+            (
+                ProviderId::Claude,
+                include_str!("../../tests/fixtures/streams/claude_subagent.jsonl"),
+            ),
+            (
+                ProviderId::Gemini,
+                include_str!("../../tests/fixtures/streams/gemini_tool.jsonl"),
+            ),
+            (
+                ProviderId::Mistral,
+                include_str!("../../tests/fixtures/streams/vibe_tool.jsonl"),
+            ),
+        ] {
+            let text = transcode_all(provider, fixture)
+                .iter()
+                .filter_map(|event| match event {
+                    RunEvent::Text { chunk, .. } => Some(chunk.clone()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert!(
+                !text.contains("List the function names defined in src/router.py"),
+                "{provider} echoed the user prompt as assistant text: {text:?}"
+            );
+            assert!(
+                !text.contains("You are Mistral Vibe"),
+                "{provider} echoed its system prompt into the transcript"
+            );
+        }
+    }
+
+    /// Providers without sub-agents must still produce a well-formed run: all
+    /// text on the root agent, and no orphaned tool calls.
+    #[test]
+    fn providers_without_subagents_stay_flat() {
+        for (provider, fixture) in [
+            (
+                ProviderId::Codex,
+                include_str!("../../tests/fixtures/streams/codex_tool.jsonl"),
+            ),
+            (
+                ProviderId::Gemini,
+                include_str!("../../tests/fixtures/streams/gemini_tool.jsonl"),
+            ),
+            (
+                ProviderId::Mistral,
+                include_str!("../../tests/fixtures/streams/vibe_tool.jsonl"),
+            ),
+        ] {
+            let events = transcode_all(provider, fixture);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, RunEvent::AgentSpawned { .. })),
+                "{provider} does not have sub-agents yet"
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.path().is_none_or(AgentPath::is_root)),
+                "{provider} put an event outside the root agent"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, RunEvent::ToolStarted { .. })),
+                "{provider} ran a tool and it should be visible"
+            );
+        }
+    }
+}
