@@ -16,6 +16,7 @@
 pub mod agent;
 pub mod config;
 pub mod confirm;
+pub mod doctor;
 pub mod history;
 pub mod orchestrator;
 pub mod provider;

@@ -21,7 +21,7 @@
 
 use crate::{
     agent::tree::{AgentRun, RunRole},
-    history::{ChatRole, ChatTranscript, TRANSCRIPT_PREAMBLE},
+    history::{ChatMessage, ChatRole, ChatTranscript, TRANSCRIPT_PREAMBLE},
     provider::ProviderId,
     provider::approval::ApprovalMode,
     provider::catalog::SelectionMode,
@@ -159,6 +159,65 @@ impl Conversation {
         }
         conversation.updated_at = transcript.summary.updated_at;
         conversation
+    }
+
+    /// Adds messages written in a provider native CLI after Ducky last saw its
+    /// session. Existing Ducky turns retain their tool and sub-agent detail.
+    pub fn append_native_messages(&mut self, transcript: &ChatTranscript) -> Vec<Turn> {
+        let known = self
+            .turns
+            .iter()
+            .flat_map(|turn| {
+                let mut messages = vec![ChatMessage {
+                    role: ChatRole::User,
+                    text: turn.prompt.clone(),
+                }];
+                if let Some(answer) = turn.answer()
+                    && answer.provider == transcript.summary.provider
+                    && answer.session_id.as_deref() == Some(&transcript.summary.native_id)
+                {
+                    messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        text: answer.root.text(),
+                    });
+                }
+                messages
+            })
+            .collect::<Vec<_>>();
+
+        // The native store contains only this provider history, while Ducky can
+        // have failovers. Find the latest message both views share.
+        let start = transcript
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| known.contains(message).then_some(index + 1))
+            .unwrap_or_default();
+        let mut pending = None;
+        let mut added = Vec::new();
+        for message in &transcript.messages[start..] {
+            match message.role {
+                ChatRole::User => {
+                    if let Some(prompt) = pending.replace(message.text.clone()) {
+                        added.push(Turn::new(prompt, Vec::new()));
+                    }
+                }
+                ChatRole::Assistant => {
+                    let mut run =
+                        AgentRun::restored(transcript.summary.provider, message.text.clone());
+                    run.session_id = Some(transcript.summary.native_id.clone());
+                    added.push(Turn::new(pending.take().unwrap_or_default(), vec![run]));
+                }
+            }
+        }
+        if let Some(prompt) = pending {
+            added.push(Turn::new(prompt, Vec::new()));
+        }
+        for turn in &added {
+            self.record(turn.clone());
+        }
+        added
     }
 
     /// What the conversation is about: the first thing the user asked.
@@ -472,6 +531,56 @@ mod tests {
                 .as_deref(),
             Some("8ac2")
         );
+    }
+
+    #[test]
+    fn native_session_messages_are_appended_once() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "first request",
+            ProviderId::Codex,
+            "first answer",
+        );
+        let transcript = ChatTranscript {
+            summary: ChatSummary {
+                provider: ProviderId::Codex,
+                native_id: "codex-session".into(),
+                title: "first request".into(),
+                working_directory: Some(PathBuf::from("/work/app")),
+                updated_at: Utc::now(),
+                source: PathBuf::new(),
+            },
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: "first request".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: "first answer".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: "native request".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: "native answer".into(),
+                },
+            ],
+            truncated: false,
+        };
+
+        let added = conversation.append_native_messages(&transcript);
+        assert_eq!(added.len(), 1);
+        assert_eq!(conversation.turns.len(), 2);
+        assert_eq!(conversation.turns[1].prompt, "native request");
+        assert_eq!(
+            conversation.turns[1].answer().unwrap().root.text(),
+            "native answer"
+        );
+        assert!(conversation.append_native_messages(&transcript).is_empty());
     }
 
     /// A conversation is stored and read back whole, tools and sub-agents

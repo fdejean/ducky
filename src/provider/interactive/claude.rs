@@ -18,7 +18,9 @@
 use crate::{
     agent::{
         event::{AgentPath, RunEvent},
-        interaction::{ApprovalDecision, InteractionId, InteractionKind, InteractionRequest},
+        interaction::{
+            ApprovalDecision, Choice, InteractionId, InteractionKind, InteractionRequest, Question,
+        },
     },
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
@@ -272,10 +274,50 @@ async fn answer(
                 .await
             }
         },
-        InteractionResponse::Answers { .. } => {
-            deny(session, &request_id, "the wrong kind of answer").await
+        // `AskUserQuestion` is the one tool answered with choices rather than a
+        // yes/no. The picks travel back inside the tool's own input, which is
+        // what Claude re-reads to produce the tool result.
+        InteractionResponse::Answers { answers, .. } => {
+            if answers.values().all(Vec::is_empty) {
+                // Every question was left blank: that is a refusal, not an answer.
+                return deny(session, &request_id, "the user declined to answer").await;
+            }
+            allow_questions(session, &request_id, value, &answers).await
         }
     }
+}
+
+/// Echoes the tool input back with the user's picks folded in, the way Claude
+/// expects `AskUserQuestion` answers: `updatedInput.answers` maps each question's
+/// prompt to the chosen label(s), joined with `, ` when more than one was picked.
+async fn allow_questions(
+    session: &mut Session,
+    request_id: &str,
+    request: &Value,
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let mut input = request
+        .pointer("/request/input")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let picks = answers
+        .iter()
+        .filter(|(_, chosen)| !chosen.is_empty())
+        .map(|(question, chosen)| (question.clone(), Value::from(chosen.join(", "))))
+        .collect::<serde_json::Map<_, _>>();
+    if let Some(object) = input.as_object_mut() {
+        object.insert("answers".to_owned(), Value::Object(picks));
+    }
+    session
+        .send(&json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {"behavior": "allow", "updatedInput": input}
+            }
+        }))
+        .await
 }
 
 /// `allow` echoes the tool input back: Claude re-reads it, so this is where an
@@ -331,6 +373,12 @@ pub fn permission_request(value: &Value) -> Option<InteractionRequest> {
             kind: InteractionKind::PlanReview { plan },
         });
     }
+    if let Some(questions) = ask_user_questions(request) {
+        return Some(InteractionRequest {
+            id,
+            kind: InteractionKind::Questions { questions },
+        });
+    }
     let tool = request
         .get("display_name")
         .or_else(|| request.get("tool_name"))
@@ -376,6 +424,69 @@ fn plan_review(request: &Value) -> Option<String> {
                 .map(str::to_owned)
         })
         .flatten()
+}
+
+/// The questions, when this request is Claude asking the user to choose.
+///
+/// `AskUserQuestion` arrives as an ordinary tool call needing permission, but —
+/// like [`ExitPlanMode`](plan_review) — nothing happens to the machine when it
+/// runs. It is Claude asking the user to pick between options, so it becomes a
+/// [`InteractionKind::Questions`] rather than a raw approval whose `detail` is a
+/// wall of JSON. The user's answers travel back in the tool's `updatedInput`;
+/// see [`allow_questions`].
+///
+/// Each question's [`Question::id`] is its own prompt text, because that is the
+/// key Claude expects in the `answers` map it reads back.
+fn ask_user_questions(request: &Value) -> Option<Vec<Question>> {
+    if request.get("tool_name").and_then(Value::as_str)? != "AskUserQuestion" {
+        return None;
+    }
+    let questions = request
+        .pointer("/input/questions")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(ask_user_question)
+        .collect::<Vec<_>>();
+    (!questions.is_empty()).then_some(questions)
+}
+
+/// One `AskUserQuestion` entry, in Ducky's vocabulary.
+fn ask_user_question(value: &Value) -> Option<Question> {
+    let prompt = value.get("question")?.as_str()?.to_owned();
+    let options = value
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            Some(Choice {
+                label: option.get("label")?.as_str()?.to_owned(),
+                description: option
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect();
+    Some(Question {
+        header: value
+            .get("header")
+            .and_then(Value::as_str)
+            .unwrap_or("Question")
+            .to_owned(),
+        // The prompt is the answer key Claude reads back, so it is also the id.
+        id: prompt.clone(),
+        prompt,
+        options,
+        // AskUserQuestion always lets the user write their own answer.
+        allow_other: true,
+        secret: false,
+        multi_select: value
+            .get("multiSelect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 /// What the tool is about to do, in one line the user can judge.
@@ -487,6 +598,74 @@ mod tests {
             "approving a plan is not approving a tool call: nothing happens to \
              the machine either way, and the user is judging the plan"
         );
+    }
+
+    /// `AskUserQuestion` is a tool call in the protocol and a menu in reality:
+    /// nothing happens to the machine when it runs, so it becomes a structured
+    /// [`InteractionKind::Questions`] rather than an approval whose detail is a
+    /// wall of JSON — the failure this parsing exists to prevent.
+    #[test]
+    fn ask_user_question_becomes_a_structured_question_not_a_json_approval() {
+        let request = permission_request(&json!({
+            "type": "control_request",
+            "request_id": "ask-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {"questions": [{
+                    "header": "Scope",
+                    "question": "Replace or add alongside?",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "Replace the existing three", "description": "breaking change"},
+                        {"label": "Add alongside", "description": "grows the enum"}
+                    ]
+                }]},
+                "permission_suggestions": []
+            }
+        }))
+        .expect("mapped");
+        let InteractionKind::Questions { questions } = request.kind else {
+            panic!("a structured question, not a raw approval")
+        };
+        assert_eq!(questions.len(), 1);
+        let question = &questions[0];
+        assert_eq!(question.header, "Scope");
+        assert_eq!(question.prompt, "Replace or add alongside?");
+        // The prompt doubles as the id, because it is the key Claude reads back.
+        assert_eq!(question.id, "Replace or add alongside?");
+        assert!(!question.multi_select);
+        assert!(
+            question.allow_other,
+            "AskUserQuestion always allows free text"
+        );
+        assert_eq!(question.options.len(), 2);
+        assert_eq!(question.options[0].label, "Replace the existing three");
+    }
+
+    /// A multi-select question keeps its flag, so the UI can render checkboxes
+    /// and the answer can carry more than one label.
+    #[test]
+    fn ask_user_question_preserves_multi_select() {
+        let request = permission_request(&json!({
+            "type": "control_request",
+            "request_id": "ask-2",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {"questions": [{
+                    "header": "Features",
+                    "question": "Which to enable?",
+                    "multiSelect": true,
+                    "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]
+                }]}
+            }
+        }))
+        .expect("mapped");
+        let InteractionKind::Questions { questions } = request.kind else {
+            panic!("questions")
+        };
+        assert!(questions[0].multi_select);
     }
 
     /// Claude sends other control requests. Only the permission ones are ours.

@@ -15,6 +15,7 @@ use crate::{
     routing::TaskKind,
     usage::quota::{ProviderMetadata, QuotaSource, QuotaWindow},
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -43,27 +44,55 @@ const NATIVE_AFFINITIES: [(ProviderId, &[TaskKind]); 2] = [
 ];
 
 /// How the policy trades capability against remaining quota.
+///
+/// Three of these are the headline choices a user reaches for, phrased the way
+/// they think about spreading their subscriptions:
+///
+/// - [`Capability`](Self::Capability) — *focus on one, then switch when it is
+///   full.* Keep leading with the best-matching provider and only move off it
+///   once it crosses the limit.
+/// - [`PreserveQuota`](Self::PreserveQuota) — *always spend the least-used one.*
+///   Spread the load so no single subscription drains first.
+/// - [`SpendClosestToReset`](Self::SpendClosestToReset) — *focus on whichever
+///   provider resets soonest.* Burn down the window that is about to refill
+///   anyway, so its remaining quota is not left on the table.
+///
+/// [`QuotaAware`](Self::QuotaAware) is the middle ground between the first two,
+/// weighing task fit and headroom together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RoutingStrategy {
     /// Pick the best-matching provider. Quota only excludes a provider that is
-    /// over the configured limit.
+    /// over the configured limit. "Focus on one, then switch when it is full."
     #[default]
     Capability,
     /// Weigh task fit and remaining quota together.
     QuotaAware,
     /// Spend from the provider with the most headroom, and use task fit only to
-    /// break ties.
+    /// break ties. "Always spend the least-used one."
     PreserveQuota,
+    /// Favour the provider whose quota window resets soonest, using task fit
+    /// only to break ties. "Focus on whichever resets first."
+    SpendClosestToReset,
 }
 
 impl RoutingStrategy {
-    /// Score awarded to a provider with a completely unused quota window.
+    pub const ALL: [Self; 4] = [
+        Self::Capability,
+        Self::QuotaAware,
+        Self::PreserveQuota,
+        Self::SpendClosestToReset,
+    ];
+
+    /// Score awarded to a provider with a completely unused quota window, or —
+    /// for [`SpendClosestToReset`](Self::SpendClosestToReset) — one that resets
+    /// immediately. This is how heavily the quota half of the score outweighs
+    /// task fit.
     fn default_quota_weight(self) -> i32 {
         match self {
             Self::Capability => 0,
             Self::QuotaAware => 30,
-            Self::PreserveQuota => 120,
+            Self::PreserveQuota | Self::SpendClosestToReset => 120,
         }
     }
 }
@@ -74,6 +103,7 @@ impl std::fmt::Display for RoutingStrategy {
             Self::Capability => "capability",
             Self::QuotaAware => "quota-aware",
             Self::PreserveQuota => "preserve-quota",
+            Self::SpendClosestToReset => "closest-reset",
         })
     }
 }
@@ -83,11 +113,21 @@ impl std::str::FromStr for RoutingStrategy {
 
     fn from_str(value: &str) -> anyhow::Result<Self> {
         match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            "capability" | "strength" | "best" => Ok(Self::Capability),
+            // The right-hand aliases are the plain-language names the three
+            // headline intents are offered under; keep them in sync with the
+            // `/routing` help text.
+            "capability" | "strength" | "best" | "focus-one" | "focus" | "sticky" | "single" => {
+                Ok(Self::Capability)
+            }
             "quota-aware" | "quota" | "balanced" => Ok(Self::QuotaAware),
-            "preserve-quota" | "preserve" | "conserve" => Ok(Self::PreserveQuota),
+            "preserve-quota" | "preserve" | "conserve" | "always-least" | "least" | "spread" => {
+                Ok(Self::PreserveQuota)
+            }
+            // Not `reset`: that word already restores the default policy in
+            // `/routing`, so it must not also name a strategy.
+            "closest-reset" | "closest" | "burn-down" | "burndown" => Ok(Self::SpendClosestToReset),
             other => Err(anyhow::anyhow!(
-                "unknown routing strategy {other:?}; expected capability, quota-aware, or preserve-quota"
+                "unknown routing strategy {other:?}; expected capability, quota-aware, preserve-quota, or closest-reset"
             )),
         }
     }
@@ -215,22 +255,28 @@ impl ProviderPolicy {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuotaSnapshot {
     used_percent: BTreeMap<ProviderId, f64>,
+    /// When each provider's quota window next refills, as a Unix timestamp. The
+    /// soonest account window is kept, since that is the one whose refill the
+    /// [`SpendClosestToReset`](RoutingStrategy::SpendClosestToReset) strategy
+    /// races to spend.
+    resets_at: BTreeMap<ProviderId, i64>,
 }
 
 impl QuotaSnapshot {
     pub fn from_metadata(metadata: &BTreeMap<ProviderId, ProviderMetadata>) -> Self {
         let mut snapshot = Self::default();
         for (provider, entry) in metadata {
-            if let Some(worst) = entry
-                .quota_windows
-                .iter()
-                .filter(|window| is_account_window(window))
+            let account = || entry.quota_windows.iter().filter(|w| is_account_window(w));
+            if let Some(worst) = account()
                 .filter_map(|window| window.used_percent)
                 .fold(None, |worst: Option<f64>, used| {
                     Some(worst.map_or(used, |worst| worst.max(used)))
                 })
             {
                 snapshot.record(*provider, worst);
+            }
+            if let Some(soonest) = account().filter_map(|window| window.resets_at).min() {
+                snapshot.record_reset(*provider, soonest);
             }
         }
         snapshot
@@ -243,8 +289,20 @@ impl QuotaSnapshot {
         }
     }
 
+    /// Records when a provider's quota next resets, ignoring non-positive
+    /// timestamps.
+    pub fn record_reset(&mut self, provider: ProviderId, resets_at: i64) {
+        if resets_at > 0 {
+            self.resets_at.insert(provider, resets_at);
+        }
+    }
+
     pub fn used_percent(&self, provider: ProviderId) -> Option<f64> {
         self.used_percent.get(&provider).copied()
+    }
+
+    pub fn resets_at(&self, provider: ProviderId) -> Option<i64> {
+        self.resets_at.get(&provider).copied()
     }
 
     pub fn headroom_percent(&self, provider: ProviderId) -> Option<f64> {
@@ -252,7 +310,7 @@ impl QuotaSnapshot {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.used_percent.is_empty()
+        self.used_percent.is_empty() && self.resets_at.is_empty()
     }
 }
 
@@ -294,6 +352,15 @@ impl ProviderScore {
 /// Ranks every provider under the policy, best first, with excluded providers
 /// last so the UI can explain why a provider was passed over.
 pub fn rank(policy: &ProviderPolicy, input: &PolicyInput<'_>) -> Vec<ProviderScore> {
+    rank_at(policy, input, Utc::now())
+}
+
+/// [`rank`] with the clock injected, so the reset-time strategy is testable.
+pub fn rank_at(
+    policy: &ProviderPolicy,
+    input: &PolicyInput<'_>,
+    now: DateTime<Utc>,
+) -> Vec<ProviderScore> {
     let known_headroom_exists = input
         .statuses
         .values()
@@ -303,7 +370,7 @@ pub fn rank(policy: &ProviderPolicy, input: &PolicyInput<'_>) -> Vec<ProviderSco
         .statuses
         .values()
         .filter(|status| status.available())
-        .map(|status| score_provider(policy, input, status.id, known_headroom_exists))
+        .map(|status| score_provider(policy, input, status.id, known_headroom_exists, now))
         .collect();
 
     if policy.allow_over_limit_fallback
@@ -352,6 +419,7 @@ fn score_provider(
     input: &PolicyInput<'_>,
     provider: ProviderId,
     known_headroom_exists: bool,
+    now: DateTime<Utc>,
 ) -> ProviderScore {
     let used = input.quota.used_percent(provider);
     let mut score = ProviderScore {
@@ -374,23 +442,71 @@ fn score_provider(
 
     let weight = policy.quota_weight();
     if weight != 0 {
-        let (fraction, note) = match (used, policy.unknown_quota) {
-            (Some(used), _) => (
-                (100.0 - used) / 100.0,
-                Some(format!("{used:.0}% of quota used")),
-            ),
-            (None, UnknownQuota::Optimistic) => {
-                (1.0, Some("quota unknown; assumed available".into()))
-            }
-            // Cautious and Avoid both rank an unknown provider below one with
-            // measured headroom; Avoid additionally excludes it above.
-            (None, _) => (0.0, Some("quota unknown; ranked last".into())),
-        };
+        let (fraction, note) = quota_fraction(policy, input, provider, used, now);
         points += (fraction * f64::from(weight)).round() as i32;
         score.quota_note = note;
     }
     score.score = points;
     score
+}
+
+/// The quota half of the score, as a `0.0..=1.0` fraction of the strategy's
+/// weight plus a note explaining it. Every strategy but
+/// [`SpendClosestToReset`](RoutingStrategy::SpendClosestToReset) scores on
+/// remaining headroom; that one scores on how soon the window refills.
+fn quota_fraction(
+    policy: &ProviderPolicy,
+    input: &PolicyInput<'_>,
+    provider: ProviderId,
+    used: Option<f64>,
+    now: DateTime<Utc>,
+) -> (f64, Option<String>) {
+    if policy.strategy == RoutingStrategy::SpendClosestToReset {
+        return match input.quota.resets_at(provider) {
+            Some(resets_at) => {
+                let seconds = resets_at - now.timestamp();
+                (
+                    reset_closeness(seconds),
+                    Some(format!("quota resets in {}", human_reset(seconds))),
+                )
+            }
+            // No reset time is treated like unknown quota: assumed imminent
+            // only when the user has opted into optimism, otherwise ranked last.
+            None if policy.unknown_quota == UnknownQuota::Optimistic => {
+                (1.0, Some("reset time unknown; assumed imminent".into()))
+            }
+            None => (0.0, Some("reset time unknown; ranked last".into())),
+        };
+    }
+    match (used, policy.unknown_quota) {
+        (Some(used), _) => (
+            (100.0 - used) / 100.0,
+            Some(format!("{used:.0}% of quota used")),
+        ),
+        (None, UnknownQuota::Optimistic) => (1.0, Some("quota unknown; assumed available".into())),
+        // Cautious and Avoid both rank an unknown provider below one with
+        // measured headroom; Avoid additionally excludes it above.
+        (None, _) => (0.0, Some("quota unknown; ranked last".into())),
+    }
+}
+
+/// Turns seconds-until-reset into a `0.0..=1.0` closeness, so a window that
+/// refills sooner scores higher. A window already past due counts as resetting
+/// now. The curve is `1 / (1 + hours)`: 1.0 at reset, 0.5 an hour out, ~0.17
+/// five hours out.
+fn reset_closeness(seconds_until_reset: i64) -> f64 {
+    let hours = seconds_until_reset.max(0) as f64 / 3600.0;
+    1.0 / (1.0 + hours)
+}
+
+/// A compact "1h05m" / "42m" rendering of a reset horizon for routing notes.
+fn human_reset(seconds_until_reset: i64) -> String {
+    let minutes = seconds_until_reset.max(0) / 60;
+    if minutes < 60 {
+        format!("{minutes}m")
+    } else {
+        format!("{}h{:02}m", minutes / 60, minutes % 60)
+    }
 }
 
 fn excluded_by(
@@ -528,6 +644,96 @@ mod tests {
         .unwrap();
         assert_eq!(selected.provider, ProviderId::Gemini);
         assert_eq!(selected.quota_used_percent, Some(1.0));
+    }
+
+    #[test]
+    fn closest_reset_leads_with_the_soonest_refill() {
+        use chrono::{Duration, Utc};
+        let now = Utc::now();
+        let mut fixture = Fixture::new();
+        // Equal headroom, so only the reset horizon can decide.
+        fixture.quota.record(ProviderId::Codex, 40.0);
+        fixture.quota.record(ProviderId::Gemini, 40.0);
+        fixture
+            .quota
+            .record_reset(ProviderId::Codex, (now + Duration::hours(4)).timestamp());
+        fixture.quota.record_reset(
+            ProviderId::Gemini,
+            (now + Duration::minutes(20)).timestamp(),
+        );
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::SpendClosestToReset,
+            ..ProviderPolicy::default()
+        };
+        let ranked = rank_at(
+            &policy,
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+            now,
+        );
+        let lead = ranked.iter().find(|score| score.eligible()).unwrap();
+        assert_eq!(
+            lead.provider,
+            ProviderId::Gemini,
+            "the window resetting in 20m should be spent before the one 4h out"
+        );
+        assert!(lead.quota_note.as_ref().unwrap().contains("resets in 20m"));
+    }
+
+    /// With no reset timestamp the cautious default ranks a provider below any
+    /// whose refill is known, rather than guessing its window is about to turn.
+    #[test]
+    fn closest_reset_ranks_an_unknown_refill_last() {
+        use chrono::{Duration, Utc};
+        let now = Utc::now();
+        let mut fixture = Fixture::new();
+        fixture
+            .quota
+            .record_reset(ProviderId::Gemini, (now + Duration::hours(3)).timestamp());
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::SpendClosestToReset,
+            ..ProviderPolicy::default()
+        };
+        let ranked = rank_at(
+            &policy,
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+            now,
+        );
+        let lead = ranked.iter().find(|score| score.eligible()).unwrap();
+        assert_eq!(
+            lead.provider,
+            ProviderId::Gemini,
+            "the only provider with a known reset should lead over the unknowns"
+        );
+    }
+
+    #[test]
+    fn the_snapshot_keeps_the_soonest_account_reset() {
+        let metadata = [(
+            ProviderId::Codex,
+            ProviderMetadata {
+                model: None,
+                quota_windows: vec![
+                    QuotaWindow {
+                        label: "primary".into(),
+                        used_percent: Some(20.0),
+                        window_minutes: None,
+                        resets_at: Some(2_000),
+                        source: QuotaSource::ProviderReported,
+                    },
+                    QuotaWindow {
+                        label: "secondary".into(),
+                        used_percent: Some(20.0),
+                        window_minutes: None,
+                        resets_at: Some(1_000),
+                        source: QuotaSource::ProviderReported,
+                    },
+                ],
+            },
+        )]
+        .into_iter()
+        .collect();
+        let snapshot = QuotaSnapshot::from_metadata(&metadata);
+        assert_eq!(snapshot.resets_at(ProviderId::Codex), Some(1_000));
     }
 
     #[test]
@@ -753,6 +959,19 @@ mod tests {
         assert_eq!(
             "preserve_quota".parse::<RoutingStrategy>().unwrap(),
             RoutingStrategy::PreserveQuota
+        );
+        // The three headline intents each answer to their plain-language name.
+        assert_eq!(
+            "always-least".parse::<RoutingStrategy>().unwrap(),
+            RoutingStrategy::PreserveQuota
+        );
+        assert_eq!(
+            "focus-one".parse::<RoutingStrategy>().unwrap(),
+            RoutingStrategy::Capability
+        );
+        assert_eq!(
+            "closest-reset".parse::<RoutingStrategy>().unwrap(),
+            RoutingStrategy::SpendClosestToReset
         );
         assert!("nonsense".parse::<RoutingStrategy>().is_err());
         assert_eq!(

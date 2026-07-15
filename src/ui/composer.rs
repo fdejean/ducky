@@ -208,15 +208,27 @@ impl<'a> App<'a> {
             ((suggestions.len().min(5) + 2) as u16).min(popup_budget)
         };
         let popup_height = if popup_height < 3 { 0 } else { popup_height };
-        let [body, popup, input, metrics, sessions] = Layout::vertical([
+        // Messages queued mid-turn sit just above the composer so the user can
+        // see what is waiting to go out. At most three lines; a longer queue
+        // collapses its tail into a count.
+        let queued_height = if self.queued.is_empty() {
+            0
+        } else {
+            (self.queued.len().min(3)) as u16
+        };
+        let [body, popup, queued, input, metrics, sessions] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(popup_height),
+            Constraint::Length(queued_height),
             Constraint::Length(composer_height),
             Constraint::Length(metrics_height),
             Constraint::Length(sessions_height),
         ])
         .areas(area);
         self.draw_transcript(frame, body);
+        if queued.height > 0 {
+            self.draw_queued(frame, queued);
+        }
         if !suggestions.is_empty() {
             frame.render_widget(Clear, popup);
             let items = suggestions
@@ -246,11 +258,13 @@ impl<'a> App<'a> {
         // The mode rides on the composer's own border rather than the metrics
         // row, which a short terminal drops: how much the next turn may do
         // unasked is not something the user may be left guessing about.
-        let mut input_title = vec![Span::raw(if self.active_run.is_some() {
-            " waiting "
-        } else {
-            " message "
-        })];
+        let mut input_title = vec![Span::raw(" message ")];
+        if self.active_run.is_some() {
+            input_title.push(Span::styled(
+                "· Enter queues ",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         if let Some(badge) = self.conversation.approval.badge() {
             input_title.push(Span::styled(format!("· {badge} "), self.approval_style()));
         }
@@ -294,6 +308,39 @@ impl<'a> App<'a> {
 
     pub(super) fn composer_height(&self, width: u16) -> u16 {
         composer_height(self.input.chars().count(), width)
+    }
+
+    /// The messages waiting to be sent when the current turn ends, one per row.
+    /// A queue longer than the area collapses its tail into a "+N more" line, so
+    /// the count is honest however many are waiting.
+    fn draw_queued(&self, frame: &mut Frame, area: Rect) {
+        let total = self.queued.len();
+        let cap = usize::from(area.height);
+        let width = usize::from(area.width.saturating_sub(12).max(1));
+        let shown = if total > cap {
+            cap.saturating_sub(1)
+        } else {
+            total
+        };
+        let mut lines = self.queued[..shown]
+            .iter()
+            .map(|message| {
+                Line::from(vec![
+                    Span::styled("⏎ queued · ", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        compact_title(message, width),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ])
+            })
+            .collect::<Vec<_>>();
+        if total > shown {
+            lines.push(Line::styled(
+                format!("  … +{} more queued", total - shown),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
     }
 }
 

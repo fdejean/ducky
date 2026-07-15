@@ -23,6 +23,10 @@ pub struct Question {
     pub options: Vec<Choice>,
     pub allow_other: bool,
     pub secret: bool,
+    /// Whether more than one option may be chosen at once. A single-select
+    /// question is answered by one label; a multi-select one collects every
+    /// toggled label, so the UI offers checkboxes rather than a lone cursor.
+    pub multi_select: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

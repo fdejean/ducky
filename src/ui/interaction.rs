@@ -8,7 +8,7 @@ use super::*;
 use crate::agent::interaction::{
     ApprovalDecision, InteractionKind, InteractionRequest, InteractionResponse,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct InteractionDialog {
     request: InteractionRequest,
@@ -17,6 +17,9 @@ pub(super) struct InteractionDialog {
     role: RunRole,
     question: usize,
     choice: usize,
+    /// The toggled options for a multi-select question. Empty for a single-select
+    /// one, which is answered by the highlighted [`choice`](Self::choice) instead.
+    selected: BTreeSet<usize>,
     answer: String,
     answers: BTreeMap<String, Vec<String>>,
     approve: bool,
@@ -30,6 +33,7 @@ impl InteractionDialog {
             role,
             question: 0,
             choice: 0,
+            selected: BTreeSet::new(),
             answer: String::new(),
             answers: BTreeMap::new(),
             // A safety decision never defaults to approval.
@@ -88,6 +92,19 @@ impl InteractionDialog {
                 }
                 KeyCode::Backspace => {
                     self.answer.pop();
+                    false
+                }
+                // Space toggles the highlighted option on a multi-select question;
+                // on a single-select one there is nothing to toggle, so it is just
+                // another character the user can type into a free-form answer.
+                KeyCode::Char(' ')
+                    if self
+                        .current_question()
+                        .is_some_and(|question| question.multi_select) =>
+                {
+                    if !self.selected.remove(&self.choice) {
+                        self.selected.insert(self.choice);
+                    }
                     false
                 }
                 KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -160,38 +177,32 @@ impl InteractionDialog {
     /// open a full-height modal over thirty rows of nothing.
     pub(super) fn content(&self) -> (String, String, &'static str) {
         match &self.request.kind {
-            InteractionKind::Questions { .. } => {
+            InteractionKind::Questions { questions } => {
                 let question = self.current_question();
-                let title = question
-                    .map_or(" Provider question ", |question| question.header.as_str())
-                    .to_owned();
-                let body = question.map_or_else(String::new, |question| {
-                    let choices = question
-                        .options
-                        .iter()
-                        .enumerate()
-                        .map(|(index, choice)| {
-                            format!(
-                                "{} {} — {}",
-                                if index == self.choice { "›" } else { " " },
-                                choice.label,
-                                choice.description
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let typed = if question.secret {
-                        "[hidden]".to_owned()
+                let multi = question.is_some_and(|question| question.multi_select);
+                // When several questions arrive together, the header carries a
+                // "2/4" so the user knows how far through the set they are.
+                let title = question.map_or(" Provider question ".to_owned(), |question| {
+                    if questions.len() > 1 {
+                        format!(
+                            " {} ({}/{}) ",
+                            question.header,
+                            self.question + 1,
+                            questions.len()
+                        )
                     } else {
-                        self.answer.clone()
-                    };
-                    format!("{}\n\n{}\n\nAnswer: {typed}", question.prompt, choices)
+                        format!(" {} ", question.header)
+                    }
                 });
-                (
-                    title,
-                    body,
-                    "↑/↓ choose · type an answer · Enter continues · Esc declines",
-                )
+                // The menu itself is drawn as styled rows by `question_view`; this
+                // string is only the height/measurement and accessibility fallback.
+                let body = question.map_or_else(String::new, |question| question.prompt.clone());
+                let footer = if multi {
+                    "↑/↓ navigate · Space toggles · type to add · Enter submits · Esc cancels"
+                } else {
+                    "↑/↓ navigate · type to answer · Enter selects · Esc cancels"
+                };
+                (title, body, footer)
             }
             InteractionKind::Approval {
                 title,
@@ -220,20 +231,130 @@ impl InteractionDialog {
         }
     }
 
+    /// The question drawn as a menu: a bold prompt, then numbered rows with a
+    /// cursor on the highlighted one, a checkbox on each when several answers are
+    /// allowed, a dim description under each label, and a free-form row for
+    /// typing your own. Empty for anything that is not a question, which is how
+    /// the drawing and sizing code tells the two layouts apart.
+    fn question_view(&self) -> Vec<Line<'static>> {
+        let Some(question) = self.current_question() else {
+            return Vec::new();
+        };
+        let accent = Color::Yellow;
+        let mut lines = vec![
+            Line::styled(
+                question.prompt.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::raw(""),
+        ];
+        for (index, choice) in question.options.iter().enumerate() {
+            let highlighted = index == self.choice;
+            // What reads as "picked": the ticked boxes when many answers are
+            // allowed, the row the cursor sits on when only one is.
+            let chosen = if question.multi_select {
+                self.selected.contains(&index)
+            } else {
+                highlighted
+            };
+            let mut spans = vec![Span::styled(
+                if highlighted { "❭ " } else { "  " },
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            )];
+            if question.multi_select {
+                spans.push(Span::styled(
+                    if chosen { "[x] " } else { "[ ] " },
+                    Style::default().fg(if chosen { accent } else { Color::DarkGray }),
+                ));
+            }
+            spans.push(Span::styled(
+                format!("{}. ", index + 1),
+                Style::default().fg(if chosen { accent } else { Color::DarkGray }),
+            ));
+            spans.push(Span::styled(
+                choice.label.clone(),
+                if chosen {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                },
+            ));
+            lines.push(Line::from(spans));
+            if !choice.description.is_empty() {
+                lines.push(Line::styled(
+                    format!("     {}", choice.description),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        // The escape hatch from the menu: type your own answer. A secret one is
+        // masked, and an empty one shows the prompt to type rather than a blank.
+        if question.allow_other {
+            let number = question.options.len() + 1;
+            let mut spans = vec![Span::styled(
+                format!("  {number}. "),
+                Style::default().fg(Color::DarkGray),
+            )];
+            if self.answer.is_empty() {
+                spans.push(Span::styled(
+                    "Type something…",
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            } else if question.secret {
+                spans.push(Span::styled(
+                    "•".repeat(self.answer.chars().count()),
+                    Style::default().fg(Color::Gray),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    self.answer.clone(),
+                    Style::default().fg(Color::White),
+                ));
+                spans.push(Span::styled("▏", Style::default().fg(accent)));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+
     fn accept_question(&mut self) -> bool {
         let Some(question) = self.current_question().cloned() else {
             return true;
         };
-        let value = if !self.answer.trim().is_empty() {
-            self.answer.clone()
+        // A multi-select answer is every toggled label plus any free-form text the
+        // user typed; a single-select one is the typed answer if there is one, and
+        // otherwise the highlighted option.
+        let values = if question.multi_select {
+            let mut values = self
+                .selected
+                .iter()
+                .filter_map(|&index| question.options.get(index))
+                .map(|choice| choice.label.clone())
+                .collect::<Vec<_>>();
+            if !self.answer.trim().is_empty() {
+                values.push(self.answer.trim().to_owned());
+            }
+            // Nothing picked and nothing typed: the user has not answered yet, so
+            // Enter is a no-op rather than an empty answer.
+            if values.is_empty() {
+                return false;
+            }
+            values
+        } else if !self.answer.trim().is_empty() {
+            vec![self.answer.clone()]
         } else if let Some(choice) = question.options.get(self.choice) {
-            choice.label.clone()
+            vec![choice.label.clone()]
         } else {
             return false;
         };
-        self.answers.insert(question.id, vec![value]);
+        self.answers.insert(question.id, values);
         self.question += 1;
         self.choice = 0;
+        self.selected.clear();
         self.answer.clear();
         self.current_question().is_none()
     }
@@ -278,12 +399,25 @@ pub(super) fn interaction_area(area: Rect, dialog: &InteractionDialog) -> Rect {
     let width = area.width.saturating_sub(horizontal * 2).max(1);
     // A border column each side, and the block pads one more column inside.
     let inner_width = width.saturating_sub(4).max(1);
-    let (_, body, _) = dialog.content();
-    let body_height =
-        wrapped_height(&Paragraph::new(body).wrap(Wrap { trim: false }), inner_width);
-    // The body, then a row for the buttons and a row for the hint, then the
-    // top and bottom border rows.
-    let height = body_height.saturating_add(4);
+    // A question is a menu with a hint under it; an approval also has a row of
+    // buttons. So a question spends the body, one hint row and two borders,
+    // and an approval one row more.
+    let question = dialog.question_view();
+    let (body_height, chrome) = if question.is_empty() {
+        let (_, body, _) = dialog.content();
+        let height = wrapped_height(
+            &Paragraph::new(body).wrap(Wrap { trim: false }),
+            inner_width,
+        );
+        (height, 4)
+    } else {
+        let height = wrapped_height(
+            &Paragraph::new(Text::from(question)).wrap(Wrap { trim: false }),
+            inner_width,
+        );
+        (height, 3)
+    };
+    let height = body_height.saturating_add(chrome);
     // Never take the whole screen: keep a few rows of transcript above, so the
     // question stays attached to the work that raised it.
     let ceiling = area.height.saturating_sub(4).max(3);
@@ -371,6 +505,25 @@ impl<'a> App<'a> {
             .padding(Padding::horizontal(1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        // A question is a menu answered by moving a cursor, so it draws its own
+        // rows and skips the Approve/Decline buttons entirely — those belong to
+        // an approval, where the whole decision is yes-or-no.
+        let question = dialog.question_view();
+        if !question.is_empty() {
+            let [content, hint] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            frame.render_widget(
+                Paragraph::new(Text::from(question)).wrap(Wrap { trim: false }),
+                content,
+            );
+            frame.render_widget(
+                Paragraph::new(Line::styled(footer, Style::default().fg(Color::DarkGray))),
+                hint,
+            );
+            return;
+        }
+
         let [content, buttons, hint] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(1),
@@ -419,6 +572,49 @@ mod tests {
 
     fn press(dialog: &mut InteractionDialog, code: KeyCode) -> bool {
         dialog.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// An approval for a one-line command is a few rows pinned to the bottom of
+    /// the screen, not a modal that buries the whole transcript: the box is sized
+    /// to its content, and the tall screen above it stays for the transcript.
+    #[test]
+    fn a_short_approval_is_a_small_box_at_the_bottom() {
+        let area = Rect::new(0, 0, 120, 40);
+        let dialog = approval(true);
+        let rect = interaction_area(area, &dialog);
+        assert!(
+            rect.height <= 10,
+            "a one-line command must not open a 40-row modal: {}",
+            rect.height
+        );
+        assert_eq!(
+            rect.y + rect.height,
+            area.bottom(),
+            "the box sits at the bottom where the composer is"
+        );
+        // Room is left above for the transcript that raised the question.
+        assert!(rect.y > area.y + 20, "most of the screen stays transcript");
+    }
+
+    /// A long question still fits on screen: the box grows to its content but is
+    /// capped so it can never take the whole terminal and leave nothing above.
+    #[test]
+    fn a_long_question_grows_but_never_fills_the_screen() {
+        let area = Rect::new(0, 0, 80, 24);
+        let plan = (0..200)
+            .map(|n| format!("step {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dialog = InteractionDialog::new(
+            RunRole::Primary,
+            InteractionRequest {
+                id: InteractionId("1".into()),
+                kind: InteractionKind::PlanReview { plan },
+            },
+        );
+        let rect = interaction_area(area, &dialog);
+        assert!(rect.height < area.height, "some transcript always survives");
+        assert!(rect.height >= 3, "and it is always at least a usable box");
     }
 
     /// The whole safety story in one test: a reflex Enter on a dialog the user
@@ -521,6 +717,7 @@ mod tests {
                             ],
                             allow_other: true,
                             secret: false,
+                            multi_select: false,
                         },
                         Question {
                             id: "name".into(),
@@ -529,6 +726,7 @@ mod tests {
                             options: vec![],
                             allow_other: true,
                             secret: false,
+                            multi_select: false,
                         },
                     ],
                 },
@@ -583,6 +781,212 @@ mod tests {
             panic!("answers")
         };
         assert!(answers["db"].is_empty());
+    }
+
+    fn multi_question() -> InteractionDialog {
+        InteractionDialog::new(
+            RunRole::Primary,
+            InteractionRequest {
+                id: InteractionId("m".into()),
+                kind: InteractionKind::Questions {
+                    questions: vec![Question {
+                        id: "features".into(),
+                        header: "Features".into(),
+                        prompt: "Which features?".into(),
+                        options: vec![
+                            Choice {
+                                label: "Auth".into(),
+                                description: "sign-in".into(),
+                            },
+                            Choice {
+                                label: "Billing".into(),
+                                description: "payments".into(),
+                            },
+                            Choice {
+                                label: "Search".into(),
+                                description: "find things".into(),
+                            },
+                        ],
+                        allow_other: true,
+                        secret: false,
+                        multi_select: true,
+                    }],
+                },
+            },
+        )
+    }
+
+    /// A multi-select question collects every toggled option, so Space is a
+    /// checkbox rather than a character typed into the free-form answer.
+    #[test]
+    fn space_toggles_options_on_a_multi_select_question() {
+        let mut dialog = multi_question();
+        press(&mut dialog, KeyCode::Char(' ')); // toggle Auth (index 0)
+        press(&mut dialog, KeyCode::Down);
+        press(&mut dialog, KeyCode::Down);
+        press(&mut dialog, KeyCode::Char(' ')); // toggle Search (index 2)
+        assert!(
+            press(&mut dialog, KeyCode::Enter),
+            "only question, so finished"
+        );
+
+        let InteractionResponse::Answers { answers, .. } = dialog.response() else {
+            panic!("answers")
+        };
+        assert_eq!(answers["features"], vec!["Auth", "Search"]);
+    }
+
+    /// A typed answer joins the toggled options rather than replacing them: on a
+    /// multi-select question every chosen thing is part of the answer.
+    #[test]
+    fn a_typed_answer_adds_to_the_toggled_options() {
+        let mut dialog = multi_question();
+        press(&mut dialog, KeyCode::Char(' ')); // toggle Auth
+        for character in "SSO".chars() {
+            press(&mut dialog, KeyCode::Char(character));
+        }
+        press(&mut dialog, KeyCode::Enter);
+        let InteractionResponse::Answers { answers, .. } = dialog.response() else {
+            panic!("answers")
+        };
+        assert_eq!(answers["features"], vec!["Auth", "SSO"]);
+    }
+
+    /// Enter with nothing chosen on a multi-select question is a no-op, not an
+    /// empty answer: the user has not decided yet.
+    #[test]
+    fn enter_with_no_selection_on_a_multi_select_waits() {
+        let mut dialog = multi_question();
+        assert!(
+            !press(&mut dialog, KeyCode::Enter),
+            "nothing picked, so nothing to submit"
+        );
+    }
+
+    /// The flattened text of the drawn menu, so a test can read what the user
+    /// would see without a terminal.
+    fn view(dialog: &InteractionDialog) -> String {
+        dialog
+            .question_view()
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The rendered menu, not a wall of JSON — the failure this feature exists to
+    /// fix. A multi-select question shows checkboxes and its footer says Space
+    /// toggles; a set of questions shows how far through it the user is.
+    #[test]
+    fn a_multi_select_question_renders_as_checkboxes_with_progress() {
+        let mut dialog = InteractionDialog::new(
+            RunRole::Primary,
+            InteractionRequest {
+                id: InteractionId("q".into()),
+                kind: InteractionKind::Questions {
+                    questions: vec![
+                        multi_question_only(),
+                        Question {
+                            id: "later".into(),
+                            header: "Later".into(),
+                            prompt: "And then?".into(),
+                            options: vec![],
+                            allow_other: true,
+                            secret: false,
+                            multi_select: false,
+                        },
+                    ],
+                },
+            },
+        );
+        press(&mut dialog, KeyCode::Char(' ')); // toggle the first option
+        let (title, _, footer) = dialog.content();
+        let body = view(&dialog);
+        assert!(
+            title.contains("(1/2)"),
+            "shows progress through the set: {title}"
+        );
+        assert!(
+            body.contains("[x]"),
+            "the toggled option is a ticked box: {body}"
+        );
+        assert!(
+            body.contains("[ ]"),
+            "the untoggled options are empty boxes: {body}"
+        );
+        assert!(
+            !body.contains('{'),
+            "no raw JSON leaks into the body: {body}"
+        );
+        assert!(
+            footer.contains("Space"),
+            "the footer explains the checkbox key"
+        );
+    }
+
+    /// A single-select question is a radio menu: a cursor marks the highlighted
+    /// row, there are no checkboxes, and a free-form row invites your own answer.
+    #[test]
+    fn a_single_select_question_is_a_cursor_menu_with_a_free_form_row() {
+        let dialog = questions();
+        let body = view(&dialog);
+        assert!(
+            body.contains('❭'),
+            "the highlighted option has a cursor: {body}"
+        );
+        assert!(body.contains("1. Postgres"), "options are numbered: {body}");
+        assert!(
+            body.contains("recommended"),
+            "descriptions are shown: {body}"
+        );
+        assert!(
+            body.contains("Type something"),
+            "a free-form answer is offered: {body}"
+        );
+        assert!(
+            !body.contains("[ ]"),
+            "a single-select menu has no checkboxes: {body}"
+        );
+    }
+
+    /// The cursor moving is visible in the drawn menu, not just in internal state.
+    #[test]
+    fn moving_the_cursor_moves_the_marker() {
+        let mut dialog = questions();
+        assert!(
+            view(&dialog).contains("❭ 1. "),
+            "starts on the first option"
+        );
+        press(&mut dialog, KeyCode::Down);
+        let body = view(&dialog);
+        assert!(body.contains("❭ 2. "), "the cursor followed Down: {body}");
+        assert!(!body.contains("❭ 1. "), "and left the first row: {body}");
+    }
+
+    fn multi_question_only() -> Question {
+        Question {
+            id: "features".into(),
+            header: "Features".into(),
+            prompt: "Which features?".into(),
+            options: vec![
+                Choice {
+                    label: "Auth".into(),
+                    description: "sign-in".into(),
+                },
+                Choice {
+                    label: "Billing".into(),
+                    description: "payments".into(),
+                },
+            ],
+            allow_other: true,
+            secret: false,
+            multi_select: true,
+        }
     }
 
     /// The whole feature, against the real Codex: it asks, *this dialog* answers

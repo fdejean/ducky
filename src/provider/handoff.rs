@@ -30,6 +30,18 @@ use std::os::fd::AsRawFd;
 
 const IO_POLL: Duration = Duration::from_millis(8);
 const EXIT_DRAIN: Duration = Duration::from_millis(64);
+/// Keep enough raw TUI output to reconstruct a detached provider frame.
+const SCREEN_REPLAY_LIMIT: usize = 1_048_576;
+/// The key that returns to Ducky without ending the provider session: Ctrl-B
+/// (`0x02`). Ducky's outer terminal is in raw mode during a
+/// handoff, so it arrives as a plain byte that the
+/// provider CLI itself never binds, which is exactly why it is safe to steal.
+const DETACH: u8 = 0x02;
+/// `Ctrl-B` as reported by terminals using CSI-u or modifyOtherKeys. A provider
+/// can enable either protocol on the outer terminal while it owns the screen.
+const ENHANCED_DETACH_SEQUENCES: [&[u8]; 2] = [b"\x1b[98;5u", b"\x1b[27;5;98~"];
+/// How the detach key reads to a person, for hints and status lines.
+pub const DETACH_KEY: &str = "Ctrl-B";
 const NESTED_SCREEN_SEQUENCES: [&[u8]; 6] = [
     b"\x1b[?47h",
     b"\x1b[?47l",
@@ -62,6 +74,19 @@ impl NativeExitStatus {
     }
 }
 
+/// How an attached provider session ended.
+///
+/// The distinction is the whole point of detaching: an [`Exited`](Self::Exited)
+/// session is gone, while a [`Detached`](Self::Detached) one is still running and
+/// can be attached to again — so Ducky must keep it alive rather than reap it.
+#[derive(Debug)]
+pub enum SessionOutcome {
+    /// The user pressed the detach key. The child is still running.
+    Detached,
+    /// The provider process ended on its own.
+    Exited(NativeExitStatus),
+}
+
 pub struct PreparedNativeSession {
     provider: ProviderId,
     native_id: String,
@@ -72,6 +97,8 @@ pub struct PreparedNativeSession {
     reader: Option<JoinHandle<()>>,
     ready: Arc<AtomicBool>,
     finished: bool,
+    /// Raw provider output already painted on the terminal, for re-attachment.
+    screen_replay: Vec<u8>,
 }
 
 impl PreparedNativeSession {
@@ -145,7 +172,19 @@ impl PreparedNativeSession {
             reader: Some(reader),
             ready,
             finished: false,
+            screen_replay: Vec::new(),
         })
+    }
+
+    fn remember_screen_output(&mut self, output: &[u8]) {
+        if output.len() > SCREEN_REPLAY_LIMIT {
+            self.screen_replay.clear();
+            return;
+        }
+        if self.screen_replay.len().saturating_add(output.len()) > SCREEN_REPLAY_LIMIT {
+            self.screen_replay.clear();
+        }
+        self.screen_replay.extend_from_slice(output);
     }
 
     pub fn matches(&self, provider: ProviderId, native_id: &str) -> bool {
@@ -164,18 +203,33 @@ impl PreparedNativeSession {
         }
     }
 
-    pub fn interact(&mut self) -> Result<NativeExitStatus> {
+    pub fn interact(&mut self) -> Result<SessionOutcome> {
         let mut size = crossterm::terminal::size().unwrap_or((80, 24));
-        self.master
+        let master = self
+            .master
             .as_ref()
-            .context("provider PTY is unavailable")?
+            .context("provider PTY is unavailable")?;
+        // Two resizes, not one, so the provider always repaints from scratch.
+        // When re-attaching a detached session, Ducky has drawn over the frame
+        // the provider last rendered, and Linux only raises SIGWINCH on a genuine
+        // size change — so a resize to the same size would leave a stale screen.
+        // A one-row-smaller transient size guarantees the change, then we settle
+        // on the true size and the provider redraws for it.
+        let nudge = (size.0, size.1.saturating_sub(1).max(1));
+        master
+            .resize(pty_size(nudge))
+            .context("resizing provider PTY")?;
+        master
             .resize(pty_size(size))
             .context("resizing provider PTY")?;
 
         let mut stdout = std::io::stdout().lock();
+        // Set when the user asks to return to Ducky; the child keeps running.
+        let mut detached = false;
         let mut exit = None;
         let mut exit_deadline = None;
         let mut output_closed = false;
+        let restoring_screen = !self.screen_replay.is_empty();
         let mut initial_screen = Vec::new();
         loop {
             match self.output.try_recv() {
@@ -187,11 +241,21 @@ impl PreparedNativeSession {
                 }
             }
         }
-        if !initial_screen.is_empty() {
+        if restoring_screen || !initial_screen.is_empty() {
+            // A detached provider keeps drawing into its private PTY while Ducky
+            // owns the real screen. Codex redraws incrementally on re-attach, so
+            // recreate its last frame before relaying any newly buffered output.
             // Modern terminals hold synchronized updates until the matching end
             // marker. Unsupported terminals safely ignore these sequences.
             stdout.write_all(b"\x1b[?2026h")?;
-            stdout.write_all(&initial_screen)?;
+            if restoring_screen {
+                stdout.write_all(b"\x1b[2J\x1b[H")?;
+                stdout.write_all(&self.screen_replay)?;
+            }
+            if !initial_screen.is_empty() {
+                self.remember_screen_output(&initial_screen);
+                stdout.write_all(&initial_screen)?;
+            }
             stdout.write_all(b"\x1b[?2026l")?;
             stdout.flush().context("flushing prepared provider UI")?;
         }
@@ -206,7 +270,10 @@ impl PreparedNativeSession {
         while exit.is_none() || !output_closed {
             loop {
                 match self.output.try_recv() {
-                    Ok(bytes) => stdout.write_all(&bytes).context("rendering provider UI")?,
+                    Ok(bytes) => {
+                        self.remember_screen_output(&bytes);
+                        stdout.write_all(&bytes).context("rendering provider UI")?
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         output_closed = true;
@@ -239,6 +306,15 @@ impl PreparedNativeSession {
             #[cfg(not(unix))]
             if event::poll(IO_POLL).context("polling provider input")? {
                 let input = event::read().context("reading provider input")?;
+                if let Event::Key(key) = input
+                    && key.kind != KeyEventKind::Release
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('b')
+                {
+                    // The detach key returns to Ducky; the child keeps running.
+                    detached = true;
+                    break;
+                }
                 if let Event::Resize(columns, rows) = input {
                     self.master
                         .as_ref()
@@ -259,14 +335,25 @@ impl PreparedNativeSession {
                 match stdin.read(&mut input_buffer) {
                     Ok(0) => {}
                     Ok(length) => {
-                        let writer = self
-                            .writer
-                            .as_mut()
-                            .context("provider input is unavailable")?;
-                        writer
-                            .write_all(&input_buffer[..length])
-                            .context("sending provider input")?;
-                        writer.flush().context("flushing provider input")?;
+                        // Everything up to a detach key goes to the provider; the
+                        // detach key itself is Ducky's, not the provider's, so it
+                        // is never forwarded — anything typed after it in the same
+                        // read is discarded rather than leaking into the session.
+                        let (forward, hit_detach) = split_at_detach(&input_buffer[..length]);
+                        detached |= hit_detach;
+                        if !forward.is_empty() {
+                            let writer = self
+                                .writer
+                                .as_mut()
+                                .context("provider input is unavailable")?;
+                            writer
+                                .write_all(forward)
+                                .context("sending provider input")?;
+                            writer.flush().context("flushing provider input")?;
+                        }
+                        if detached {
+                            break;
+                        }
                     }
                     Err(error)
                         if matches!(
@@ -288,12 +375,19 @@ impl PreparedNativeSession {
             }
         }
 
+        // A detached child is left running: it is not finished, and reaping it —
+        // or dropping the session — would kill the very thing the user wants to
+        // return to.
+        if detached {
+            return Ok(SessionOutcome::Detached);
+        }
+
         self.finished = true;
         let exit = exit.context("provider process ended without an exit status")?;
-        Ok(NativeExitStatus {
+        Ok(SessionOutcome::Exited(NativeExitStatus {
             success: exit.success(),
             code: i32::try_from(exit.exit_code()).ok(),
-        })
+        }))
     }
 }
 
@@ -378,6 +472,26 @@ impl ProviderOutputFilter {
 
     fn finish(mut self) -> Vec<u8> {
         std::mem::take(&mut self.pending)
+    }
+}
+
+/// Splits a chunk of terminal input at the detach key: the bytes to forward to
+/// the provider (everything before it) and whether the key was present. The
+/// detach key and anything typed after it in the same read are dropped — they
+/// belong to Ducky, not the session.
+#[cfg(any(unix, test))]
+fn split_at_detach(data: &[u8]) -> (&[u8], bool) {
+    let direct = data.iter().position(|&byte| byte == DETACH);
+    let enhanced = ENHANCED_DETACH_SEQUENCES
+        .iter()
+        .filter_map(|sequence| {
+            data.windows(sequence.len())
+                .position(|window| window == *sequence)
+        })
+        .min();
+    match direct.into_iter().chain(enhanced).min() {
+        Some(index) => (&data[..index], true),
+        None => (data, false),
     }
 }
 
@@ -503,6 +617,50 @@ mod tests {
             encode_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)),
             Some(b"\x1bx".to_vec())
         );
+    }
+
+    /// Ordinary keystrokes are forwarded whole, with no detach.
+    #[test]
+    fn input_without_the_detach_key_is_forwarded_untouched() {
+        let (forward, detached) = split_at_detach(b"ls -la\r");
+        assert_eq!(forward, b"ls -la\r");
+        assert!(!detached);
+    }
+
+    /// The detach key returns to Ducky, and neither it nor anything typed after
+    /// it in the same read leaks into the provider session.
+    #[test]
+    fn the_detach_key_stops_forwarding_and_signals_a_return() {
+        let (forward, detached) = split_at_detach(&[b'h', b'i', DETACH, b'x', b'y']);
+        assert_eq!(
+            forward, b"hi",
+            "only the bytes before the detach key are sent"
+        );
+        assert!(detached, "the detach key asks to return to Ducky");
+    }
+
+    /// A lone detach key forwards nothing and still detaches.
+    #[test]
+    fn a_bare_detach_key_forwards_nothing() {
+        assert_eq!(DETACH, 0x02, "Ctrl-B is the detach byte");
+        assert!(split_at_detach(b"\x1b[98;5u").1, "CSI-u Ctrl-B detaches");
+        assert!(
+            split_at_detach(b"\x1b[27;5;98~").1,
+            "modifyOtherKeys Ctrl-B detaches"
+        );
+        let (forward, detached) = split_at_detach(&[DETACH]);
+        assert!(forward.is_empty());
+        assert!(detached);
+    }
+
+    /// Ctrl-C is not the Ctrl-B detach key: it is forwarded so the user can still
+    /// interrupt the provider's own work, which is the whole distinction the
+    /// user asked for.
+    #[test]
+    fn ctrl_c_is_forwarded_rather_than_detaching() {
+        let (forward, detached) = split_at_detach(&[0x03]);
+        assert_eq!(forward, &[0x03], "Ctrl-C reaches the provider");
+        assert!(!detached, "Ctrl-C does not return to Ducky");
     }
 
     #[test]

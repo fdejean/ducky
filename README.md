@@ -26,7 +26,7 @@ Type `/` to open command completion. Use Up/Down to select and Tab to complete.
 /tier balanced      Quality/speed default
 /tier fast          Lowest latency/quota pressure
 /routing            Show the provider-selection policy and the quota behind it
-/routing <strategy> capability | quota-aware | preserve-quota
+/routing <strategy> capability | quota-aware | preserve-quota | closest-reset
 /routing limit <n>  Skip a provider once it has used n% of its quota
 /routing prefer|avoid <providers>
 /routing reset      Restore the configured policy
@@ -93,7 +93,7 @@ Trust is Ducky's, and it is only ever passed on: a trusted directory sends `--sk
 
 Ducky redraws on every terminal resize rather than waiting for the next keystroke, including while a provider request is in flight. The panel, transcript, and composer are measured against the current terminal on each frame: the composer grows as input wraps and stops before it crowds out the transcript, the metadata and session rows drop out on a short terminal before anything can overlap, key hints shorten instead of being clipped, and a terminal too small for the panel gets a message instead of a broken frame. A resize also reaches the prewarmed provider pseudo-terminal, so an attached session opens at the correct size.
 
-The conversation uses a transcript-first layout with a single bordered composer. Compact lines beneath it show the active provider/model, effort tier, session input/output tokens, and the selected provider's remaining quota. Vibe is labeled as context remaining because its available percentage is a session-context metric, not subscription quota.
+The conversation uses a transcript-first layout with a single bordered composer. Its empty state gets a small ASCII Ducky welcome; it scrolls away with the conversation rather than becoming a persistent header. Compact lines beneath the composer show the active provider/model, effort tier, session input/output tokens, and the selected provider's remaining quota. Vibe is labeled as context remaining because its available percentage is a session-context metric, not subscription quota.
 
 An answer is written into the transcript as the agent produces it, not after the provider exits. While a request is running, Ducky animates routing inside the answer area, and each agent then narrates itself: its prose as it arrives, its tool calls as they start and finish, and its elapsed time and tokens when it is done. Press `Esc` to cancel the active provider process. `Ctrl-C` cancels and exits.
 
@@ -113,7 +113,9 @@ Continuing a restored chat from the composer works with Claude Code, Codex, and 
 
 ## Native provider sessions
 
-After Ducky receives an answer, it captures that CLI's native session/thread ID and adds the actual conversation as a dot beneath the composer. From an empty prompt, press Down to focus the strip, Left/Right to choose a completed chat, and Enter to resume that exact conversation in the provider's interactive CLI. `/session <provider>` resumes the latest matching chat and `Ctrl-O` resumes the latest chat overall. Ducky stops rendering while the native CLI owns input, but keeps its screen visible until the provider's first render. On exit, Ducky paints its complete frame over the provider inside a synchronized terminal update without exposing the shell or a blank clear.
+After Ducky receives an answer, it captures that CLI's native session/thread ID and adds the actual conversation as a dot beneath the composer. Press Down at the bottom of the transcript to focus the strip, Left/Right to choose a completed chat, and Enter to resume that exact conversation in the provider's interactive CLI. This does not discard a draft: typing returns to the composer and keeps the same keystroke. `/session <provider>` resumes the latest matching chat and `Ctrl-O` resumes the latest chat overall. Ducky stops rendering while the native CLI owns input, but keeps its screen visible until the provider's first render. When you return — by detaching or exiting — Ducky reloads that exact provider session and appends its new messages to the transcript before repainting. On exit, Ducky paints its complete frame over the provider inside a synchronized terminal update without exposing the shell or a blank clear.
+
+`Ctrl-B` returns to Ducky **without ending the session**. Quitting the provider CLI itself (its own `Ctrl-C` twice, `/exit`, and so on) closes the agent as usual; the detach key instead steps back to Ducky and leaves the provider process running. `Ctrl-C` is passed straight through so it still interrupts the provider's own work. A detached session reads as `detached` in the session strip, survives sending further Ducky messages, and re-attaches with Enter — replaying whatever it printed while you were away. Switching conversations (`/new`, `/resume`) ends a detached session, as it belongs to the chat you left.
 
 Exact-ID handoff is supported for Claude Code, Codex, and Mistral Vibe. Current Gemini CLI versions also accept an exact ID through `--resume`; Ducky checks the installed CLI before handoff because older releases, including 0.11.0, do not expose that option. An unsupported installation gets an upgrade message instead of opening an unrelated conversation.
 
@@ -141,7 +143,7 @@ automatic: a `/provider` or `/model` lock always wins.
 
 ```toml
 [routing.provider_policy]
-strategy = "quota-aware"        # capability | quota-aware | preserve-quota
+strategy = "quota-aware"        # capability | quota-aware | preserve-quota | closest-reset
 max_quota_used_percent = 95.0   # skip a provider at or above this usage
 allow_over_limit_fallback = true # when all are over it, use the least-used one
 unknown_quota = "cautious"      # cautious | optimistic | avoid
@@ -154,9 +156,14 @@ frontier = ["claude", "codex"]  # only these may serve the Frontier tier
 ```
 
 `capability` picks the best task match and uses quota only to exclude a provider
-over the limit. `quota-aware` weighs task fit and remaining quota together.
-`preserve-quota` spends from the provider with the most headroom and uses task
-fit to break ties.
+over the limit — it focuses on one provider and only switches when that one is
+full. `quota-aware` weighs task fit and remaining quota together.
+`preserve-quota` always spends from the provider with the most headroom, using
+task fit only to break ties. `closest-reset` instead focuses on whichever
+provider's quota window resets soonest, burning down the window that is about to
+refill anyway; it falls back to `unknown_quota` handling for a provider that
+reports no reset time. (`always-least`, `focus-one`, and `closest` are accepted
+as aliases.)
 
 Only provider-reported account windows steer routing, taken from the same
 refresh the providers panel draws. Vibe's session-context percentage is not

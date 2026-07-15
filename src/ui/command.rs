@@ -99,6 +99,8 @@ impl<'a> App<'a> {
                 self.session_input_tokens = 0;
                 self.session_output_tokens = 0;
                 self.prepared_session = None;
+                // A session detached from the previous conversation ends with it.
+                self.detached_session = None;
                 self.session_selection = 0;
             }
             "/status" => {
@@ -346,7 +348,7 @@ impl<'a> App<'a> {
             },
             _ => {
                 self.status =
-                    "usage: /routing [capability|quota-aware|preserve-quota|limit <pct>|prefer <providers>|avoid <providers>|unknown <assumption>|reset]"
+                    "usage: /routing [capability|quota-aware|preserve-quota|closest-reset|limit <pct>|prefer <providers>|avoid <providers>|unknown <assumption>|reset]"
                         .into();
                 return;
             }
@@ -385,13 +387,20 @@ impl<'a> App<'a> {
         lines.push(String::new());
         let quota = self.orchestrator.quota_snapshot();
         lines.push("Quota in routing".into());
+        let now = chrono::Utc::now().timestamp();
         for provider in ProviderId::ALL {
-            lines.push(format!(
-                "  {provider:<14}{}",
-                quota
-                    .used_percent(provider)
-                    .map_or_else(|| "unknown".into(), |used| format!("{used:.0}% used"))
-            ));
+            let used = quota
+                .used_percent(provider)
+                .map_or_else(|| "unknown".into(), |used| format!("{used:.0}% used"));
+            let resets = quota.resets_at(provider).map_or_else(String::new, |at| {
+                let minutes = (at - now).max(0) / 60;
+                if minutes < 60 {
+                    format!(", resets in {minutes}m")
+                } else {
+                    format!(", resets in {}h{:02}m", minutes / 60, minutes % 60)
+                }
+            });
+            lines.push(format!("  {provider:<14}{used}{resets}"));
         }
         lines.push(String::new());
         lines.push(

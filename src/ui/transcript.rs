@@ -1,6 +1,11 @@
 //! The conversation as it is drawn: entries, agents, and their sub-agents.
 
 use super::*;
+/// Ducky's small hello before the first prompt. It lives in the transcript,
+/// rather than becoming a persistent header, so the conversation keeps the
+/// screen to itself once work begins.
+pub(super) const WELCOME: &str =
+    "Quack! Ducky is ready.\n\n  _\n>(o )___\n ( ._> /\n  `---'  Type / to browse commands.";
 
 /// One block of the transcript.
 ///
@@ -80,6 +85,40 @@ pub(super) fn draw_run(run: &AgentRun, details: bool, spinner: &str, out: &mut T
     }
 }
 
+/// Fold the thinking an agent narrated before it acted into one toggle.
+///
+/// Reasoning, and the prose an agent says on its way to doing something, are
+/// noise once the action has happened: `▸ thinking` stands in for the lot, and
+/// `/details` expands it. The buffer is drained so the next span of thinking —
+/// after the next action — gets its own toggle.
+fn draw_thinking(buffer: &mut String, pad: &str, details: bool, out: &mut Text<'static>) {
+    let thinking = std::mem::take(buffer);
+    if thinking.trim().is_empty() {
+        return;
+    }
+    if !details {
+        out.push_line(Line::styled(
+            format!("{pad}▸ thinking"),
+            Style::default().fg(Color::DarkGray),
+        ));
+        return;
+    }
+    out.push_line(Line::styled(
+        format!("{pad}▾ thinking"),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    ));
+    for line in thinking.lines() {
+        out.push_line(Line::styled(
+            format!("{pad}  {line}"),
+            Style::default()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC),
+        ));
+    }
+}
+
 /// What an agent did, in order. Sub-agents nest; everything else is a line.
 pub(super) fn draw_nodes(
     agent: &Agent,
@@ -89,24 +128,43 @@ pub(super) fn draw_nodes(
     out: &mut Text<'static>,
 ) {
     let pad = "  ".repeat(depth + 1);
-    for node in &agent.nodes {
+    // Where the agent last *did* something. Prose after it is the answer and
+    // stays; prose before it was thinking-out-loud and folds away.
+    let last_action = agent
+        .nodes
+        .iter()
+        .rposition(|node| matches!(node, Node::Tool(_) | Node::Agent(_) | Node::Interaction(_)));
+    let mut thinking = String::new();
+    for (index, node) in agent.nodes.iter().enumerate() {
+        // Reasoning is always thinking; narration is thinking only while there
+        // is still an action ahead of it.
+        let folds = match node {
+            Node::Reasoning(_) => true,
+            Node::Text(_) => last_action.is_some_and(|last| index < last),
+            _ => false,
+        };
+        if let (true, Node::Reasoning(text) | Node::Text(text)) = (folds, node) {
+            if !thinking.is_empty() {
+                thinking.push('\n');
+            }
+            thinking.push_str(text);
+            continue;
+        }
+        // Any real content flushes the thinking that led up to it.
+        draw_thinking(&mut thinking, &pad, details, out);
         match node {
             Node::Text(text) => {
-                for line in text.lines() {
-                    out.push_line(Line::raw(format!("{pad}{line}")));
+                // The answer is prose the user reads: render its markdown so
+                // `code`, **bold**, *italic*, headings and bullets land as style
+                // rather than as literal punctuation.
+                for line in markdown::markdown_lines(text) {
+                    let mut spans = vec![Span::raw(pad.clone())];
+                    spans.extend(line.spans);
+                    out.push_line(Line::from(spans));
                 }
             }
-            // Thinking is noise until you ask for it.
-            Node::Reasoning(text) if details => {
-                for line in text.lines() {
-                    out.push_line(Line::styled(
-                        format!("{pad}{line}"),
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::ITALIC),
-                    ));
-                }
-            }
+            // Handled above by the fold; a non-folding reasoning node cannot
+            // occur, but the match must be total.
             Node::Reasoning(_) => {}
             Node::Interaction(interaction) => {
                 let title = match &interaction.request.kind {
@@ -150,6 +208,8 @@ pub(super) fn draw_nodes(
             Node::Agent(child) => draw_agent(child, depth, details, spinner, out),
         }
     }
+    // Reasoning that trails the last action never met a flushing node above.
+    draw_thinking(&mut thinking, &pad, details, out);
 }
 
 /// A sub-agent, drawn inside the caller's narrative where it was spawned.
@@ -307,7 +367,7 @@ impl<'a> App<'a> {
                     Style::default().fg(Color::Cyan),
                 ),
                 Span::styled(
-                    "Routing · checking providers and choosing a model",
+                    "Paddling through providers and choosing a model",
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
             ]));
@@ -327,6 +387,12 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_introduces_ducky_and_keeps_command_help() {
+        assert!(WELCOME.contains(">(o )___"));
+        assert!(WELCOME.contains("Type / to browse commands."));
+    }
 
     fn rendered(run: &AgentRun, details: bool) -> String {
         let mut text = Text::default();
@@ -408,6 +474,30 @@ mod tests {
             .expect("the collapsed sub-agent: {text}");
         assert!(summary.contains("3 tools"), "{summary}");
         assert!(!text.contains("┌─ Explore"), "it is not also expanded");
+    }
+
+    /// Narration an agent says on its way to acting folds into a `thinking`
+    /// toggle; the answer it lands on afterwards stays plain.
+    #[test]
+    fn narration_before_an_action_folds_into_a_thinking_toggle() {
+        let text = rendered(&claude_run(), false);
+        assert!(text.contains("▸ thinking"), "{text}");
+        assert!(
+            !text.contains("I'll launch an Explore agent"),
+            "the preamble folded away: {text}"
+        );
+        assert!(
+            text.contains("The Explore agent found three functions"),
+            "the trailing answer is not thinking: {text}"
+        );
+    }
+
+    /// `/details` opens the toggle back up to the prose it stood in for.
+    #[test]
+    fn details_expands_the_thinking_toggle() {
+        let text = rendered(&claude_run(), true);
+        assert!(text.contains("▾ thinking"), "{text}");
+        assert!(text.contains("I'll launch an Explore agent"), "{text}");
     }
 
     /// Thinking is hidden until asked for. It used to be dumped into the answer.

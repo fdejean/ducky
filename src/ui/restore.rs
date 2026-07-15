@@ -172,8 +172,10 @@ impl<'a> App<'a> {
                 return;
             }
         };
-        // A prewarmed process belongs to whichever chat was selected before.
+        // A prewarmed process — and any session the user detached from — belongs
+        // to whichever chat was selected before, so neither survives the switch.
         self.prepared_session = None;
+        self.detached_session = None;
         self.entries = conversation
             .turns
             .iter()
@@ -258,8 +260,10 @@ impl<'a> App<'a> {
             }
         };
 
-        // A prewarmed process belongs to whichever chat was selected before.
+        // A prewarmed process — and any session the user detached from — belongs
+        // to whichever chat was selected before, so neither survives the switch.
         self.prepared_session = None;
+        self.detached_session = None;
         self.session_input_tokens = 0;
         self.session_output_tokens = 0;
         // The provider's store keeps what was said, not the tools or sub-agents
@@ -326,6 +330,44 @@ impl<'a> App<'a> {
         if chat.provider == ProviderId::Claude {
             self.prewarm_session(self.session_selection);
         }
+    }
+
+    /// Reloads one provider-native session after its CLI exits and appends only the
+    /// messages Ducky did not already render.
+    pub(super) async fn sync_native_session(
+        &mut self,
+        provider: ProviderId,
+        native_id: String,
+    ) -> Result<usize> {
+        let transcript = tokio::task::spawn_blocking(move || {
+            let history = HistoryIndex::from_home();
+            let chat = history
+                .list(&HistoryScope::Anywhere, HISTORY_LIMIT_PER_PROVIDER)
+                .into_iter()
+                .find(|chat| chat.provider == provider && chat.native_id == native_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("the native session was not found in recent provider history")
+                })?;
+            history.load(&chat)
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let added = self.conversation.append_native_messages(&transcript);
+        if added.is_empty() {
+            return Ok(0);
+        }
+        for turn in &added {
+            self.entries.push(Entry::User(turn.prompt.clone()));
+            self.entries.extend(
+                turn.runs
+                    .iter()
+                    .cloned()
+                    .map(|run| Entry::Run(Box::new(run))),
+            );
+        }
+        self.save_conversation();
+        self.session_selection = self.provider_sessions().len().saturating_sub(1);
+        Ok(added.len())
     }
 
     pub(super) fn draw_resume_picker(&self, frame: &mut Frame, picker: &ResumePicker, area: Rect) {

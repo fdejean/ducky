@@ -36,6 +36,18 @@ impl<'a> App<'a> {
         self.cursor = 0;
         self.completion = 0;
         self.composer_focus = ComposerFocus::Input;
+        self.dispatch(input, terminal).await
+    }
+
+    /// Send one message, whoever composed it. Split from [`App::submit`] so a
+    /// message queued during an earlier turn can be sent without disturbing the
+    /// composer — the user may already be drafting the next one, and that draft
+    /// is not this message.
+    pub(super) async fn dispatch(
+        &mut self,
+        input: String,
+        terminal: &mut DefaultTerminal,
+    ) -> Result<()> {
         if input.is_empty() {
             return Ok(());
         }
@@ -58,6 +70,29 @@ impl<'a> App<'a> {
         // serving the turn, and that is not known until it is routed — nor
         // final, if the first one turns out to be out of quota.
         self.send(PendingPrompt { input }, terminal).await
+    }
+
+    /// Send the next message queued while a turn was running, now that the
+    /// provider is free. Returns whether it sent one, so the caller knows to
+    /// redraw.
+    ///
+    /// One per call: dispatching it runs a whole turn, and anything queued while
+    /// *that* turn runs is sent by the next call, so the queue drains in order
+    /// one turn at a time. A modal waiting on the user — a trust or approval
+    /// question — comes first: its answer can decide whether anything is sent at
+    /// all.
+    pub(super) async fn send_queued(&mut self, terminal: &mut DefaultTerminal) -> Result<bool> {
+        if self.queued.is_empty()
+            || self.active_run.is_some()
+            || self.trust_dialog.is_some()
+            || self.interaction_dialog.is_some()
+            || self.resume_picker.is_some()
+        {
+            return Ok(false);
+        }
+        let next = self.queued.remove(0);
+        self.dispatch(next, terminal).await?;
+        Ok(true)
     }
 
     /// Runs one turn, and puts a trust question to the user instead if a
@@ -473,6 +508,9 @@ impl<'a> App<'a> {
                         }
                         RunningKey::Cancel => return Ok(true),
                         RunningKey::Dialog => self.interaction_key(key),
+                        RunningKey::Edit => self.edit_composer(key),
+                        RunningKey::Queue => self.queue_input(),
+                        RunningKey::CycleApproval => self.cycle_approval(),
                         RunningKey::Ignore => {}
                     }
                 }
@@ -484,6 +522,47 @@ impl<'a> App<'a> {
         }
         Ok(false)
     }
+
+    /// Draft the next message while this turn is still working.
+    ///
+    /// A turn can run for minutes after an approval — the agent keeps calling
+    /// tools and writing prose — and the run loop owns the keyboard for all of
+    /// it. Without this a keystroke in that window is silently dropped, so the
+    /// chat reads as frozen right after the user says "yes": they type a
+    /// follow-up and nothing appears. These keys only shape the *next* message,
+    /// so they are applied to the composer and shown at once. Submitting still
+    /// waits for the turn — Enter is deliberately not one of them — so the draft
+    /// is simply there, ready, when the turn ends.
+    fn edit_composer(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.insert(character)
+            }
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.chars().count()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.chars().count(),
+            _ => {}
+        }
+    }
+
+    /// Send the drafted message anyway, mid-turn, by queueing it. A turn owns
+    /// the provider for its whole length, so the message cannot go now — but the
+    /// user pressed Enter, which is a decision to send, not to wait. It is held
+    /// and dispatched the moment the current turn ends (see [`App::send_queued`]),
+    /// in the order the user pressed Enter. An empty draft queues nothing.
+    fn queue_input(&mut self) {
+        let message = self.input.trim().to_owned();
+        if message.is_empty() {
+            return;
+        }
+        self.queued.push(message);
+        self.input.clear();
+        self.cursor = 0;
+        self.completion = 0;
+    }
 }
 
 /// What a keypress means while a turn is running.
@@ -492,6 +571,10 @@ enum RunningKey {
     Quit,
     Cancel,
     Dialog,
+    Edit,
+    Queue,
+    /// Shift+Tab keeps its normal meaning while a provider is running.
+    CycleApproval,
     Ignore,
 }
 
@@ -508,7 +591,28 @@ fn running_key(key: KeyEvent, dialog_open: bool) -> RunningKey {
     if key.code == KeyCode::Esc {
         return RunningKey::Cancel;
     }
-    RunningKey::Ignore
+    // Match the idle composer: terminals report Shift+Tab either as BackTab or
+    // as Tab with the Shift modifier. The new mode applies to the next turn.
+    if key.code == KeyCode::BackTab
+        || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+    {
+        return RunningKey::CycleApproval;
+    }
+    // Enter sends — but a turn is in flight, so the message is queued and goes
+    // out the moment this turn ends rather than starting a second one on top of
+    // it. Everything else that shapes the message drafts it live; keys that are
+    // neither (the arrows that scroll, function keys) wait for the turn.
+    match key.code {
+        KeyCode::Enter => RunningKey::Queue,
+        KeyCode::Char(_)
+        | KeyCode::Backspace
+        | KeyCode::Delete
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End => RunningKey::Edit,
+        _ => RunningKey::Ignore,
+    }
 }
 
 #[cfg(test)]
@@ -553,12 +657,53 @@ mod tests {
         assert_eq!(running_key(ctrl_c, false), RunningKey::Quit);
     }
 
-    /// Typing while a turn runs and nothing is asking must not do anything.
+    /// Typing while a turn runs and nothing is asking drafts the next message
+    /// rather than being dropped: a turn can work for minutes after an approval,
+    /// and a composer that silently swallows every key in that window reads as a
+    /// frozen chat.
     #[test]
-    fn stray_keys_are_ignored_when_nothing_is_asking() {
+    fn typing_while_a_turn_runs_drafts_the_next_message() {
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+        ] {
+            assert_eq!(running_key(press(code), false), RunningKey::Edit);
+        }
+    }
+
+    /// Shift+Tab keeps cycling approval while a provider works, just as it
+    /// does in the idle composer.
+    #[test]
+    fn shift_tab_cycles_approval_while_a_turn_runs() {
         assert_eq!(
-            running_key(press(KeyCode::Char('y')), false),
-            RunningKey::Ignore
+            running_key(press(KeyCode::BackTab), false),
+            RunningKey::CycleApproval
+        );
+        let shifted_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert_eq!(running_key(shifted_tab, false), RunningKey::CycleApproval);
+    }
+
+    /// Enter mid-turn sends — but a turn already owns the provider, so the
+    /// message is queued rather than starting a second turn on top of the first.
+    /// It goes out on its own when this turn ends.
+    #[test]
+    fn enter_queues_the_message_while_a_turn_runs() {
+        assert_eq!(running_key(press(KeyCode::Enter), false), RunningKey::Queue);
+    }
+
+    /// With a dialog open, the same keys answer the dialog instead of drafting:
+    /// the question in front of the user outranks the message they might type
+    /// next.
+    #[test]
+    fn a_dialog_outranks_the_draft() {
+        assert_eq!(
+            running_key(press(KeyCode::Char('y')), true),
+            RunningKey::Dialog
         );
     }
 

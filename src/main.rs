@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use ducky_cli::{Config, Orchestrator, ProviderId, ui};
+use ducky_cli::{Config, Orchestrator, ProviderId, doctor, provider::sandbox, ui};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -38,6 +38,8 @@ enum Commands {
         cwd: PathBuf,
     },
     Status,
+    /// What is wrong with this machine, and what to type to fix it.
+    Doctor,
     Providers {
         #[command(subcommand)]
         command: ProviderCommands,
@@ -80,7 +82,11 @@ async fn main() -> Result<()> {
             }
         }
         Some(Commands::Status) => show_status(&orchestrator()?, true).await?,
-        Some(Commands::Providers {
+        // `providers doctor` came first and is left working: it is in Ducky's own
+        // messages, and breaking the command a message tells you to run is a poor
+        // way to introduce a shorter one.
+        Some(Commands::Doctor)
+        | Some(Commands::Providers {
             command: ProviderCommands::Doctor,
         }) => show_doctor(&orchestrator()?).await,
         None => {
@@ -91,18 +97,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Gathers what the doctor judges, and prints its judgement.
+///
+/// The two facts come from different places on purpose. Versions are looked up
+/// offline-safe by [`ducky_cli::provider::doctor`], which starts no process; the
+/// sandbox can only be established by running one, which is why the probe lives
+/// apart from it. [`ducky_cli::doctor`] then decides what any of it means, and it
+/// decides that from values alone.
 async fn show_doctor(orchestrator: &Orchestrator) {
-    let report = orchestrator.doctor().await;
-    println!("Ducky provider compatibility");
-    for result in report.providers {
-        println!("\n{}", result.provider);
-        println!("  installed: {}", result.installed_text());
-        println!("  compatibility: {}", result.compatibility);
-        println!("  update: {}", result.update);
-        if let Some(detail) = result.detail {
-            println!("  detail: {detail}");
-        }
-    }
+    let providers = orchestrator.doctor().await.providers;
+    let sandbox = sandbox::codex_health().await;
+    print!("{}", doctor::report(&providers, sandbox).render());
 }
 
 async fn show_status(orchestrator: &Orchestrator, sessions: bool) -> Result<()> {

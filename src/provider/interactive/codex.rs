@@ -35,6 +35,7 @@ use crate::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
         approval::ApprovalMode,
         interactive::{InteractiveTransport, emit, finish},
+        sandbox,
     },
     transcode,
 };
@@ -231,6 +232,10 @@ fn question(value: &Value) -> Option<Question> {
             .get("isSecret")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        multi_select: value
+            .get("multiSelect")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -381,8 +386,21 @@ pub async fn run_turn(
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
-    let mut session = Session::spawn(command).await?;
     let (approval_policy, sandbox) = policy(request.approval);
+
+    // Asked before the app-server is even started, because a turn that cannot
+    // build the sandbox it is about to ask for does not fail — it half-works.
+    // Codex keeps answering, keeps running the commands the user approves out of
+    // the sandbox, and silently fails every edit it tries to make inside one. The
+    // only account of that anyone got was the model's own prose, and only when it
+    // happened to notice. See [`crate::provider::sandbox`].
+    if sandbox::needs_sandbox(&sandbox)
+        && let sandbox::Health::Unusable { reason } = sandbox::codex_health().await
+    {
+        bail!("{}", sandbox::explain(reason));
+    }
+
+    let mut session = Session::spawn(command).await?;
 
     session
         .call(

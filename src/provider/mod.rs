@@ -18,6 +18,7 @@ pub mod handoff;
 pub mod interactive;
 pub mod limits;
 pub mod metadata;
+pub mod sandbox;
 
 use crate::{
     agent::{event::RunEvent, interaction::InteractionResponse},

@@ -12,24 +12,6 @@ pub(super) struct ProviderSessionEntry {
     pub(super) model: ModelIdentity,
 }
 
-pub(super) async fn launch_native_session(
-    spec: &NativeSessionSpec,
-    cwd: &PathBuf,
-) -> Result<NativeExitStatus> {
-    let mut command = Command::new(&spec.command);
-    command
-        .args(&spec.args)
-        .envs(spec.environment.iter().map(|(key, value)| (key, value)))
-        .current_dir(cwd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    command
-        .status()
-        .await
-        .map(NativeExitStatus::from_process)
-        .map_err(anyhow::Error::from)
-}
 impl<'a> App<'a> {
     pub(super) async fn open_latest_session(
         &mut self,
@@ -87,46 +69,135 @@ impl<'a> App<'a> {
             );
             return;
         }
-        if spec.provider == ProviderId::Claude
-            && !self
-                .prepared_session
-                .as_ref()
-                .is_some_and(|prepared| prepared.matches(spec.provider, native_id))
-        {
+        let detached_matches = self
+            .detached_session
+            .as_ref()
+            .is_some_and(|detached| detached.matches(spec.provider, native_id));
+        let prepared_matches = self
+            .prepared_session
+            .as_ref()
+            .is_some_and(|prepared| prepared.matches(spec.provider, native_id));
+        // Only warm a fresh process when there is neither a live session to return
+        // to nor a prewarm already waiting for this exact session.
+        if spec.provider == ProviderId::Claude && !detached_matches && !prepared_matches {
             self.prewarm_session(index);
         }
-        self.status = format!("resuming {} session", spec.provider);
+        self.status = if detached_matches {
+            format!("returning to {} session", spec.provider)
+        } else {
+            format!("resuming {} session", spec.provider)
+        };
         // Keep Ducky's alternate screen visible during the provider's cold start.
         // The native CLI inherits the same TTY and replaces this screen with its
         // first render, avoiding a flash of the underlying shell in between.
         let _ = terminal.draw(|frame| self.draw(frame));
 
-        let result = if self
-            .prepared_session
-            .as_ref()
-            .is_some_and(|prepared| prepared.matches(spec.provider, native_id))
-        {
+        // Prefer a live session the user detached from, then a prewarm, then a
+        // cold launch. A detach outcome always parks the session in the dedicated
+        // slot so it survives the Ducky work the user came back to do.
+        let result = if detached_matches {
+            let mut live = self
+                .detached_session
+                .take()
+                .expect("detached session exists");
+            let outcome = live.interact();
+            if matches!(outcome, Ok(SessionOutcome::Detached)) {
+                self.detached_session = Some(live);
+            }
+            outcome
+        } else if prepared_matches {
             let mut prepared = self
                 .prepared_session
                 .take()
                 .expect("prepared session exists");
-            prepared.interact()
+            let outcome = prepared.interact();
+            if matches!(outcome, Ok(SessionOutcome::Detached)) {
+                self.detached_session = Some(prepared);
+            }
+            outcome
         } else {
-            launch_native_session(&spec, &self.cwd).await
+            // No warm or detached session to attach to: launch a cold one in its
+            // own pseudo-terminal. Going through a PTY rather than inheriting the
+            // TTY is what lets Ducky sit in the I/O path and honour the detach key
+            // for every provider, not just the prewarmed one.
+            let size = crossterm::terminal::size().unwrap_or((80, 24));
+            match PreparedNativeSession::spawn(&spec, native_id, &self.cwd, size) {
+                Ok(mut live) => {
+                    let outcome = live.interact();
+                    if matches!(outcome, Ok(SessionOutcome::Detached)) {
+                        self.detached_session = Some(live);
+                    }
+                    outcome
+                }
+                Err(error) => Err(error),
+            }
+        };
+
+        let synced = match &result {
+            Ok(outcome)
+                if matches!(outcome, SessionOutcome::Detached)
+                    || matches!(outcome, SessionOutcome::Exited(status) if status.success()) =>
+            {
+                match self
+                    .sync_native_session(session.provider, native_id.to_owned())
+                    .await
+                {
+                    Ok(turns) => turns,
+                    Err(error) => {
+                        self.status_card(
+                            "Provider conversation not refreshed",
+                            format!(
+                                "Returned from {} but could not read its updated chat: {error:#}",
+                                session.provider
+                            ),
+                        );
+                        0
+                    }
+                }
+            }
+            _ => 0,
         };
 
         match result {
-            Ok(status) if status.success() => {
+            Ok(SessionOutcome::Detached) => {
+                self.status = format!("detached from {} session", spec.provider);
+                self.status_card(
+                    "Provider session detached",
+                    format!(
+                        "“{}” is still running in {} / {}. Select it and press Enter to return; {DETACH_KEY} detaches again.{}",
+                        session.title,
+                        spec.provider,
+                        spec.model.display_name,
+                        if synced == 0 {
+                            String::new()
+                        } else {
+                            format!(" Synced {synced} native turn(s).")
+                        }
+                    ),
+                );
+                // The live session is parked in its own slot; the prewarm slot is
+                // untouched, so there is nothing to re-warm here.
+                self.resume_ducky_screen(terminal);
+                return;
+            }
+            Ok(SessionOutcome::Exited(status)) if status.success() => {
                 self.status = format!("returned from {} session", spec.provider);
                 self.status_card(
                     "Provider session closed",
                     format!(
-                        "Returned from “{}” in {} / {}.",
-                        session.title, spec.provider, spec.model.display_name
+                        "Returned from “{}” in {} / {}.{}",
+                        session.title,
+                        spec.provider,
+                        spec.model.display_name,
+                        if synced == 0 {
+                            String::new()
+                        } else {
+                            format!(" Synced {synced} native turn(s).")
+                        }
                     ),
                 );
             }
-            Ok(status) => {
+            Ok(SessionOutcome::Exited(status)) => {
                 self.status = "provider session failed".into();
                 self.status_card(
                     "Provider session failed",
@@ -293,18 +364,25 @@ impl<'a> App<'a> {
             spans.push(Span::raw(" "));
         }
         let session = &sessions[self.session_selection.min(sessions.len() - 1)];
-        let session_status = self
-            .prepared_session
-            .as_ref()
-            .filter(|prepared| {
-                session
-                    .native_id
-                    .as_deref()
-                    .is_some_and(|native_id| prepared.matches(session.provider, native_id))
-            })
-            .map_or(session.status.as_str(), |prepared| {
-                if prepared.ready() { "ready" } else { "warming" }
-            });
+        let matches_slot = |held: &PreparedNativeSession| {
+            session
+                .native_id
+                .as_deref()
+                .is_some_and(|native_id| held.matches(session.provider, native_id))
+        };
+        // A session the user stepped away from reads as "detached" and takes
+        // priority over any prewarm status — it is the live one they can return to.
+        let is_detached = self.detached_session.as_ref().is_some_and(&matches_slot);
+        let session_status = if is_detached {
+            "detached"
+        } else {
+            self.prepared_session
+                .as_ref()
+                .filter(|prepared| matches_slot(prepared))
+                .map_or(session.status.as_str(), |prepared| {
+                    if prepared.ready() { "ready" } else { "warming" }
+                })
+        };
         spans.extend([
             Span::styled(
                 format!(" {}", session.title),
@@ -317,10 +395,12 @@ impl<'a> App<'a> {
                 provider_title(session.provider)
             )),
             Span::styled(
-                if self.composer_focus == ComposerFocus::Sessions {
-                    "   ←/→ choose · Enter resume"
+                if self.composer_focus != ComposerFocus::Sessions {
+                    String::new()
+                } else if is_detached {
+                    format!("   ←/→ choose · Enter returns · {DETACH_KEY} detaches")
                 } else {
-                    ""
+                    format!("   ←/→ choose · Enter resume · {DETACH_KEY} returns to Ducky")
                 },
                 Style::default().fg(Color::DarkGray),
             ),

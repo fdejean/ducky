@@ -8,6 +8,7 @@ pub mod composer;
 pub mod format;
 pub mod gauge;
 pub mod interaction;
+mod markdown;
 pub mod pages;
 pub mod panel;
 mod restore;
@@ -35,10 +36,10 @@ use crate::{
         interaction::InteractionResponse,
     },
     history::{ChatSummary, HistoryIndex, HistoryScope},
-    orchestrator::{ChatProgress, ChatRequest, ChatResult, NativeSessionSpec},
+    orchestrator::{ChatProgress, ChatRequest, ChatResult},
     provider::approval::ApprovalMode,
     provider::catalog::{ModelCatalog, ModelTier, SelectionMode},
-    provider::handoff::{NativeExitStatus, PreparedNativeSession},
+    provider::handoff::{DETACH_KEY, PreparedNativeSession, SessionOutcome},
     provider::metadata::{ModelIdentity, extract_model_metadata, extract_session_id},
     routing::ReviewMode,
     routing::policy::{ProviderPolicy, RoutingStrategy, UnknownQuota},
@@ -69,11 +70,10 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     path::PathBuf,
-    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
+use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 
 impl Tab {
     const ALL: [Tab; 6] = [
@@ -270,8 +270,17 @@ struct App<'a> {
     composer_focus: ComposerFocus,
     session_selection: usize,
     prepared_session: Option<PreparedNativeSession>,
+    /// A provider session the user detached from with the detach key. Unlike a
+    /// prewarm, this holds a live process the user stepped away from mid-session,
+    /// so it is kept apart from the disposable prewarm slot and survives sending
+    /// further Ducky messages — pressing Enter on it returns to where they were.
+    detached_session: Option<PreparedNativeSession>,
     session_input_tokens: u64,
     session_output_tokens: u64,
+    /// Messages the user sent while a turn was still running. A turn owns the
+    /// provider for its whole length, so these wait their turn and are sent, in
+    /// order, as the current one finishes.
+    queued: Vec<String>,
 }
 
 pub async fn run(orchestrator: &Orchestrator, cwd: PathBuf) -> Result<()> {
@@ -288,7 +297,7 @@ impl<'a> App<'a> {
             catalog: orchestrator.catalog().clone(),
             conversation: Conversation::new(cwd.clone()),
             cwd,
-            entries: vec![Entry::Status("Ready. Type / to browse commands.".into())],
+            entries: vec![Entry::Status(WELCOME.into())],
             input: String::new(),
             cursor: 0,
             active_provider: None,
@@ -319,8 +328,10 @@ impl<'a> App<'a> {
             composer_focus: ComposerFocus::Input,
             session_selection: 0,
             prepared_session: None,
+            detached_session: None,
             session_input_tokens: 0,
             session_output_tokens: 0,
+            queued: Vec::new(),
         }
     }
     async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -348,6 +359,11 @@ impl<'a> App<'a> {
                     break;
                 }
             }
+            // A message the user sent mid-turn waits here until the provider is
+            // free, then goes out on its own.
+            if !self.quit {
+                redraw |= self.send_queued(terminal).await?;
+            }
             if redraw {
                 terminal.draw(|frame| self.draw(frame))?;
             }
@@ -362,6 +378,11 @@ impl<'a> App<'a> {
     fn resize(&mut self, size: (u16, u16)) {
         if let Some(prepared) = self.prepared_session.as_ref() {
             prepared.resize(size);
+        }
+        // A session the user detached from is resized too, so returning to it
+        // after a terminal resize does not hand back a mislaid-out screen.
+        if let Some(detached) = self.detached_session.as_ref() {
+            detached.resize(size);
         }
     }
 
@@ -410,9 +431,23 @@ impl<'a> App<'a> {
                 KeyCode::Enter => {
                     self.open_session_at(self.session_selection, terminal).await;
                 }
+                // The session strip is a shortcut, not a modal control. Keep
+                // the draft available: a printable or editing key returns to
+                // the composer and is handled below in the same keypress.
+                KeyCode::Char(_)
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Tab
+                | KeyCode::BackTab => {
+                    self.composer_focus = ComposerFocus::Input;
+                }
                 _ => {}
             }
-            return Ok(());
+            if self.composer_focus == ComposerFocus::Sessions {
+                return Ok(());
+            }
         }
         let suggestions = self.suggestions();
         match (key.code, key.modifiers) {
@@ -445,12 +480,12 @@ impl<'a> App<'a> {
             (KeyCode::Up, _) => self.scroll = self.scroll.up(2),
             // Down is overloaded: it scrolls the transcript, and once there is
             // nothing left to scroll it hands focus to the session strip so the
-            // provider chat can be opened. `Follow` is the bottom, so the
-            // transcript is always read to the end before the strip takes a key.
+            // provider chat can be opened. Keep an in-progress draft intact;
+            // the strip is a shortcut rather than a separate input mode.
+            // `Follow` is the bottom, so the transcript is always read to the
+            // end before the strip takes a key.
             (KeyCode::Down, _)
-                if self.input.is_empty()
-                    && self.scroll == ScrollState::Follow
-                    && !self.provider_sessions().is_empty() =>
+                if self.scroll == ScrollState::Follow && !self.provider_sessions().is_empty() =>
             {
                 self.session_selection = self.provider_sessions().len() - 1;
                 self.composer_focus = ComposerFocus::Sessions;
