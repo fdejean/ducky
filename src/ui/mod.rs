@@ -281,6 +281,10 @@ struct App<'a> {
     /// provider for its whole length, so these wait their turn and are sent, in
     /// order, as the current one finishes.
     queued: Vec<String>,
+    /// Example prompt shown, ghosted, in the empty composer. Chosen once per
+    /// run rather than per frame so it does not shuffle under the user while
+    /// they type.
+    composer_hint: &'static str,
 }
 
 pub async fn run(orchestrator: &Orchestrator, cwd: PathBuf) -> Result<()> {
@@ -332,6 +336,7 @@ impl<'a> App<'a> {
             session_input_tokens: 0,
             session_output_tokens: 0,
             queued: Vec::new(),
+            composer_hint: composer::random_hint(),
         }
     }
     async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {

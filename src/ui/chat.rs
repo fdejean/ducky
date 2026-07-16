@@ -406,14 +406,23 @@ impl<'a> App<'a> {
                 }
             }
             ChatProgress::Event { role, event } => {
-                if let RunEvent::InteractionRequested { request, .. } = &event {
-                    self.open_interaction_dialog(role, request.clone());
-                }
-                let Some(entry) = self.active_run.as_ref().and_then(|run| run.entry(role)) else {
-                    return;
+                // The request has to be recorded on the run before it can be
+                // answered, so the event is folded in first; the dialog — or the
+                // auto-answer that stands in for it when the live approval mode
+                // already covers the ask — comes after.
+                let request = match &event {
+                    RunEvent::InteractionRequested { request, .. } => Some(request.clone()),
+                    _ => None,
                 };
-                if let Some(Entry::Run(run)) = self.entries.get_mut(entry) {
+                if let Some(entry) = self.active_run.as_ref().and_then(|run| run.entry(role))
+                    && let Some(Entry::Run(run)) = self.entries.get_mut(entry)
+                {
                     run.apply(event);
+                }
+                if let Some(request) = request
+                    && !self.auto_answer_interaction(role, &request)
+                {
+                    self.open_interaction_dialog(role, request);
                 }
             }
             // The orchestrator knows a run is over whatever its provider did or
@@ -592,7 +601,8 @@ fn running_key(key: KeyEvent, dialog_open: bool) -> RunningKey {
         return RunningKey::Cancel;
     }
     // Match the idle composer: terminals report Shift+Tab either as BackTab or
-    // as Tab with the Shift modifier. The new mode applies to the next turn.
+    // as Tab with the Shift modifier. Raised to auto-approve, the new mode also
+    // takes hold of the running turn (see [`App::auto_answer_interaction`]).
     if key.code == KeyCode::BackTab
         || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
     {

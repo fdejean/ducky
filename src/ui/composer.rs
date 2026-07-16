@@ -34,6 +34,27 @@ pub(super) fn composer_height(characters: usize, width: u16) -> u16 {
     rows.clamp(1, COMPOSER_MAXIMUM_ROWS) as u16 + 2
 }
 
+/// Example prompts ghosted in the composer when it is empty, so a new user
+/// sees how to phrase a request instead of a bare "message" label.
+const COMPOSER_HINTS: &[&str] = &[
+    "Try \"edit src/main.rs to add error handling\"",
+    "Try \"explain how this file works\"",
+    "Try \"fix the failing test\"",
+    "Try \"add tests for the auth module\"",
+    "Try \"review my latest changes\"",
+    "Type / for commands",
+];
+
+/// Picked once per run, from the wall clock, so it holds still across frames
+/// instead of reshuffling as the user types and deletes.
+pub(super) fn random_hint() -> &'static str {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    COMPOSER_HINTS[nanos as usize % COMPOSER_HINTS.len()]
+}
+
 /// Hard character wrap. Word wrapping would put the caret in a different place
 /// than the text it belongs to.
 pub(super) fn wrap_columns(value: &str, columns: u16) -> Vec<String> {
@@ -89,9 +110,11 @@ impl<'a> App<'a> {
                 .unwrap_or_else(|| "model pending".into()),
         }
     }
-    /// Shift+Tab: step to the next approval mode. It takes effect on the next
-    /// turn — a provider that is already running was launched under the old one
-    /// and cannot be told otherwise.
+    /// Shift+Tab: step to the next approval mode. A provider already running was
+    /// launched under the old mode and its command line cannot be rewritten, but
+    /// one with an interactive transport still routes each tool call back to
+    /// Ducky — so raising the mode to auto-approve takes effect on the running
+    /// turn too (see [`super::interaction::auto_response`]), not only the next.
     pub(super) fn cycle_approval(&mut self) {
         self.conversation.approval = self.conversation.approval.next();
         self.status = format!("approval: {}", self.conversation.approval.label());
@@ -257,16 +280,22 @@ impl<'a> App<'a> {
         }
         // The mode rides on the composer's own border rather than the metrics
         // row, which a short terminal drops: how much the next turn may do
-        // unasked is not something the user may be left guessing about.
-        let mut input_title = vec![Span::raw(" message ")];
+        // unasked is not something the user may be left guessing about. No
+        // "message" label here — the empty box speaks for itself, and an
+        // example prompt is ghosted inside it instead.
+        let mut input_title = Vec::new();
         if self.active_run.is_some() {
             input_title.push(Span::styled(
-                "· Enter queues ",
+                " Enter queues ",
                 Style::default().fg(Color::DarkGray),
             ));
         }
         if let Some(badge) = self.conversation.approval.badge() {
-            input_title.push(Span::styled(format!("· {badge} "), self.approval_style()));
+            let prefix = if input_title.is_empty() { " " } else { "· " };
+            input_title.push(Span::styled(
+                format!("{prefix}{badge} "),
+                self.approval_style(),
+            ));
         }
         // The composer wraps on exact character boundaries so the cursor lands
         // where the text does at any width; word wrapping would desynchronize them.
@@ -275,12 +304,18 @@ impl<'a> App<'a> {
         let visible = COMPOSER_MAXIMUM_ROWS.min(input.height.saturating_sub(2).max(1) as usize);
         let cursor_row = self.cursor / usize::from(columns);
         let first = cursor_row.saturating_sub(visible.saturating_sub(1));
-        let text = rows
-            .iter()
-            .skip(first)
-            .take(visible)
-            .map(|row| Line::raw(row.clone()))
-            .collect::<Vec<_>>();
+        let text = if self.input.is_empty() {
+            vec![Line::styled(
+                self.composer_hint,
+                Style::default().fg(Color::DarkGray),
+            )]
+        } else {
+            rows.iter()
+                .skip(first)
+                .take(visible)
+                .map(|row| Line::raw(row.clone()))
+                .collect::<Vec<_>>()
+        };
         frame.render_widget(
             Paragraph::new(text).block(
                 Block::default()

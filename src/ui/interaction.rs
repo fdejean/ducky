@@ -430,7 +430,53 @@ pub(super) fn interaction_area(area: Rect, dialog: &InteractionDialog) -> Rect {
     }
 }
 
+/// The answer the live approval mode gives on the user's behalf, if any.
+///
+/// This is what makes Shift+Tab into auto-approve take hold of the turn that is
+/// already running rather than only the next one: a provider with an interactive
+/// transport routes each tool call back to Ducky, so a request that arrives after
+/// the mode was raised can simply be told yes without stopping for a dialog.
+///
+/// Only a tool-call approval is ever auto-answered. A question needs a real
+/// answer, and a plan review is a judgment auto-approve was never asked to make —
+/// both still stop for the user.
+pub(super) fn auto_response(
+    mode: ApprovalMode,
+    request: &InteractionRequest,
+) -> Option<InteractionResponse> {
+    match (mode, &request.kind) {
+        (ApprovalMode::AutoApprove, InteractionKind::Approval { .. }) => {
+            Some(InteractionResponse::Approval {
+                id: request.id.clone(),
+                decision: ApprovalDecision::ApproveOnce,
+            })
+        }
+        _ => None,
+    }
+}
+
 impl<'a> App<'a> {
+    /// Answer a provider's request without asking, when the approval mode the
+    /// user raised mid-turn already covers it (see [`auto_response`]). Returns
+    /// whether the request was handled, so the caller knows to skip the dialog.
+    pub(super) fn auto_answer_interaction(
+        &mut self,
+        role: RunRole,
+        request: &InteractionRequest,
+    ) -> bool {
+        let Some(response) = auto_response(self.conversation.approval, request) else {
+            return false;
+        };
+        // Settle before sending, exactly as answer_interaction does: sending
+        // unblocks the provider, and the transcript must show the decision before
+        // its consequences begin arriving underneath it.
+        self.settle_interaction(role, &response);
+        if let Some(sender) = self.interaction_responses.as_ref() {
+            let _ = sender.send(response);
+        }
+        true
+    }
+
     pub(super) fn open_interaction_dialog(&mut self, role: RunRole, request: InteractionRequest) {
         self.panel = None;
         self.resume_picker = None;
@@ -572,6 +618,68 @@ mod tests {
 
     fn press(dialog: &mut InteractionDialog, code: KeyCode) -> bool {
         dialog.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn approval_request() -> InteractionRequest {
+        InteractionRequest {
+            id: InteractionId("tool-1".into()),
+            kind: InteractionKind::Approval {
+                title: "Approve Bash?".into(),
+                detail: "rm -rf /".into(),
+                allow_session: true,
+            },
+        }
+    }
+
+    /// The bug this fixes: cycling into auto-approve while a turn was working left
+    /// the next tool call still asking, because the running provider had been
+    /// launched under the old mode. The interactive transports route each call
+    /// back to Ducky, so the live mode gets to answer for the user instead.
+    #[test]
+    fn auto_approve_answers_a_tool_call_without_asking() {
+        let response = auto_response(ApprovalMode::AutoApprove, &approval_request())
+            .expect("auto-approve answers the tool call");
+        assert_eq!(
+            response,
+            InteractionResponse::Approval {
+                id: InteractionId("tool-1".into()),
+                decision: ApprovalDecision::ApproveOnce,
+            }
+        );
+    }
+
+    /// Every other mode still stops for the user: auto-approve is the only one
+    /// that waives the prompt.
+    #[test]
+    fn other_modes_still_ask() {
+        for mode in [
+            ApprovalMode::Ask,
+            ApprovalMode::Plan,
+            ApprovalMode::AcceptEdits,
+        ] {
+            assert!(
+                auto_response(mode, &approval_request()).is_none(),
+                "{mode:?} must not auto-approve a tool call",
+            );
+        }
+    }
+
+    /// A question and a plan review are not tool-call approvals: auto-approve was
+    /// never asked to answer them for the user, so both still surface in that mode.
+    #[test]
+    fn auto_approve_leaves_questions_and_plans_to_the_user() {
+        let question = InteractionRequest {
+            id: InteractionId("q".into()),
+            kind: InteractionKind::Questions { questions: vec![] },
+        };
+        let plan = InteractionRequest {
+            id: InteractionId("p".into()),
+            kind: InteractionKind::PlanReview {
+                plan: "do X".into(),
+            },
+        };
+        assert!(auto_response(ApprovalMode::AutoApprove, &question).is_none());
+        assert!(auto_response(ApprovalMode::AutoApprove, &plan).is_none());
     }
 
     /// An approval for a one-line command is a few rows pinned to the bottom of
