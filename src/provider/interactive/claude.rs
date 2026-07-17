@@ -16,15 +16,12 @@
 //! tests this must use a command that mutates.
 
 use crate::{
-    agent::{
-        event::{AgentPath, RunEvent},
-        interaction::{
-            ApprovalDecision, Choice, InteractionId, InteractionKind, InteractionRequest, Question,
-        },
+    agent::interaction::{
+        ApprovalDecision, Choice, InteractionId, InteractionKind, InteractionRequest, Question,
     },
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
-        interactive::{InteractiveTransport, emit, finish},
+        interactive::{InteractiveTransport, ask, emit, finish},
     },
     transcode,
 };
@@ -129,20 +126,21 @@ pub async fn run_turn(
         }))
         .await?;
 
-    let mut prompt = String::new();
-    if let Some(preamble) = request.approval.preamble() {
-        prompt.push_str(preamble);
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(request.prompt);
-    session
-        .send(&json!({
-            "type": "user",
-            "message": {"role": "user", "content": prompt}
-        }))
-        .await?;
+    session.send(&user_message(&request)).await?;
 
     pump(&mut session, events, interactions).await
+}
+
+/// The turn's opening message, in Claude's stream-json shape.
+///
+/// Split from [`run_turn`] so that what Claude is actually *told* can be
+/// asserted without a child process. Everything else in this transport is the
+/// protocol; this is the turn.
+fn user_message(request: &RunRequest<'_>) -> Value {
+    json!({
+        "type": "user",
+        "message": {"role": "user", "content": request.full_prompt()}
+    })
 }
 
 /// The turn itself: stream out, permission requests in, until Claude reports a
@@ -229,22 +227,12 @@ async fn answer(
             .await;
     };
 
-    let (Some(sink), Some(interactions)) = (events, interactions) else {
-        return deny(session, &request_id, "no one is watching this turn").await;
+    // Claude's protocol carries a reason back, so the denial says which of the
+    // three it was rather than only that it was refused.
+    let response = match ask(&pending, events, interactions).await {
+        Ok(response) => response,
+        Err(unanswered) => return deny(session, &request_id, unanswered.why()).await,
     };
-    let _ = sink.send(RunEvent::InteractionRequested {
-        path: AgentPath::root(),
-        request: pending.clone(),
-    });
-
-    let Some(response) = interactions.lock().await.recv().await else {
-        return deny(session, &request_id, "the turn was cancelled").await;
-    };
-    if response.id() != &pending.id {
-        // The answer is to a different question. Refusing it is the point: the
-        // alternative is allowing the wrong tool call.
-        return deny(session, &request_id, "answered a different request").await;
-    }
 
     use crate::agent::interaction::InteractionResponse;
     match response {
@@ -506,6 +494,42 @@ fn summarise(tool: Option<&str>, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::approval::ApprovalMode;
+    use std::path::Path;
+
+    /// What Claude is told, in the shape it is told it. The interactive
+    /// transports each build this themselves, and this one had no test that the
+    /// prompt survived the trip at all — a turn whose message was malformed
+    /// would look like a provider that answered nothing.
+    #[test]
+    fn the_turn_carries_the_users_prompt_to_claude() {
+        let message = user_message(&RunRequest::new("rename the lexer", Path::new("/work")));
+
+        assert_eq!(message["type"], "user");
+        assert_eq!(message["message"]["role"], "user");
+        assert_eq!(message["message"]["content"], "rename the lexer");
+    }
+
+    /// Plan mode reaches Claude two ways — `--permission-mode plan` on the
+    /// command line, and the preamble in the prompt. This transport does not
+    /// render a command line, so the preamble is the *only* thing telling Claude
+    /// to plan here, and a turn that lost it would argue with a sandbox it was
+    /// never told about rather than answering with a plan.
+    #[test]
+    fn a_plan_mode_turn_tells_claude_to_plan() {
+        let message = user_message(
+            &RunRequest::new("rename the lexer", Path::new("/work")).approval(ApprovalMode::Plan),
+        );
+
+        let content = message["message"]["content"]
+            .as_str()
+            .expect("the content is text");
+        assert!(
+            content.starts_with(ApprovalMode::Plan.preamble().unwrap()),
+            "claude was not told to plan: {content}"
+        );
+        assert!(content.ends_with("rename the lexer"), "{content}");
+    }
 
     fn can_use_tool() -> Value {
         json!({

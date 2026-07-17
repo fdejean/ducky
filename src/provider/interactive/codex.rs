@@ -24,17 +24,14 @@
 //!   `userMessage` and commands drawn twice.
 
 use crate::{
-    agent::{
-        event::{AgentPath, RunEvent},
-        interaction::{
-            ApprovalDecision, Choice, InteractionId, InteractionKind, InteractionRequest,
-            InteractionResponse, Question,
-        },
+    agent::interaction::{
+        ApprovalDecision, Choice, InteractionId, InteractionKind, InteractionRequest,
+        InteractionResponse, Question,
     },
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
         approval::ApprovalMode,
-        interactive::{InteractiveTransport, emit, finish},
+        interactive::{InteractiveTransport, ask, emit, finish},
         sandbox,
     },
     transcode,
@@ -426,12 +423,7 @@ pub async fn run_turn(
         .context("app-server started no thread")?
         .to_owned();
 
-    let mut prompt = String::new();
-    if let Some(preamble) = request.approval.preamble() {
-        prompt.push_str(preamble);
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(request.prompt);
+    let prompt = request.full_prompt();
 
     let mut start = json!({
         "threadId": thread_id,
@@ -543,25 +535,16 @@ async fn answer(
             .await;
     };
 
-    let (Some(sink), Some(interactions)) = (events, interactions) else {
-        return decline(session, &pending).await;
-    };
-    let _ = sink.send(RunEvent::InteractionRequested {
-        path: AgentPath::root(),
-        request: pending.request().clone(),
-    });
-
-    let response = interactions.lock().await.recv().await;
-    let Some(response) = response else {
-        // The UI is gone — the turn was cancelled. Decline and let the turn end.
+    // Every way this can fail to produce an answer — nobody watching, a
+    // cancelled turn, an answer to a different question — is a decline.
+    let Ok(response) = ask(pending.request(), events, interactions).await else {
         return decline(session, &pending).await;
     };
 
     match pending.response(response) {
         Some(result) => session.send(&with_jsonrpc(result)).await,
-        // The answer did not match the question. Refusing to send it is the
-        // whole point of the id check: the alternative is approving the wrong
-        // operation.
+        // `ask` already checked the id, so this is a response whose *kind* does
+        // not fit the question. Still not an answer.
         None => decline(session, &pending).await,
     }
 }
@@ -582,6 +565,7 @@ fn with_jsonrpc(mut result: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::event::RunEvent;
     use std::collections::BTreeMap;
 
     #[test]

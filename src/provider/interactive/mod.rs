@@ -20,11 +20,78 @@ pub mod claude;
 pub mod codex;
 
 use crate::{
+    agent::{
+        event::{AgentPath, RunEvent},
+        interaction::{InteractionRequest, InteractionResponse},
+    },
     provider::{AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest},
     transcode::Transcoder,
 };
 use anyhow::Result;
 use async_trait::async_trait;
+
+/// Why a question came back without an answer.
+///
+/// These are the three cases `AGENTS.md` names, and every one of them means
+/// refuse. They are an enum rather than an `Option` because Claude's protocol
+/// carries a reason back to the provider, and "the turn was cancelled" is a
+/// better thing to tell it than "no".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unanswered {
+    /// The turn has no interaction channel. Nobody could have answered.
+    NobodyWatching,
+    /// The mailbox closed: the UI is gone and the turn was cancelled.
+    Cancelled,
+    /// An answer arrived for a different question.
+    WrongQuestion,
+}
+
+impl Unanswered {
+    /// What to tell a provider that expects a reason.
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Self::NobodyWatching => "no one is watching this turn",
+            Self::Cancelled => "the turn was cancelled",
+            Self::WrongQuestion => "answered a different request",
+        }
+    }
+}
+
+/// Puts `request` to the user, and waits for the answer to *that* question.
+///
+/// This is the whole of **"a question nobody can answer is declined, never
+/// guessed"** — the rule this module exists to keep. It was written out three
+/// times, once per transport, which is three chances to get the one bug that
+/// lets an agent do what the user never agreed to.
+///
+/// Only the *policy* lives here. How to refuse is a protocol detail and stays
+/// with the transport: Claude carries a reason, ACP picks its reject option,
+/// Codex sends the response `declined` builds. What they must agree on is
+/// *when*, and an `Err` from here is the only correct input to any of them.
+///
+/// Note it never returns an answer to a different question. The id check is not
+/// a sanity check — a mismatched id means approving an operation the user did
+/// not see, so it is a refusal like the others.
+pub(super) async fn ask(
+    request: &InteractionRequest,
+    events: &Option<EventSink>,
+    interactions: &Option<InteractionReceiver>,
+) -> Result<InteractionResponse, Unanswered> {
+    let (Some(sink), Some(interactions)) = (events, interactions) else {
+        return Err(Unanswered::NobodyWatching);
+    };
+    let _ = sink.send(RunEvent::InteractionRequested {
+        path: AgentPath::root(),
+        request: request.clone(),
+    });
+    let Some(response) = interactions.lock().await.recv().await else {
+        return Err(Unanswered::Cancelled);
+    };
+    if response.id() != &request.id {
+        return Err(Unanswered::WrongQuestion);
+    }
+    Ok(response)
+}
 
 /// Forwards whatever the transcoder makes of one line of the provider's stream.
 pub(super) fn emit(transcoder: &mut dyn Transcoder, line: &str, events: &Option<EventSink>) {
@@ -95,5 +162,125 @@ pub fn transport_for(provider: ProviderId) -> Option<&'static dyn InteractiveTra
         ProviderId::Claude => Some(&claude::Claude),
         ProviderId::Codex => Some(&codex::Codex),
         ProviderId::Mistral => Some(&acp::Vibe),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::interaction::{ApprovalDecision, InteractionId, InteractionKind};
+    use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+    fn approval() -> InteractionRequest {
+        InteractionRequest {
+            id: InteractionId("req-1".into()),
+            kind: InteractionKind::Approval {
+                title: "Approve command?".into(),
+                detail: "rm -rf /".into(),
+                allow_session: true,
+            },
+        }
+    }
+
+    fn mailbox() -> (
+        mpsc::UnboundedSender<InteractionResponse>,
+        Option<InteractionReceiver>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (sender, Some(std::sync::Arc::new(AsyncMutex::new(receiver))))
+    }
+
+    /// A turn with no interaction channel cannot ask anybody anything, so the
+    /// question is not put and the caller is told why. Every transport turns
+    /// this into a refusal.
+    ///
+    /// This is the case the `#[ignore]`d live tests cover — and being ignored,
+    /// they do not run. It is checkable here without a provider at all, because
+    /// nothing about it is provider-specific.
+    #[tokio::test]
+    async fn a_question_nobody_is_listening_to_is_not_answered() {
+        let (_sender, interactions) = mailbox();
+
+        assert_eq!(
+            ask(&approval(), &None, &interactions).await,
+            Err(Unanswered::NobodyWatching),
+            "a turn with no event sink got an answer from somewhere"
+        );
+
+        let (sink, _events) = mpsc::unbounded_channel();
+        assert_eq!(
+            ask(&approval(), &Some(sink), &None).await,
+            Err(Unanswered::NobodyWatching),
+            "a turn with no mailbox got an answer from somewhere"
+        );
+    }
+
+    /// The UI is gone: the user cancelled the turn while the provider was
+    /// waiting on them. Nobody will ever answer, so the question is refused
+    /// rather than left to block the turn forever.
+    #[tokio::test]
+    async fn a_cancelled_turn_answers_nothing() {
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (sender, interactions) = mailbox();
+
+        // The UI hanging up is the sender being dropped.
+        drop(sender);
+
+        assert_eq!(
+            ask(&approval(), &Some(sink), &interactions).await,
+            Err(Unanswered::Cancelled)
+        );
+    }
+
+    /// The one that matters most. An answer whose id does not match the question
+    /// is refused, because the alternative is approving an operation the user
+    /// never saw — they approved a *different* one.
+    #[tokio::test]
+    async fn an_answer_to_a_different_question_is_not_an_answer() {
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (sender, interactions) = mailbox();
+
+        sender
+            .send(InteractionResponse::Approval {
+                id: InteractionId("some-other-request".into()),
+                decision: ApprovalDecision::ApproveOnce,
+            })
+            .unwrap();
+
+        assert_eq!(
+            ask(&approval(), &Some(sink), &interactions).await,
+            Err(Unanswered::WrongQuestion),
+            "an approval for another question was accepted for this one"
+        );
+    }
+
+    /// The ordinary path: the question reaches the UI, and the answer to *that*
+    /// question comes back.
+    #[tokio::test]
+    async fn the_answer_to_the_question_asked_is_the_one_returned() {
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let (sender, interactions) = mailbox();
+
+        sender
+            .send(InteractionResponse::Approval {
+                id: InteractionId("req-1".into()),
+                decision: ApprovalDecision::ApproveOnce,
+            })
+            .unwrap();
+
+        let response = ask(&approval(), &Some(sink), &interactions)
+            .await
+            .expect("the matching answer is accepted");
+        assert_eq!(response.id(), &InteractionId("req-1".into()));
+
+        // The user was actually shown the question, rather than it being
+        // answered on their behalf.
+        assert!(
+            matches!(
+                events.try_recv(),
+                Ok(RunEvent::InteractionRequested { request, .. }) if request == approval()
+            ),
+            "the question was answered without ever being put to the user"
+        );
     }
 }

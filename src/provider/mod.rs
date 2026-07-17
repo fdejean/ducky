@@ -191,6 +191,26 @@ impl<'a> RunRequest<'a> {
         self.resume = session_id;
         self
     }
+
+    /// The prompt as a provider is actually given it.
+    ///
+    /// Plan mode is a thing to be *told* as well as a thing to be enforced: the
+    /// sandbox stops the provider from editing, but only the prompt tells it to
+    /// plan instead of failing at the first write it attempts. That makes this
+    /// the other half of [`approval::apply`], and it belongs here for the same
+    /// reason `apply` belongs in `approval`: every way of starting a turn needs
+    /// it, and each one used to assemble it itself.
+    ///
+    /// Four copies of a rule is four chances to drop it, and dropping it is
+    /// silent — a Plan-mode turn whose prompt lost its preamble still refuses to
+    /// write, so it does not fail. It just stops explaining itself, and starts
+    /// arguing with a sandbox it was never told about.
+    pub fn full_prompt(&self) -> String {
+        match self.approval.preamble() {
+            Some(preamble) => format!("{preamble}\n\n{}", self.prompt),
+            None => self.prompt.to_owned(),
+        }
+    }
 }
 
 /// Where a run's narration goes while it is still running. A run with no sink
@@ -240,13 +260,7 @@ impl CommandAdapter {
         } else {
             &self.config.args
         };
-        // Plan mode is a thing to be told as well as a thing to be enforced: the
-        // sandbox stops the provider from editing, but only the prompt tells it
-        // to plan instead of failing.
-        let prompt = match request.approval.preamble() {
-            Some(preamble) => format!("{preamble}\n\n{}", request.prompt),
-            None => request.prompt.to_owned(),
-        };
+        let prompt = request.full_prompt();
         let mut args = template
             .iter()
             .map(|arg| arg.replace("{prompt}", &prompt))
@@ -583,6 +597,49 @@ mod tests {
             RunRequest::new("hi", Path::new(".")).trusted(true),
         );
         assert_eq!(trusted, vec!["--json", "hi"]);
+    }
+
+    /// `full_prompt` is the one assembly of preamble and prompt. It used to be
+    /// four — one per way of starting a turn — and the three interactive
+    /// transports had no test between them: this file's
+    /// `an_approval_mode_reaches_both_the_prompt_and_the_command_line` covers
+    /// the command line, and nothing covered the other three. Collapsing them
+    /// is what makes one test worth writing.
+    #[test]
+    fn a_plan_mode_turn_is_told_to_plan_before_it_is_told_what_to_do() {
+        let planned = RunRequest::new("rename the lexer", Path::new("."))
+            .approval(ApprovalMode::Plan)
+            .full_prompt();
+
+        assert!(
+            planned.starts_with(ApprovalMode::Plan.preamble().unwrap()),
+            "the prompt never told the provider to plan: {planned}"
+        );
+        assert!(
+            planned.ends_with("rename the lexer"),
+            "the user's prompt was lost behind the preamble: {planned}"
+        );
+        assert!(
+            planned.contains("\n\n"),
+            "the preamble ran into the prompt: {planned}"
+        );
+    }
+
+    /// Every other mode enforces itself on the command line, so a preamble would
+    /// be Ducky editing the user's prompt for nothing. The prompt is passed
+    /// through byte for byte.
+    #[test]
+    fn a_mode_that_needs_no_preamble_leaves_the_prompt_alone() {
+        for mode in [
+            ApprovalMode::Ask,
+            ApprovalMode::AcceptEdits,
+            ApprovalMode::AutoApprove,
+        ] {
+            let prompt = RunRequest::new("rename the lexer", Path::new("."))
+                .approval(mode)
+                .full_prompt();
+            assert_eq!(prompt, "rename the lexer", "{mode:?} rewrote the prompt");
+        }
     }
 
     /// The mode has to survive the whole rendering, prompt and flags alike —

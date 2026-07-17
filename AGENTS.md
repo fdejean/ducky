@@ -93,6 +93,9 @@ The crate is layered, and the layers only point downwards. Every module carries 
   Rules for anything added here:
 
   - **A question nobody can answer is declined, never guessed.** No interaction channel, a cancelled turn, or an answer whose id does not match the question all mean `decline`. Fabricating an approval is the one bug that lets an agent do what the user never agreed to.
+
+    `interactive::ask` is that rule, and it is the only copy. Each transport used to carry its own, which is three chances at the one bug — and all three rested on the `#[ignore]`d live tests below, which is to say on nothing that runs. Ask it, and refuse on any `Err`. *How* to refuse stays yours, because it is protocol: Claude carries a reason (`Unanswered::why`), ACP picks its reject option, Codex sends what `declined` builds. *When* to refuse is not yours to decide.
+  - **Send `RunRequest::full_prompt`, never `RunRequest::prompt`.** Plan mode is a thing to be told as well as enforced, and `full_prompt` is where the preamble meets the prompt. All four ways of starting a turn used to assemble that themselves, and only the command-line one was tested — the three transports here could each have dropped it silently, because a Plan-mode turn that lost its preamble still refuses to write. It does not fail; it just stops explaining itself and starts arguing with a sandbox nobody told it about. One copy, one test.
   - **Verify the mapping against the live CLI, not against a fixture.** Fixtures prove the shape and nothing else. An interactive transport that passes every fixture and asks nothing is the expected failure here, and it is silent. Ground the protocol from the source — `codex app-server generate-json-schema --out <dir>` dumps Codex's whole contract, and the installed `@anthropic-ai/claude-agent-sdk` is the reference for Claude's — then prove it with the ignored live tests:
     ```sh
     cargo test --test codex_live  -- --ignored --nocapture

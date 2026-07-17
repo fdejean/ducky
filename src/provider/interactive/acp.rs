@@ -14,16 +14,12 @@
 //! led to "Vibe has no ACP" being recorded here as fact. It has.
 
 use crate::{
-    agent::{
-        event::{AgentPath, RunEvent},
-        interaction::{
-            ApprovalDecision, InteractionId, InteractionKind, InteractionRequest,
-            InteractionResponse,
-        },
+    agent::interaction::{
+        ApprovalDecision, InteractionId, InteractionKind, InteractionRequest, InteractionResponse,
     },
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
-        interactive::{InteractiveTransport, emit, finish},
+        interactive::{InteractiveTransport, ask, emit, finish},
     },
     transcode,
 };
@@ -233,12 +229,7 @@ pub async fn run_turn(
         }
     };
 
-    let mut prompt = String::new();
-    if let Some(preamble) = request.approval.preamble() {
-        prompt.push_str(preamble);
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(request.prompt);
+    let prompt = request.full_prompt();
 
     session.next_id += 1;
     let turn = session.next_id;
@@ -360,21 +351,11 @@ async fn answer(
         return respond(session, &id, reject(&options)).await;
     };
 
-    let (Some(sink), Some(interactions)) = (events, interactions) else {
+    // ACP has no field for a reason, so all three refusals look the same on the
+    // wire: the reject option, which is what `reject` picks.
+    let Ok(response) = ask(&request, events, interactions).await else {
         return respond(session, &id, reject(&options)).await;
     };
-    let _ = sink.send(RunEvent::InteractionRequested {
-        path: AgentPath::root(),
-        request: request.clone(),
-    });
-
-    let Some(response) = interactions.lock().await.recv().await else {
-        return respond(session, &id, reject(&options)).await;
-    };
-    if response.id() != &request.id {
-        // The answer belongs to a different question. Refusing it is the point.
-        return respond(session, &id, reject(&options)).await;
-    }
 
     let chosen = match response {
         InteractionResponse::Approval { decision, .. } => match decision {
