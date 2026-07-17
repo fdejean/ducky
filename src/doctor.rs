@@ -307,10 +307,7 @@ mod tests {
     /// machine. A doctor that reports it as one is a doctor you learn to skip.
     #[test]
     fn an_uninstalled_provider_is_reported_and_is_not_counted_as_an_issue() {
-        let report = report(
-            &[supported(ProviderId::Codex)],
-            &Health::Usable,
-        );
+        let report = report(&[supported(ProviderId::Codex)], &Health::Usable);
         assert_eq!(report.issues(), 0);
         assert!(report.render().contains("No issues found!"));
     }
@@ -435,10 +432,7 @@ mod tests {
 
     #[test]
     fn the_report_reads_like_a_doctor() {
-        let report = report(
-            &[supported(ProviderId::Claude)],
-            &Health::Unknown,
-        );
+        let report = report(&[supported(ProviderId::Claude)], &Health::Unknown);
         let rendered = report.render();
         assert!(rendered.contains("[✓] claude (1.0.0)"));
     }

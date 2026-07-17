@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(transcript.messages[1].text, "Parser fixed");
     }
 
-#[test]
+    #[test]
     fn reads_a_vibe_session_and_skips_injected_turns() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();

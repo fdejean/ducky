@@ -373,7 +373,7 @@ impl Orchestrator {
             .map(|(id, provider)| (*id, provider.command.clone()))
             .collect()
     }
-/// What every provider looks like right now: whether it is installed, and
+    /// What every provider looks like right now: whether it is installed, and
     /// whether it is serving. A provider that ran out of quota is *installed and
     /// not serving*, which is a state `ProviderStatus` already knows how to be.
     pub async fn statuses(&self) -> BTreeMap<ProviderId, ProviderStatus> {
@@ -1105,7 +1105,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn dropped_chat_session_is_marked_cancelled() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_at(temp.path().join("orchestrator.db")).unwrap();

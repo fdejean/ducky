@@ -202,8 +202,6 @@ mod tests {
         }
     }
 
-
-
     /// Codex is the awkward one: its sandbox is already on the command line, so
     /// a mode has to overwrite it. Two `--sandbox` flags, or a sandbox next to
     /// the bypass flag, and Codex refuses to start.

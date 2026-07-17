@@ -336,4 +336,68 @@ mod tests {
         assert_eq!(Version::parse("version unknown"), None);
     }
 
+    /// The two things `check_provider` is for: a CLI too old to drive, and a
+    /// newer one worth having.
+    ///
+    /// This was once `identifies_unsupported_gemini_and_an_update`, and it went
+    /// out with Gemini — but it was only *named* after Gemini. What it checks is
+    /// every provider's story: `minimum_version` still holds a real floor for
+    /// each of the three, so `Unsupported` is reachable for all of them and was
+    /// left with nothing testing it. A test named after the example that happens
+    /// to exercise it is a test that leaves when the example does.
+    #[tokio::test]
+    async fn identifies_an_unsupported_cli_and_an_update() {
+        // Claude's floor is 1.0.0, so 0.11.0 is below it — and 0.13.0 is on
+        // offer, which is newer than what is installed but still not enough.
+        let doctor = Doctor::with_lookup(StaticLookup(Ok(Version::new(0, 13, 0))));
+        let item = doctor
+            .check_provider(
+                ProviderId::Claude,
+                Some(&status(ProviderId::Claude, "0.11.0")),
+            )
+            .await;
+
+        assert!(matches!(
+            item.compatibility,
+            Compatibility::Unsupported { .. }
+        ));
+        assert!(matches!(item.update, UpdateStatus::Available { .. }));
+    }
+
+    /// A CLI that clears the floor is supported, and one that is already the
+    /// latest is not nagged about.
+    #[tokio::test]
+    async fn a_current_supported_cli_is_reported_as_nothing_to_do() {
+        let doctor = Doctor::with_lookup(StaticLookup(Ok(Version::new(1, 2, 0))));
+        let item = doctor
+            .check_provider(
+                ProviderId::Claude,
+                Some(&status(ProviderId::Claude, "1.2.0")),
+            )
+            .await;
+
+        assert!(matches!(
+            item.compatibility,
+            Compatibility::Supported { .. }
+        ));
+        assert!(matches!(item.update, UpdateStatus::Current { .. }));
+    }
+
+    /// A provider that will not say what it is cannot be judged, and saying so
+    /// is different from saying it is broken.
+    #[tokio::test]
+    async fn a_cli_whose_version_cannot_be_read_is_not_called_unsupported() {
+        let doctor = Doctor::with_lookup(StaticLookup(Err(())));
+        let mut unreadable = status(ProviderId::Codex, "1.0.0");
+        unreadable.version = Some("who knows".into());
+        let item = doctor
+            .check_provider(ProviderId::Codex, Some(&unreadable))
+            .await;
+
+        assert!(matches!(
+            item.compatibility,
+            Compatibility::UnreadableVersion
+        ));
+        assert!(matches!(item.update, UpdateStatus::NotChecked));
+    }
 }

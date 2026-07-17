@@ -143,7 +143,8 @@ fn codex(output: &AgentOutput) -> ProviderMetadata {
         model,
         quota_windows,
     }
-}fn mistral(output: &AgentOutput) -> ProviderMetadata {
+}
+fn mistral(output: &AgentOutput) -> ProviderMetadata {
     let model = values(output)
         .find_map(|v| string(v, &["/models/current_model_id", "/active_model", "/model"]));
     let quota_windows = values(output)
@@ -208,7 +209,7 @@ mod tests {
         ));
         assert_eq!(m.quota_windows[0].used_percent, None);
     }
-#[test]
+    #[test]
     fn mistral_acp_context_usage_is_a_percentage() {
         let m = extract(&output(
             ProviderId::Mistral,
