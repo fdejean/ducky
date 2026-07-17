@@ -35,13 +35,8 @@ const BASE_SCORE: i32 = 10;
 /// The task affinities Ducky ships with, used only as a tiebreak — see
 /// [`NATIVE_AFFINITY`]. This is a default opinion, not policy: a user who wants
 /// a different lead sets `routing.provider_policy.prefer`, which outscores it.
-const NATIVE_AFFINITIES: [(ProviderId, &[TaskKind]); 2] = [
-    (ProviderId::Codex, &[TaskKind::Implementation]),
-    (
-        ProviderId::Gemini,
-        &[TaskKind::Research, TaskKind::Multimodal],
-    ),
-];
+const NATIVE_AFFINITIES: [(ProviderId, &[TaskKind]); 1] =
+    [(ProviderId::Codex, &[TaskKind::Implementation])];
 
 /// How the policy trades capability against remaining quota.
 ///
@@ -618,7 +613,7 @@ mod tests {
     fn capability_strategy_ignores_headroom() {
         let mut fixture = Fixture::new();
         fixture.quota.record(ProviderId::Codex, 80.0);
-        fixture.quota.record(ProviderId::Gemini, 1.0);
+        fixture.quota.record(ProviderId::Mistral, 1.0);
         let policy = ProviderPolicy::default();
         let selected = select(
             &policy,
@@ -632,7 +627,7 @@ mod tests {
     fn preserve_quota_prefers_the_provider_with_headroom() {
         let mut fixture = Fixture::new();
         fixture.quota.record(ProviderId::Codex, 80.0);
-        fixture.quota.record(ProviderId::Gemini, 1.0);
+        fixture.quota.record(ProviderId::Mistral, 1.0);
         let policy = ProviderPolicy {
             strategy: RoutingStrategy::PreserveQuota,
             ..ProviderPolicy::default()
@@ -642,7 +637,7 @@ mod tests {
             &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
         )
         .unwrap();
-        assert_eq!(selected.provider, ProviderId::Gemini);
+        assert_eq!(selected.provider, ProviderId::Mistral);
         assert_eq!(selected.quota_used_percent, Some(1.0));
     }
 
@@ -653,12 +648,12 @@ mod tests {
         let mut fixture = Fixture::new();
         // Equal headroom, so only the reset horizon can decide.
         fixture.quota.record(ProviderId::Codex, 40.0);
-        fixture.quota.record(ProviderId::Gemini, 40.0);
+        fixture.quota.record(ProviderId::Mistral, 40.0);
         fixture
             .quota
             .record_reset(ProviderId::Codex, (now + Duration::hours(4)).timestamp());
         fixture.quota.record_reset(
-            ProviderId::Gemini,
+            ProviderId::Mistral,
             (now + Duration::minutes(20)).timestamp(),
         );
         let policy = ProviderPolicy {
@@ -673,7 +668,7 @@ mod tests {
         let lead = ranked.iter().find(|score| score.eligible()).unwrap();
         assert_eq!(
             lead.provider,
-            ProviderId::Gemini,
+            ProviderId::Mistral,
             "the window resetting in 20m should be spent before the one 4h out"
         );
         assert!(lead.quota_note.as_ref().unwrap().contains("resets in 20m"));
@@ -688,7 +683,7 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture
             .quota
-            .record_reset(ProviderId::Gemini, (now + Duration::hours(3)).timestamp());
+            .record_reset(ProviderId::Mistral, (now + Duration::hours(3)).timestamp());
         let policy = ProviderPolicy {
             strategy: RoutingStrategy::SpendClosestToReset,
             ..ProviderPolicy::default()
@@ -701,7 +696,7 @@ mod tests {
         let lead = ranked.iter().find(|score| score.eligible()).unwrap();
         assert_eq!(
             lead.provider,
-            ProviderId::Gemini,
+            ProviderId::Mistral,
             "the only provider with a known reset should lead over the unknowns"
         );
     }
@@ -768,7 +763,6 @@ mod tests {
         for (provider, used) in [
             (ProviderId::Claude, 99.0),
             (ProviderId::Codex, 97.0),
-            (ProviderId::Gemini, 100.0),
             (ProviderId::Mistral, 98.0),
         ] {
             fixture.quota.record(provider, used);
@@ -844,7 +838,7 @@ mod tests {
     #[test]
     fn unknown_quota_can_be_avoided_when_others_report_theirs() {
         let mut fixture = Fixture::new();
-        fixture.quota.record(ProviderId::Gemini, 50.0);
+        fixture.quota.record(ProviderId::Mistral, 50.0);
         let policy = ProviderPolicy {
             unknown_quota: UnknownQuota::Avoid,
             ..ProviderPolicy::default()
@@ -854,7 +848,7 @@ mod tests {
             &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
         )
         .unwrap();
-        assert_eq!(selected.provider, ProviderId::Gemini);
+        assert_eq!(selected.provider, ProviderId::Mistral);
     }
 
     #[test]

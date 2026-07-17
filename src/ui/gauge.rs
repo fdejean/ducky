@@ -2,18 +2,20 @@
 
 use super::*;
 
+/// Where the thresholds sit is this view's call; which colours say "fine",
+/// "watch it" and "nearly gone" is the theme's.
 pub(super) fn quota_color(percent: f64) -> Color {
     if percent >= 85.0 {
-        Color::Red
+        theme().error
     } else if percent >= 60.0 {
-        Color::Yellow
+        theme().warning
     } else {
-        Color::Green
+        theme().success
     }
 }
 
 /// Windows worth a row: measured ones first, capped so a provider that reports
-/// many buckets (Gemini) cannot push the others off screen.
+/// many buckets cannot push the others off screen.
 pub(super) fn visible_windows(windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
     const MAXIMUM: usize = 4;
     let (measured, unmeasured): (Vec<_>, Vec<_>) = windows
@@ -33,12 +35,12 @@ pub(super) fn quota_line(window: &QuotaWindow, width: u16) -> Line<'static> {
     let color = window
         .used_percent
         .map(quota_color)
-        .unwrap_or(Color::DarkGray);
+        .unwrap_or(theme().text_subtle);
     let mut spans = vec![
         Span::raw("  "),
         Span::styled(
             format!("{:<16}", compact_title(&window.label, 16)),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(theme().text_muted),
         ),
     ];
     spans.extend(quota_bar(window.used_percent, BAR_WIDTH, color));
@@ -55,7 +57,7 @@ pub(super) fn quota_line(window: &QuotaWindow, width: u16) -> Line<'static> {
     if !detail.is_empty() && width >= 44 + detail.chars().count() as u16 {
         spans.push(Span::styled(
             format!("  {detail}"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
     }
     Line::from(spans)
@@ -66,7 +68,7 @@ pub(super) fn quota_bar(percent: Option<f64>, width: u16, color: Color) -> Vec<S
     let Some(percent) = percent else {
         return vec![Span::styled(
             "░".repeat(width),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         )];
     };
     // Any measured usage keeps at least one cell, so a small percentage never
@@ -81,7 +83,7 @@ pub(super) fn quota_bar(percent: Option<f64>, width: u16, color: Color) -> Vec<S
         Span::styled("█".repeat(filled), Style::default().fg(color)),
         Span::styled(
             "░".repeat(width - filled),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ),
     ]
 }
@@ -142,7 +144,7 @@ mod tests {
 
     #[test]
     fn quota_bar_fills_proportionally_and_stays_small() {
-        let spans = quota_bar(Some(50.0), BAR_WIDTH, Color::Green);
+        let spans = quota_bar(Some(50.0), BAR_WIDTH, theme().success);
         let rendered = spans
             .iter()
             .map(|span| span.content.as_ref())

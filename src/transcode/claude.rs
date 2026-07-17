@@ -13,7 +13,7 @@
 
 use super::Transcoder;
 use crate::{
-    agent::event::{AgentPath, RunEvent, ToolOutcome},
+    agent::event::{AgentPath, FileChange, FileEdit, RunEvent, ToolOutcome},
     provider::ProviderId,
     provider::metadata::{ModelIdentity, friendly_model_name},
     usage::UsageSample,
@@ -44,6 +44,11 @@ struct PendingCall {
     summary: String,
     prompt: Option<String>,
     kind: Option<String>,
+    /// The files this call said it would change, held until the result says it
+    /// did. Claude announces an edit in the `tool_use` and only reports whether
+    /// it applied in the `tool_result`, and an edit that was refused or failed
+    /// is not a change to show.
+    edits: Vec<FileEdit>,
 }
 
 impl Claude {
@@ -177,6 +182,7 @@ impl Claude {
                 summary: summary.clone(),
                 prompt,
                 kind,
+                edits: tool_edits(&name, input),
             },
         );
         out.push(RunEvent::ToolStarted {
@@ -212,7 +218,16 @@ impl Claude {
                 out.push(RunEvent::AgentFinished { path: agent });
                 continue;
             }
-            self.pending.remove(call);
+            // The edits this call announced land now, and only if it worked: a
+            // refused or failed edit is not a change to show anyone.
+            if let Some(pending) = self.pending.remove(call)
+                && outcome == ToolOutcome::Ok
+            {
+                out.extend(pending.edits.into_iter().map(|edit| RunEvent::FileEdited {
+                    path: path.clone(),
+                    edit,
+                }));
+            }
             out.push(RunEvent::ToolFinished {
                 path: path.clone(),
                 call: call.to_owned(),
@@ -287,6 +302,73 @@ fn model_identity(id: &str) -> ModelIdentity {
 /// A one-line description of what a tool call is doing, for the transcript.
 /// Every tool spells its subject differently, so the common ones are named and
 /// the rest fall back to the tool's own name.
+/// The files a Claude tool call says it will change.
+///
+/// Claude does not hand over a diff. `Edit` reports the fragment it matched and
+/// the fragment that replaced it, and nothing about where in the file either one
+/// sits — so that is what Ducky keeps. Reconstructing line numbers would mean
+/// re-reading the file and guessing which occurrence was meant, and a viewer
+/// showing a guessed line number is worse than one showing none.
+///
+/// Only the tools whose shape is known are read. A tool Ducky has not heard of
+/// still appears in the transcript as a tool call; it simply contributes no
+/// change, which is the honest answer rather than a parsed one.
+fn tool_edits(name: &str, input: Option<&Value>) -> Vec<FileEdit> {
+    let Some(input) = input else {
+        return Vec::new();
+    };
+    let field = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let Some(file) = input.get("file_path").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let file = file.to_owned();
+    match name {
+        "Edit" => vec![FileEdit {
+            file,
+            change: FileChange::Replacement {
+                before: field("old_string"),
+                after: field("new_string"),
+            },
+        }],
+        "Write" => vec![FileEdit {
+            file,
+            change: FileChange::Written(field("content")),
+        }],
+        // One call, several replacements, all to the same file.
+        "MultiEdit" => input
+            .get("edits")
+            .and_then(Value::as_array)
+            .map(|edits| {
+                edits
+                    .iter()
+                    .map(|edit| {
+                        let part = |key: &str| {
+                            edit.get(key)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned()
+                        };
+                        FileEdit {
+                            file: file.clone(),
+                            change: FileChange::Replacement {
+                                before: part("old_string"),
+                                after: part("new_string"),
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 fn tool_summary(name: &str, input: Option<&Value>) -> String {
     let Some(input) = input else {
         return name.to_owned();
@@ -331,6 +413,102 @@ mod tests {
 
     fn events() -> Vec<RunEvent> {
         transcode_all(ProviderId::Claude, STREAM)
+    }
+
+    /// Drives one tool call through to its result, the way the wire does.
+    fn edited(name: &str, input: serde_json::Value, ok: bool) -> Vec<FileEdit> {
+        let mut claude = Claude::default();
+        let mut out = Vec::new();
+        let use_line = serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}]}
+        });
+        claude.line(&use_line.to_string(), &mut out);
+        let result_line = serde_json::json!({
+            "type": "user",
+            "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": !ok}
+            ]}
+        });
+        claude.line(&result_line.to_string(), &mut out);
+        out.into_iter()
+            .filter_map(|event| match event {
+                RunEvent::FileEdited { edit, .. } => Some(edit),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Claude reports the fragment it replaced and what replaced it — no line
+    /// numbers, no context. Ducky keeps exactly that rather than reconstructing
+    /// a position the provider never gave.
+    #[test]
+    fn an_edit_is_the_fragment_claude_reported_and_no_more() {
+        let edits = edited(
+            "Edit",
+            serde_json::json!({
+                "file_path": "/work/src/main.rs",
+                "old_string": "fn old() {}",
+                "new_string": "fn new() {}"
+            }),
+            true,
+        );
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].file, "/work/src/main.rs");
+        assert_eq!(
+            edits[0].change,
+            FileChange::Replacement {
+                before: "fn old() {}".into(),
+                after: "fn new() {}".into()
+            }
+        );
+    }
+
+    /// The edit is announced in the `tool_use` and only *applies* if the result
+    /// says so. A refused or failed edit is not a change to show anyone.
+    #[test]
+    fn a_failed_edit_never_becomes_a_change() {
+        let input = serde_json::json!({
+            "file_path": "/work/src/main.rs",
+            "old_string": "a", "new_string": "b"
+        });
+        assert!(edited("Edit", input, false).is_empty());
+    }
+
+    #[test]
+    fn a_written_file_is_its_whole_contents() {
+        let edits = edited(
+            "Write",
+            serde_json::json!({"file_path": "/work/new.rs", "content": "one\ntwo"}),
+            true,
+        );
+        assert_eq!(edits[0].change, FileChange::Written("one\ntwo".into()));
+    }
+
+    #[test]
+    fn a_multi_edit_is_one_change_per_replacement_in_one_file() {
+        let edits = edited(
+            "MultiEdit",
+            serde_json::json!({
+                "file_path": "/work/src/lib.rs",
+                "edits": [
+                    {"old_string": "a", "new_string": "b"},
+                    {"old_string": "c", "new_string": "d"}
+                ]
+            }),
+            true,
+        );
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|edit| edit.file == "/work/src/lib.rs"));
+    }
+
+    /// A tool Ducky has not heard of still shows as a tool call. Contributing no
+    /// change is the honest answer; guessing at its shape is not.
+    #[test]
+    fn a_tool_that_is_not_an_edit_contributes_no_change() {
+        let input = serde_json::json!({"file_path": "/work/src/main.rs"});
+        assert!(edited("Read", input.clone(), true).is_empty());
+        assert!(edited("SomeFutureTool", input, true).is_empty());
     }
 
     #[test]

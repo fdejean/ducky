@@ -136,10 +136,6 @@ mod tests {
                 ProviderId::Codex,
                 "You've hit your usage limit. Try again in 43 minutes.",
             ),
-            (
-                ProviderId::Gemini,
-                "[API Error: 429 RESOURCE_EXHAUSTED] Quota exceeded for quota metric",
-            ),
             (ProviderId::Mistral, "error: 429 Too Many Requests"),
         ] {
             let exhaustion = exhausted(&failed(provider, text))

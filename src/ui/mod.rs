@@ -3,28 +3,42 @@
 pub mod picker;
 
 pub mod chat;
+mod clipboard;
 pub mod command;
 pub mod composer;
+mod diff;
+mod editor;
 pub mod format;
 pub mod gauge;
 pub mod interaction;
 mod markdown;
+mod mention;
+mod notify;
 pub mod pages;
 pub mod panel;
+mod paste;
 mod restore;
 pub mod session;
 pub mod stats;
+pub mod theme;
+mod toast;
 pub mod transcript;
 pub mod trust;
 
 use chat::*;
 use command::*;
 use composer::*;
+use diff::state::Diff;
 use format::*;
 use gauge::*;
 use interaction::*;
+use mention::*;
 use panel::*;
+use paste::*;
+use restore::*;
 use stats::*;
+use theme::*;
+use toast::*;
 use transcript::*;
 use trust::*;
 
@@ -32,7 +46,7 @@ use crate::{
     Orchestrator, ProviderId,
     agent::tree::{Agent, AgentRun, Node, RunRole, State},
     agent::{
-        event::{RunEvent, ToolOutcome},
+        event::{FileChange, RunEvent, ToolOutcome},
         interaction::InteractionResponse,
     },
     history::{ChatSummary, HistoryIndex, HistoryScope},
@@ -41,6 +55,7 @@ use crate::{
     provider::catalog::{ModelCatalog, ModelTier, SelectionMode},
     provider::handoff::{DETACH_KEY, PreparedNativeSession, SessionOutcome},
     provider::metadata::{ModelIdentity, extract_model_metadata, extract_session_id},
+    rewind::{self, Changes, Checkpoint},
     routing::ReviewMode,
     routing::policy::{ProviderPolicy, RoutingStrategy, UnknownQuota},
     session::{Conversation, Turn},
@@ -64,10 +79,13 @@ use ratatui::{
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Wrap,
+    },
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
@@ -227,6 +245,139 @@ impl ScrollState {
     }
 }
 
+impl<'a> App<'a> {
+    /// Half the transcript's height, which is what a page key moves.
+    ///
+    /// Half rather than the whole of it because a page that turns completely
+    /// leaves nothing to read the new text against: the overlap is how you know
+    /// where you were. At least one line, so a terminal too short to have a half
+    /// page still scrolls.
+    fn half_page(&self) -> u16 {
+        (self.measured.borrow().height / 2).max(1)
+    }
+
+    /// The entries a message jump stops at: the conversation itself.
+    ///
+    /// Status cards are Ducky talking about its own state — the welcome, a help
+    /// card, a routing report. They are worth reading where they sit and not
+    /// worth stopping at on the way to something somebody said.
+    fn messages(&self) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry, Entry::User { .. } | Entry::Run(_)))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Put the transcript where `entry` starts, and mark it.
+    ///
+    /// The message's first row goes to the top of the viewport, which is where
+    /// you would have scrolled it to read it. A message near the end cannot get
+    /// there — there is not enough conversation below it to push it up — so it
+    /// lands as close as the bottom allows, which is what `Follow` already is.
+    fn show_message(&mut self, entry: usize) {
+        let measured = self.measured.borrow();
+        let Some(top) = measured.anchors.get(entry).copied() else {
+            return; // nothing has been drawn yet, so there is nowhere to go
+        };
+        let maximum = measured.maximum_scroll();
+        drop(measured);
+        self.scroll = if top >= maximum {
+            ScrollState::Follow
+        } else {
+            ScrollState::Manual {
+                lines_from_bottom: maximum - top,
+            }
+        };
+        self.focused = Some(entry);
+    }
+
+    /// Step to the message before the focused one, starting from the newest.
+    fn focus_previous_message(&mut self) {
+        let messages = self.messages();
+        let position = match self.focused {
+            Some(focused) => messages.iter().position(|entry| *entry == focused),
+            None => None,
+        };
+        let target = match position {
+            // Already at the oldest: stay there rather than wrap. A walk that
+            // wraps is a walk you cannot tell the end of.
+            Some(0) => return,
+            Some(index) => messages[index - 1],
+            // Not walking yet. The newest message is where the transcript
+            // already is, so the first step back goes to the one before it.
+            None => match messages.len() {
+                0 => return,
+                1 => messages[0],
+                length => messages[length - 2],
+            },
+        };
+        self.show_message(target);
+    }
+
+    /// Step to the message after the focused one, and off the end back into
+    /// following the conversation.
+    fn focus_next_message(&mut self) {
+        let messages = self.messages();
+        let Some(focused) = self.focused else {
+            return; // not walking: Down is the transcript's, as it always was
+        };
+        let Some(index) = messages.iter().position(|entry| *entry == focused) else {
+            return;
+        };
+        match messages.get(index + 1) {
+            Some(next) => self.show_message(*next),
+            // Past the newest is the live conversation, which is where someone
+            // walking forward is heading.
+            None => self.follow_conversation(),
+        }
+    }
+
+    /// What a tabbed terminal shows for this window.
+    ///
+    /// The directory, not "ducky": somebody with four of these open needs to
+    /// tell them apart, and all four are Ducky. The bullet is the half that
+    /// earns the escape — which tab is still working — and it answers, from the
+    /// tab bar, the question the desktop notification answers when it stops
+    /// being true.
+    fn window_title(&self) -> String {
+        let project = self
+            .cwd
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("ducky");
+        match (self.active_run.is_some(), self.footer_provider()) {
+            (true, Some(provider)) => format!("● {project} · {provider}"),
+            (true, None) => format!("● {project}"),
+            (false, _) => format!("{project} · ducky"),
+        }
+    }
+
+    /// Tell the terminal what this window is, if it has changed.
+    fn refresh_title(&mut self) {
+        let title = self.window_title();
+        if title == self.title {
+            return;
+        }
+        let _ = notify::set_title(&title);
+        self.title = title;
+    }
+
+    /// Stop walking and go back to the bottom, where new text arrives.
+    fn follow_conversation(&mut self) {
+        self.focused = None;
+        self.scroll = ScrollState::Follow;
+    }
+
+    /// Scrolling by hand is the end of a walk: the mark described a message the
+    /// user has now moved away from.
+    fn scroll_by_hand(&mut self, scroll: ScrollState) {
+        self.focused = None;
+        self.scroll = scroll;
+    }
+}
+
 struct App<'a> {
     orchestrator: &'a Orchestrator,
     catalog: ModelCatalog,
@@ -243,10 +394,29 @@ struct App<'a> {
     entries: Vec<Entry>,
     input: String,
     cursor: usize,
+    /// Where a selection was started from, while one is being made. The selected
+    /// range is `anchor..cursor`, in whichever order they fall.
+    anchor: Option<usize>,
+    /// Where the user is in their prompt history, while they are walking it.
+    /// `None` whenever they are drafting rather than browsing.
+    history: Option<HistoryBrowse>,
+    /// Steps back for the draft, oldest first, and the steps forward that an
+    /// undo has made available again.
+    undo: Vec<Draft>,
+    redo: Vec<Draft>,
+    /// The kind of edit currently being gathered into a single undo step, if a
+    /// run of them is underway.
+    coalescing: Option<EditKind>,
     active_provider: Option<ProviderId>,
     active_model: Option<ModelIdentity>,
     reviewer_model: Option<ModelIdentity>,
-    details: bool,
+    details: Details,
+    /// Whether each message says when it happened. Off by default: the time is
+    /// what you want when you come back to a conversation, and clutter while you
+    /// are having it.
+    timestamps: bool,
+    /// Whether anything moves on its own. See [`crate::config::InterfaceConfig`].
+    animations: bool,
     activity: String,
     status: String,
     scroll: ScrollState,
@@ -262,8 +432,6 @@ struct App<'a> {
     usage_activity: Activity,
     status_refreshed_at: Option<Instant>,
     status_refresh: Option<JoinHandle<StatusRefresh>>,
-    gemini_resume_probe: Option<JoinHandle<Option<bool>>>,
-    gemini_resume_supported: Option<bool>,
     resume_picker: Option<ResumePicker>,
     history_scan: Option<JoinHandle<Vec<ChatSummary>>>,
     active_run: Option<ActiveRun>,
@@ -280,16 +448,100 @@ struct App<'a> {
     /// Messages the user sent while a turn was still running. A turn owns the
     /// provider for its whole length, so these wait their turn and are sent, in
     /// order, as the current one finishes.
-    queued: Vec<String>,
+    queued: Vec<Pending>,
+    /// Which queued message the strip is pointing at, while it has focus.
+    queue_selection: usize,
+    /// Transient one-line reports, oldest first. Not conversation, so they never
+    /// reach `entries`.
+    toasts: Vec<Toast>,
+    /// The diff viewer, while it is open. It owns the whole screen.
+    diff: Option<Diff>,
     /// Example prompt shown, ghosted, in the empty composer. Chosen once per
     /// run rather than per frame so it does not shuffle under the user while
     /// they type.
     composer_hint: &'static str,
+    /// Every paste of the session that a chip stands in for, kept for as long as
+    /// the session lasts.
+    ///
+    /// Nothing is dropped, deliberately. A chip is expanded only as its message
+    /// goes out, and until then it can be undone back into the draft, queued
+    /// behind a running turn, or simply sat in the box for an hour. A body
+    /// dropped while a chip naming it is still reachable would send the user the
+    /// placeholder instead of their text — the one failure this must not have.
+    /// What is held is what the user pasted, which their terminal had in memory
+    /// anyway.
+    pastes: Vec<Pasted>,
+    /// The working directory's files, relative to it, for completing an
+    /// `@`-mention. Rebuilt each time an `@` is typed and never otherwise: it
+    /// answers "what could be completed", which is a question nobody is asking
+    /// until they open a mention. See [`mention`].
+    files: Vec<String>,
+    /// What the last frame measured of the transcript. See [`Measured`].
+    measured: RefCell<Measured>,
+    /// The message a jump last landed on, marked in the transcript's margin.
+    ///
+    /// A highlight rather than a mode: `scroll` stays the one authority on where
+    /// the transcript sits, and scrolling by hand puts this down, because the
+    /// user has gone somewhere the mark no longer describes.
+    focused: Option<usize>,
+    /// The title the terminal was last given, so a frame that changes nothing
+    /// does not send an escape sequence to say so.
+    title: String,
+    /// The working tree as it stood before the running turn, and the untracked
+    /// files that were already lying about. Taken when a provider is about to be
+    /// let at the files, so that what the turn changed can be told apart from
+    /// what you changed. See [`crate::rewind`].
+    checkpoint: Option<(Checkpoint, Vec<String>)>,
+    /// What the turn that just ended changed, waiting to be written down with
+    /// it. Captured in `send`, because it has to be read off disk before the
+    /// next turn touches anything, and `record_turn` cannot await.
+    changed: Option<Changes>,
+}
+
+/// What the draw measured of the transcript, for the keys that need a geometry
+/// the handler is never given.
+///
+/// The layout that decides any of this lives in `draw_chat` and depends on what
+/// else is on screen — the queue strip, the completion popup, the metrics rows.
+/// A second copy of that sum in the key handler would be a second thing to keep
+/// right, and it would be the one that was wrong.
+#[derive(Default)]
+struct Measured {
+    /// Rows the transcript's viewport had.
+    height: u16,
+    /// The row each entry's block starts at, in wrapped rows from the top, with
+    /// one extra on the end holding the total. Entry `k` occupies
+    /// `anchors[k]..anchors[k + 1]`, which is what lets a jump land on it and a
+    /// mark span it.
+    anchors: Vec<u16>,
+}
+
+impl Measured {
+    /// The transcript's whole wrapped height.
+    fn rows(&self) -> u16 {
+        self.anchors.last().copied().unwrap_or(0)
+    }
+
+    /// The furthest the transcript can scroll: the point where its last line is
+    /// on the last row.
+    fn maximum_scroll(&self) -> u16 {
+        self.rows().saturating_sub(self.height)
+    }
 }
 
 pub async fn run(orchestrator: &Orchestrator, cwd: PathBuf) -> Result<()> {
+    // Before the first frame: the palette is fixed for the life of the process,
+    // so that no two views can end up drawn from different ones.
+    set_appearance(orchestrator.config().interface.appearance);
     let mut terminal = ratatui::init();
+    // Not part of `ratatui::init`, and the difference between a paste arriving
+    // as text and arriving as the Enter key held down (see `ui/paste.rs`).
+    enable_bracketed_paste();
+    // Borrow the window's name for as long as Ducky has the window.
+    notify::push_title();
     let result = App::new(orchestrator, cwd).run(&mut terminal).await;
+    notify::pop_title();
+    disable_bracketed_paste();
     ratatui::restore();
     result
 }
@@ -304,10 +556,17 @@ impl<'a> App<'a> {
             entries: vec![Entry::Status(WELCOME.into())],
             input: String::new(),
             cursor: 0,
+            anchor: None,
+            history: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            coalescing: None,
             active_provider: None,
             active_model: None,
             reviewer_model: None,
-            details: false,
+            details: Details::default(),
+            timestamps: false,
+            animations: orchestrator.config().interface.animations,
             activity: "Primary: idle  ·  Sub-agents: enabled".into(),
             status: "ready".into(),
             scroll: ScrollState::Follow,
@@ -321,8 +580,6 @@ impl<'a> App<'a> {
             usage_activity: Activity::default(),
             status_refreshed_at: None,
             status_refresh: None,
-            gemini_resume_probe: None,
-            gemini_resume_supported: None,
             resume_picker: None,
             trust_dialog: None,
             interaction_dialog: None,
@@ -331,12 +588,22 @@ impl<'a> App<'a> {
             active_run: None,
             composer_focus: ComposerFocus::Input,
             session_selection: 0,
+            queue_selection: 0,
+            toasts: Vec::new(),
+            diff: None,
             prepared_session: None,
             detached_session: None,
             session_input_tokens: 0,
             session_output_tokens: 0,
             queued: Vec::new(),
             composer_hint: composer::random_hint(),
+            pastes: Vec::new(),
+            files: Vec::new(),
+            measured: RefCell::default(),
+            focused: None,
+            title: String::new(),
+            checkpoint: None,
+            changed: None,
         }
     }
     async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -344,14 +611,23 @@ impl<'a> App<'a> {
         terminal.draw(|frame| self.draw(frame))?;
         while !self.quit {
             let mut redraw = self.finish_status_refresh().await;
-            redraw |= self.finish_gemini_resume_probe().await;
             redraw |= self.finish_history_scan().await;
+            // A toast going out is a change to the screen that nobody pressed a
+            // key for, and this loop only paints when something has happened.
+            redraw |= self.expire_toasts();
             // Drain every pending event. A resize must repaint on its own, so it
             // cannot wait for the next keypress to reach `draw`.
             while event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     Event::Key(key) => {
                         self.key(key, terminal).await?;
+                        redraw = true;
+                    }
+                    // Text, arriving all at once because the terminal was asked
+                    // to say so. It is never a key: the newlines in it are
+                    // newlines, not five hundred presses of Enter.
+                    Event::Paste(text) => {
+                        self.paste_event(text);
                         redraw = true;
                     }
                     Event::Resize(columns, rows) => {
@@ -370,6 +646,10 @@ impl<'a> App<'a> {
                 redraw |= self.send_queued(terminal).await?;
             }
             if redraw {
+                // Beside the draw rather than inside it: this is the frame the
+                // window is showing, and the title is what the window is called.
+                // It only writes when the answer changes.
+                self.refresh_title();
                 terminal.draw(|frame| self.draw(frame))?;
             }
         }
@@ -395,8 +675,18 @@ impl<'a> App<'a> {
         if key.kind != KeyEventKind::Press {
             return Ok(());
         }
-        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        // Ctrl+D is the way out, and it is checked before every modal because a
+        // dialog must never be able to trap the user. It took this job from
+        // Ctrl+C, which now clears the composer.
+        if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::CONTROL {
             self.quit = true;
+            return Ok(());
+        }
+        // The diff viewer owns the whole screen while it is open, so it owns the
+        // whole keyboard too — but it is not a question, so it yields to the
+        // dialogs below rather than sitting over them.
+        if self.diff.is_some() && self.interaction_dialog.is_none() && self.trust_dialog.is_none() {
+            self.diff_key(key);
             return Ok(());
         }
         // The trust question is modal, and outranks even the picker: it is a
@@ -421,6 +711,25 @@ impl<'a> App<'a> {
         }
         if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
             self.open_latest_session(None, terminal).await;
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
+            self.open_command_palette();
+            return Ok(());
+        }
+        // Ctrl+X, next to Ctrl+O: the two keys that hand Ducky's screen to
+        // another program. Readline spells this Ctrl+X Ctrl+E, and Ducky has no
+        // chords to spell it with.
+        if key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL {
+            self.open_editor(terminal);
+            return Ok(());
+        }
+        // Ctrl+Q reaches the queued strip, and the strip owns the keyboard once
+        // it has focus.
+        if self.composer_focus == ComposerFocus::Queued
+            || (key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::CONTROL)
+        {
+            self.queued_key(key);
             return Ok(());
         }
         if self.composer_focus == ComposerFocus::Sessions {
@@ -454,13 +763,13 @@ impl<'a> App<'a> {
                 return Ok(());
             }
         }
-        let suggestions = self.suggestions();
+        let completions = self.completions();
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => {
-                self.input.clear();
-                self.cursor = 0;
-                self.completion = 0;
-            }
+            // Esc no longer clears the composer — it only stops a turn, which is
+            // the other keyboard reader's job (see `running_key`). The two used
+            // to share this key, which meant the gesture for "stop the agent"
+            // also silently threw away whatever the user had typed. Ctrl+C
+            // clears now.
             // Terminals disagree about Shift+Tab: some send `BackTab`, some send
             // a shifted `Tab`. Both mean the same thing, and neither may be
             // mistaken for the completion key.
@@ -468,21 +777,72 @@ impl<'a> App<'a> {
             (KeyCode::Tab, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
                 self.cycle_approval()
             }
-            (KeyCode::Tab, _) => self.apply_completion(&suggestions),
+            // F1 is help everywhere, and this is the one key somebody who knows
+            // nothing about Ducky already knows.
+            (KeyCode::F(1), _) => self.help_card(),
+            // The sibling of Shift+Tab: how much effort this turn is worth,
+            // beside how much autonomy it gets. A function key because every
+            // chord a composer can spare is spoken for, and because this is a
+            // setting rather than an edit.
+            (KeyCode::F(2), _) => self.cycle_tier(),
+            (KeyCode::Tab, _) => self.apply_completion(&completions),
+            // A modified Enter is a newline, and has to be caught before the
+            // bare Enter that submits.
+            (KeyCode::Enter, modifiers)
+                if modifiers.intersects(
+                    KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                ) =>
+            {
+                self.composer_key(key);
+            }
             (KeyCode::Enter, _) => {
-                if !suggestions.is_empty() && !self.is_complete_command() {
-                    self.apply_completion(&suggestions)
+                if self.enter_completes(&completions) {
+                    self.apply_completion(&completions)
                 } else {
                     self.submit(terminal).await?
                 }
             }
-            (KeyCode::Up, _) if !suggestions.is_empty() => {
+            (KeyCode::Up, _) if !completions.is_empty() => {
                 self.completion = self.completion.saturating_sub(1)
             }
-            (KeyCode::Down, _) if !suggestions.is_empty() => {
-                self.completion = (self.completion + 1).min(suggestions.len() - 1)
+            (KeyCode::Down, _) if !completions.is_empty() => {
+                self.completion = (self.completion + 1).min(completions.len() - 1)
             }
-            (KeyCode::Up, _) => self.scroll = self.scroll.up(2),
+            // The single-line nudge, and the jump by message. Both sit ahead of
+            // the arrows below, which answer to four other things and would
+            // otherwise swallow the chord — and a modifier is what keeps them
+            // out of their way, since the bare arrows have no room left to mean
+            // one more thing.
+            (KeyCode::Up, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_by_hand(self.scroll.up(1))
+            }
+            (KeyCode::Down, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                self.scroll_by_hand(self.scroll.down(1))
+            }
+            (KeyCode::Up, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
+                self.focus_previous_message()
+            }
+            (KeyCode::Down, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
+                self.focus_next_message()
+            }
+            // Up and Down are asked for by four things at once, so they are
+            // resolved in the order the user most likely meant:
+            //
+            // 1. the completion list, when one is open (above);
+            // 2. the history walk, once it is underway — leaving it is Down past
+            //    the newest prompt, or typing;
+            // 3. inside a draft that has more than one line;
+            // 4. starting a history walk, but only from an empty box, so that a
+            //    draft is never what Up costs;
+            // 5. scrolling the transcript, as before.
+            (KeyCode::Up, _) if self.browsing_history() => self.history_previous(),
+            (KeyCode::Down, _) if self.browsing_history() => self.history_next(),
+            (KeyCode::Up, _) if self.is_multiline() => self.move_line_up(),
+            (KeyCode::Down, _) if self.is_multiline() => self.move_line_down(),
+            (KeyCode::Up, _) if self.input.is_empty() && self.has_history() => {
+                self.history_previous()
+            }
+            (KeyCode::Up, _) => self.scroll_by_hand(self.scroll.up(2)),
             // Down is overloaded: it scrolls the transcript, and once there is
             // nothing left to scroll it hands focus to the session strip so the
             // provider chat can be opened. Keep an in-progress draft intact;
@@ -495,22 +855,29 @@ impl<'a> App<'a> {
                 self.session_selection = self.provider_sessions().len() - 1;
                 self.composer_focus = ComposerFocus::Sessions;
             }
-            (KeyCode::Down, _) => self.scroll = self.scroll.down(2),
-            (KeyCode::PageUp, _) => self.scroll = self.scroll.up(12),
-            (KeyCode::PageDown, _) => self.scroll = self.scroll.down(12),
-            (KeyCode::Left, _) => self.cursor = self.cursor.saturating_sub(1),
-            (KeyCode::Right, _) => self.cursor = (self.cursor + 1).min(self.input.chars().count()),
-            (KeyCode::Home, _) => self.cursor = 0,
-            (KeyCode::End, _) => self.cursor = self.input.chars().count(),
-            (KeyCode::Backspace, _) => self.backspace(),
-            (KeyCode::Delete, _) => self.delete(),
-            (KeyCode::Char(ch), _) => self.insert(ch),
-            _ => {}
+            (KeyCode::Down, _) => self.scroll_by_hand(self.scroll.down(2)),
+            // A page of the terminal the user actually has, rather than the flat
+            // 12 rows this moved before — which was a page on nobody's screen.
+            (KeyCode::PageUp, _) => self.scroll_by_hand(self.scroll.up(self.half_page())),
+            (KeyCode::PageDown, _) => self.scroll_by_hand(self.scroll.down(self.half_page())),
+            // Everything left is editing, and is shared with the mid-turn reader
+            // so the composer behaves the same in both.
+            _ => {
+                self.composer_key(key);
+            }
         }
         Ok(())
     }
+    /// The glyph on a running agent.
+    ///
+    /// Still, when animations are off — and still means *one glyph*, not a
+    /// blank: the thing it says is "this is running", and that is as true at
+    /// rest. What is dropped is the movement, not the meaning.
     fn spinner(&self) -> &'static str {
         const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        if !self.animations {
+            return "⠿";
+        }
         let elapsed = self
             .active_run
             .as_ref()
@@ -519,8 +886,30 @@ impl<'a> App<'a> {
         FRAMES[(elapsed / 100) as usize % FRAMES.len()]
     }
 
+    /// How many 100ms ticks pass before a running turn repaints with nothing new
+    /// to show.
+    ///
+    /// Every one of them to move the spinner and the elapsed clocks; every tenth
+    /// when nothing is moving, which is as often as a clock counting seconds
+    /// needs. The clock is information and keeps going either way — only the
+    /// animation stops.
+    ///
+    /// This counts ticks rather than slowing the tick, because **the tick is
+    /// also how Esc is heard** mid-turn (`running_cancel_requested`). A cancel
+    /// that takes a second to land is a cancel the user presses twice.
+    fn repaint_every(&self) -> u32 {
+        if self.animations { 1 } else { 10 }
+    }
+
     fn draw(&self, frame: &mut Frame) {
         let area = frame.area();
+        // The diff viewer is a place you go rather than a panel over the chat:
+        // reviewing a change wants the whole screen. A question raised mid-turn
+        // still comes through, because it is blocking a provider.
+        if self.diff.is_some() && self.interaction_dialog.is_none() && self.trust_dialog.is_none() {
+            self.draw_diff(frame);
+            return;
+        }
         if let Some(dialog) = &self.interaction_dialog {
             // Sized to the question and pinned to the bottom, so the transcript
             // above — the tool call and its "waiting on you" line — stays on

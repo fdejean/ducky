@@ -83,7 +83,6 @@ fn provider_name(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "Claude Code",
         ProviderId::Codex => "Codex",
-        ProviderId::Gemini => "Gemini",
         ProviderId::Mistral => "Vibe",
     }
 }
@@ -191,11 +190,9 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_gemini_never_ask() {
+    fn claude_never_asks() {
         let dir = tempfile::tempdir().unwrap();
-        for provider in [ProviderId::Claude, ProviderId::Gemini] {
-            assert_eq!(trust_need(provider, dir.path()), None);
-            assert_eq!(request(provider, dir.path()), None);
-        }
+        assert_eq!(trust_need(ProviderId::Claude, dir.path()), None);
+        assert_eq!(request(ProviderId::Claude, dir.path()), None);
     }
 }

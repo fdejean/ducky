@@ -22,11 +22,11 @@ pub(super) struct TrustDialog {
 pub(super) fn button(label: &str, focused: bool, color: Color) -> Span<'static> {
     let style = if focused {
         Style::default()
-            .fg(Color::Black)
+            .fg(theme().selected_text)
             .bg(color)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(theme().text_subtle)
     };
     Span::styled(label.to_owned(), style)
 }
@@ -126,11 +126,11 @@ impl<'a> App<'a> {
         frame.render_widget(Clear, area);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(Style::default().fg(theme().warning))
             .title(Span::styled(
                 " Trust this directory? ",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme().warning)
                     .add_modifier(Modifier::BOLD),
             ))
             .padding(Padding::horizontal(1));
@@ -148,7 +148,7 @@ impl<'a> App<'a> {
         frame.render_widget(
             Paragraph::new(dialog.request.body())
                 .wrap(Wrap { trim: false })
-                .style(Style::default().fg(Color::Gray)),
+                .style(Style::default().fg(theme().text_muted)),
             body,
         );
 
@@ -158,14 +158,14 @@ impl<'a> App<'a> {
                 Span::styled(
                     format!("{checkbox} "),
                     Style::default().fg(if dialog.remember {
-                        Color::Yellow
+                        theme().warning
                     } else {
-                        Color::DarkGray
+                        theme().text_subtle
                     }),
                 ),
                 Span::styled(
                     "Don't ask again for this directory",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(theme().text_muted),
                 ),
             ])),
             remember,
@@ -173,9 +173,9 @@ impl<'a> App<'a> {
 
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                button(" Yes, trust it ", dialog.trust, Color::Yellow),
+                button(" Yes, trust it ", dialog.trust, theme().warning),
                 Span::raw("   "),
-                button(" No ", !dialog.trust, Color::Cyan),
+                button(" No ", !dialog.trust, theme().primary),
             ])),
             buttons,
         );
@@ -183,7 +183,7 @@ impl<'a> App<'a> {
         frame.render_widget(
             Paragraph::new(Line::styled(
                 "←/→ choose · Space toggles · Enter confirms · y/n answers · Esc declines",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             )),
             footer,
         );

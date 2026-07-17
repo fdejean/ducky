@@ -5,6 +5,21 @@
 //! why the old pointer-guessing display tipped Vibe's entire system prompt into
 //! the transcript — `/content` matched it. Only the assistant's turns are
 //! conversation; `system`, `user` and `tool` messages are scaffolding.
+//!
+//! # No file edits
+//!
+//! This transcoder emits no [`RunEvent::FileEdited`], so a Vibe turn run through
+//! this format contributes nothing to the diff viewer. Its `tool_calls` are
+//! OpenAI-shaped and carry a `function.arguments` string, but what Vibe puts in
+//! there for an edit is not something Ducky has seen — there is no captured run
+//! of one, and the tests here never invoke a model.
+//!
+//! See [`docs/capturing-provider-edits.md`] for what to capture and what to do
+//! with it. Writing this from the vendor's documentation is the mistake
+//! [`super::codex_app_server`] documents: a payload that is nearly right fails
+//! silently, and a nearly-right diff is worse than none.
+//!
+//! [`docs/capturing-provider-edits.md`]: https://github.com/fdejean/ducky/blob/master/docs/capturing-provider-edits.md
 
 use super::Transcoder;
 use crate::agent::event::{AgentPath, RunEvent, ToolOutcome};

@@ -6,7 +6,7 @@
 //! someone else's laptop.
 //!
 //! The rule the whole design turns on: **a missing provider is not a fault.**
-//! Ducky routes across the agent CLIs you have; not having Gemini installed is a
+//! Ducky routes across the agent CLIs you have; not having a provider installed is a
 //! statement about your machine, not a defect in it, and a doctor that nags about
 //! it teaches you to ignore the doctor. Only things that are *broken* — a CLI too
 //! old to drive, a sandbox that cannot start, no agents at all — are counted as
@@ -275,7 +275,6 @@ fn install_command(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "npm install -g @anthropic-ai/claude-code",
         ProviderId::Codex => "npm install -g @openai/codex",
-        ProviderId::Gemini => "npm install -g @google/gemini-cli",
         ProviderId::Mistral => "pip install --upgrade mistral-vibe",
     }
 }
@@ -309,24 +308,8 @@ mod tests {
     #[test]
     fn an_uninstalled_provider_is_reported_and_is_not_counted_as_an_issue() {
         let report = report(
-            &[
-                supported(ProviderId::Codex),
-                result(ProviderId::Gemini, Compatibility::NotInstalled),
-            ],
+            &[supported(ProviderId::Codex)],
             &Health::Usable,
-        );
-        let gemini = report
-            .checks
-            .iter()
-            .find(|check| check.title.starts_with("gemini"))
-            .expect("gemini is still reported");
-        assert_eq!(gemini.status, Status::Absent);
-        assert!(
-            !gemini
-                .lines
-                .iter()
-                .any(|line| matches!(line, Line::Wrong(_))),
-            "nothing about an absent provider is wrong"
         );
         assert_eq!(report.issues(), 0);
         assert!(report.render().contains("No issues found!"));
@@ -453,14 +436,10 @@ mod tests {
     #[test]
     fn the_report_reads_like_a_doctor() {
         let report = report(
-            &[
-                supported(ProviderId::Claude),
-                result(ProviderId::Gemini, Compatibility::NotInstalled),
-            ],
+            &[supported(ProviderId::Claude)],
             &Health::Unknown,
         );
         let rendered = report.render();
         assert!(rendered.contains("[✓] claude (1.0.0)"));
-        assert!(rendered.contains("[•] gemini — not installed"));
     }
 }

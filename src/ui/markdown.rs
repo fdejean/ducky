@@ -2,11 +2,69 @@
 
 use super::*;
 
-const CODE_STYLE: Color = Color::Cyan;
+fn code_style() -> Color {
+    theme().markdown_code
+}
 
-/// Turn assistant prose into styled terminal lines while preserving explicit newlines.
-pub(super) fn markdown_lines(text: &str) -> Vec<Line<'static>> {
-    text.split('\n').map(block).collect()
+/// A fenced code block longer than this folds to one line.
+///
+/// Generous on purpose. A short block is usually the answer — the six lines you
+/// asked for — and folding it would hide the thing you were reading. A fifty-line
+/// one buries the conversation it is supposed to be part of, and what it did to
+/// your files is `/diff`'s job to show properly anyway.
+const FOLD_OVER: usize = 12;
+
+/// Turn assistant prose into styled terminal lines while preserving explicit
+/// newlines.
+///
+/// Fenced code is the one thing here that is *not* prose: everything between the
+/// fences is drawn literally. This used to be parsed as markdown like the rest,
+/// which meant a `*` in a shell glob turned the rest of the snippet italic and
+/// the fence itself rendered as a stray backtick.
+pub(super) fn markdown_lines(text: &str, code: bool) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut lines = text.split('\n');
+    while let Some(line) = lines.next() {
+        let Some(language) = fence(line) else {
+            out.push(block(line));
+            continue;
+        };
+        let language = language.to_owned();
+        // Everything to the closing fence, or to the end: a block still being
+        // streamed has not got its fence yet, and its lines are still code.
+        let body = lines
+            .by_ref()
+            .take_while(|line| fence(line).is_none())
+            .collect::<Vec<_>>();
+        out.extend(code_block(&language, &body, code));
+    }
+    out
+}
+
+/// The language named on a fence line, or `None` if the line is not one. A bare
+/// ``` opens a block without naming its language, and closes one.
+fn fence(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("```").map(str::trim)
+}
+
+fn code_block(language: &str, body: &[&str], code: bool) -> Vec<Line<'static>> {
+    if code || body.len() <= FOLD_OVER {
+        return body
+            .iter()
+            .map(|line| Line::styled((*line).to_owned(), Style::default().fg(code_style())))
+            .collect();
+    }
+    // Counted and named, like every other fold here: what is hidden should be
+    // known to be there, and worth deciding about.
+    let language = if language.is_empty() {
+        "code".to_owned()
+    } else {
+        language.to_owned()
+    };
+    vec![Line::styled(
+        format!("▸ {} lines of {language}", body.len()),
+        Style::default().fg(theme().text_subtle),
+    )]
 }
 
 /// One source line, resolved to block level before its inline styling: a
@@ -21,7 +79,7 @@ fn block(line: &str) -> Line<'static> {
     if let Some(rest) = bullet(trimmed) {
         let mut spans = vec![Span::styled(
             format!("{indent}• "),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         )];
         spans.extend(inline(rest, Style::default()));
         return Line::from(spans);
@@ -69,7 +127,7 @@ fn parse(characters: &[char], start: usize, end: usize, style: Style) -> Vec<Spa
             push_plain(&mut spans, &mut plain, style);
             spans.push(Span::styled(
                 characters[index + 1..close].iter().collect::<String>(),
-                style.fg(CODE_STYLE),
+                style.fg(code_style()),
             ));
             index = close + 1;
             continue;
@@ -174,7 +232,7 @@ mod tests {
     fn inline_code_hides_its_delimiters_and_has_its_own_colour() {
         let spans = rendered("run `cargo test`");
         assert_eq!(spans[1].0, "cargo test");
-        assert_eq!(spans[1].1.fg, Some(CODE_STYLE));
+        assert_eq!(spans[1].1.fg, Some(code_style()));
     }
 
     #[test]
@@ -188,7 +246,7 @@ mod tests {
             "use a**b"
         );
         assert!(spans[1].1.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(spans[1].1.fg, Some(CODE_STYLE));
+        assert_eq!(spans[1].1.fg, Some(code_style()));
     }
 
     fn text_of(line: &Line<'static>) -> String {
@@ -228,7 +286,7 @@ mod tests {
             .iter()
             .find(|span| span.content == "cargo test")
             .unwrap();
-        assert_eq!(code.style.fg, Some(CODE_STYLE));
+        assert_eq!(code.style.fg, Some(code_style()));
     }
 
     #[test]
@@ -236,6 +294,74 @@ mod tests {
         let line = block("**bold** lead");
         assert_eq!(text_of(&line), "bold lead");
         assert!(line.spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    fn lines_of(text: &str, code: bool) -> Vec<String> {
+        markdown_lines(text, code).iter().map(text_of).collect()
+    }
+
+    /// The bug the block concept fixes. Everything inside a fence is literal:
+    /// prose rules do not apply to a shell glob.
+    #[test]
+    fn code_inside_a_fence_is_not_read_as_prose() {
+        let block = "here:\n```sh\nrm *.tmp *.log\n# a **heading**? no\n- not a bullet\n```\ndone";
+        assert_eq!(
+            lines_of(block, false),
+            vec![
+                "here:",
+                "rm *.tmp *.log",
+                "# a **heading**? no",
+                "- not a bullet",
+                "done"
+            ],
+            "the fences are gone and everything between them is untouched"
+        );
+    }
+
+    /// The fold is what keeps a fifty-line block from burying the conversation.
+    #[test]
+    fn a_long_block_folds_to_a_counted_line_and_unfolds_on_demand() {
+        let body = (0..30)
+            .map(|index| format!("let x{index} = {index};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = format!("try:\n```rust\n{body}\n```");
+
+        assert_eq!(
+            lines_of(&text, false),
+            vec!["try:", "▸ 30 lines of rust"],
+            "counted and named, so what is hidden is known to be there"
+        );
+        assert_eq!(
+            lines_of(&text, true).len(),
+            31,
+            "and `/details code` gives all thirty back"
+        );
+    }
+
+    /// A short block is usually the answer. Folding it would hide the thing
+    /// being read.
+    #[test]
+    fn a_short_block_is_never_folded() {
+        let text = "```rust\nfn main() {}\n```";
+        assert_eq!(lines_of(text, false), vec!["fn main() {}"]);
+    }
+
+    /// A block still streaming has no closing fence yet, and its lines are still
+    /// code — not prose to be parsed.
+    #[test]
+    fn a_block_still_being_written_is_still_a_block() {
+        assert_eq!(
+            lines_of("```rust\nlet a = *b;", false),
+            vec!["let a = *b;"],
+            "the dereference is not italic"
+        );
+    }
+
+    #[test]
+    fn a_fence_without_a_language_still_folds_and_says_so() {
+        let text = format!("```\n{}\n```", vec!["x"; 20].join("\n"));
+        assert_eq!(lines_of(&text, false), vec!["▸ 20 lines of code"]);
     }
 
     #[test]

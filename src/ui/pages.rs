@@ -19,14 +19,22 @@ impl<'a> App<'a> {
         let sessions = self.provider_sessions();
         let session = sessions.get(self.session_selection);
         let mut text = Text::from(vec![
-            row("Version", env!("CARGO_PKG_VERSION").to_owned(), Color::Gray),
-            row("Working dir", self.cwd.display().to_string(), Color::Gray),
+            row(
+                "Version",
+                env!("CARGO_PKG_VERSION").to_owned(),
+                theme().text_muted,
+            ),
+            row(
+                "Working dir",
+                self.cwd.display().to_string(),
+                theme().text_muted,
+            ),
             row(
                 "Config",
                 crate::Config::path()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|_| "unavailable".into()),
-                Color::Gray,
+                theme().text_muted,
             ),
             // Codex declines an untracked directory and Vibe drops AGENTS.md in
             // one it does not trust, so say so here rather than letting the user
@@ -35,38 +43,38 @@ impl<'a> App<'a> {
                 is_version_controlled(&self.cwd),
                 self.orchestrator.directory_trust(&self.cwd),
             ) {
-                (true, _) => row("Version control", "git".to_owned(), Color::Gray),
+                (true, _) => row("Version control", "git".to_owned(), theme().text_muted),
                 (false, Some(Trust::Trusted)) => row(
                     "Version control",
                     "none · you trust this directory · agent edits cannot be undone".to_owned(),
-                    Color::Yellow,
+                    theme().warning,
                 ),
                 (false, Some(Trust::Untrusted)) => row(
                     "Version control",
                     "none · not trusted · Codex will not run here · /trust".to_owned(),
-                    Color::Yellow,
+                    theme().warning,
                 ),
                 (false, None) => row(
                     "Version control",
                     "none · Ducky will ask before Codex or Vibe runs · /trust".to_owned(),
-                    Color::Yellow,
+                    theme().warning,
                 ),
             },
             Line::raw(""),
-            row("Selection", self.selection_label(), Color::Cyan),
+            row("Selection", self.selection_label(), theme().primary),
             row(
                 "Provider",
                 self.footer_provider()
                     .map(|provider| provider_title(provider).to_owned())
                     .unwrap_or_else(|| "auto".into()),
-                Color::Cyan,
+                theme().primary,
             ),
-            row("Model", self.footer_model(), Color::Cyan),
-            row("Effort", self.effort_label(), Color::Gray),
+            row("Model", self.footer_model(), theme().primary),
+            row("Effort", self.effort_label(), theme().text_muted),
             row(
                 "Approval",
                 self.conversation.approval.label().to_owned(),
-                Color::Gray,
+                theme().text_muted,
             ),
             row(
                 "Sub-agents",
@@ -76,7 +84,7 @@ impl<'a> App<'a> {
                     "off"
                 }
                 .to_owned(),
-                Color::Gray,
+                theme().text_muted,
             ),
             Line::raw(""),
             row(
@@ -86,7 +94,7 @@ impl<'a> App<'a> {
                     compact_number(self.session_input_tokens),
                     compact_number(self.session_output_tokens)
                 ),
-                Color::Gray,
+                theme().text_muted,
             ),
             row(
                 "Provider chat",
@@ -100,14 +108,14 @@ impl<'a> App<'a> {
                         )
                     })
                     .unwrap_or_else(|| "none captured yet".into()),
-                Color::Gray,
+                theme().text_muted,
             ),
             row(
                 "Session ID",
                 session
                     .and_then(|session| session.native_id.clone())
                     .unwrap_or_else(|| "not exposed by the provider".into()),
-                Color::DarkGray,
+                theme().text_subtle,
             ),
         ]);
         text.push_line("");
@@ -119,7 +127,7 @@ impl<'a> App<'a> {
                 ProviderId::ALL.len(),
                 self.freshness()
             ),
-            Color::Gray,
+            theme().text_muted,
         ));
         text
     }
@@ -148,7 +156,7 @@ impl<'a> App<'a> {
                 ProviderId::ALL.len(),
                 self.freshness()
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
         text
     }
@@ -162,19 +170,19 @@ impl<'a> App<'a> {
                 compact_number(self.session_input_tokens),
                 compact_number(self.session_output_tokens)
             ),
-            Color::Gray,
+            theme().text_muted,
         ));
         text.push_line(row(
             "Provider chats",
             self.provider_sessions().len().to_string(),
-            Color::Gray,
+            theme().text_muted,
         ));
         text.push_line("");
 
         text.push_line(heading("Observed locally"));
         text.push_line(Line::styled(
             "Requests Ducky itself made from this machine. This is not subscription quota.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
         for provider in ProviderId::ALL {
             let value = self
@@ -194,7 +202,7 @@ impl<'a> App<'a> {
                     )
                 })
                 .unwrap_or_else(|| "no local requests".into());
-            text.push_line(row(provider_title(provider), value, Color::Gray));
+            text.push_line(row(provider_title(provider), value, theme().text_muted));
         }
         text.push_line("");
 
@@ -211,7 +219,7 @@ impl<'a> App<'a> {
             text.push_line(Line::styled(
                 provider_title(provider),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme().primary)
                     .add_modifier(Modifier::BOLD),
             ));
             for window in windows {
@@ -222,7 +230,7 @@ impl<'a> App<'a> {
         if self.providers_reporting_quota() == 0 {
             text.push_line(Line::styled(
                 "No provider CLI reported a usable percentage. Press r to refresh.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             ));
         }
         text
@@ -236,42 +244,46 @@ impl<'a> App<'a> {
                 text.push_line(row(
                     "Adaptive team",
                     routing.adaptive_team.to_string(),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Review risky tasks",
                     routing.review_risky_tasks.to_string(),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Cooldown",
                     format!("{}s", routing.cooldown_seconds),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 // The session may have overridden the configured policy.
                 let policy = self.orchestrator.provider_policy();
-                text.push_line(row("Strategy", policy.strategy.to_string(), Color::Gray));
+                text.push_line(row(
+                    "Strategy",
+                    policy.strategy.to_string(),
+                    theme().text_muted,
+                ));
                 text.push_line(row(
                     "Quota limit",
                     policy
                         .max_quota_used_percent
                         .map_or_else(|| "none".into(), |limit| format!("{limit:.0}% used")),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Unknown quota",
                     policy.unknown_quota.to_string(),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Prefer",
                     provider_list(&policy.prefer, "no preference"),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Avoid",
                     provider_list(&policy.avoid, "none"),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
             }
             1 => {
@@ -279,17 +291,17 @@ impl<'a> App<'a> {
                 text.push_line(row(
                     "Launch approval",
                     policy.require_launch_approval.to_string(),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Integration approval",
                     policy.require_integration_approval.to_string(),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
                 text.push_line(row(
                     "Network tools",
                     policy.allow_network_tools.to_string(),
-                    Color::Gray,
+                    theme().text_muted,
                 ));
             }
             _ => {
@@ -298,7 +310,7 @@ impl<'a> App<'a> {
                         Span::styled(
                             format!("{:<12}", provider_title(*provider)),
                             Style::default()
-                                .fg(Color::Cyan)
+                                .fg(theme().primary)
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -308,25 +320,29 @@ impl<'a> App<'a> {
                                 "disabled"
                             },
                             Style::default().fg(if settings.enabled {
-                                Color::Green
+                                theme().success
                             } else {
-                                Color::DarkGray
+                                theme().text_subtle
                             }),
                         ),
                     ]));
-                    text.push_line(row("  command", settings.command.clone(), Color::Gray));
+                    text.push_line(row(
+                        "  command",
+                        settings.command.clone(),
+                        theme().text_muted,
+                    ));
                     if !settings.strengths.is_empty() {
                         text.push_line(row(
                             "  strengths",
                             settings.strengths.join(", "),
-                            Color::DarkGray,
+                            theme().text_subtle,
                         ));
                     }
                     if let Some(limit) = settings.daily_request_limit {
                         text.push_line(row(
                             "  daily limit",
                             format!("{limit} requests"),
-                            Color::DarkGray,
+                            theme().text_subtle,
                         ));
                     }
                     text.push_line("");
@@ -336,7 +352,7 @@ impl<'a> App<'a> {
         text.push_line("");
         text.push_line(Line::styled(
             "Read-only. Edit the config file to change these values.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
         text
     }
@@ -345,11 +361,11 @@ impl<'a> App<'a> {
     pub(super) fn status_block(&self, provider: ProviderId, width: u16) -> Vec<Line<'static>> {
         let status = self.provider_statuses.get(&provider);
         let (dot, health) = match status {
-            None => (Color::DarkGray, "not checked"),
-            Some(status) if status.available() => (Color::Green, "available"),
-            Some(status) if !status.installed => (Color::Red, "not installed"),
-            Some(status) if !status.enabled => (Color::DarkGray, "disabled"),
-            Some(_) => (Color::Yellow, "cooling down"),
+            None => (theme().text_subtle, "not checked"),
+            Some(status) if status.available() => (theme().success, "available"),
+            Some(status) if !status.installed => (theme().error, "not installed"),
+            Some(status) if !status.enabled => (theme().text_subtle, "disabled"),
+            Some(_) => (theme().warning, "cooling down"),
         };
         let observed = self
             .observed_usage
@@ -363,7 +379,7 @@ impl<'a> App<'a> {
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!("{health:<14}"), Style::default().fg(dot)),
-            Span::styled(observed, Style::default().fg(Color::DarkGray)),
+            Span::styled(observed, Style::default().fg(theme().text_subtle)),
         ])];
         let windows = self
             .quota
@@ -373,7 +389,7 @@ impl<'a> App<'a> {
         if windows.is_empty() {
             lines.push(Line::styled(
                 "  no live quota reported by this CLI",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             ));
         }
         for window in windows {
@@ -390,7 +406,7 @@ impl<'a> App<'a> {
                 self.active_provider
                     .map(|provider| provider_title(provider).to_owned())
                     .unwrap_or_else(|| "not selected".into()),
-                Color::Cyan,
+                theme().primary,
             ),
             row(
                 "Model",
@@ -398,9 +414,9 @@ impl<'a> App<'a> {
                     .as_ref()
                     .map(|model| model.display_name.clone())
                     .unwrap_or_else(|| "not resolved".into()),
-                Color::Gray,
+                theme().text_muted,
             ),
-            row("State", self.activity.clone(), Color::Gray),
+            row("State", self.activity.clone(), theme().text_muted),
             Line::raw(""),
             heading("Reviewer"),
             row(
@@ -411,7 +427,7 @@ impl<'a> App<'a> {
                     ReviewMode::Auto => "adaptive · risky tasks only",
                 }
                 .to_owned(),
-                Color::Magenta,
+                theme().accent,
             ),
             row(
                 "Model",
@@ -419,7 +435,7 @@ impl<'a> App<'a> {
                     .as_ref()
                     .map(|model| model.display_name.clone())
                     .unwrap_or_else(|| "none used".into()),
-                Color::Magenta,
+                theme().accent,
             ),
         ]);
         let runs = self.latest_runs();
@@ -460,14 +476,14 @@ impl<'a> App<'a> {
                             format!("  {}{name}  ", "  ".repeat(agent.path.depth())),
                             Style::default().fg(if agent.path.is_root() {
                                 match run.role {
-                                    RunRole::Primary => Color::Cyan,
-                                    RunRole::Reviewer => Color::Magenta,
+                                    RunRole::Primary => theme().primary,
+                                    RunRole::Reviewer => theme().accent,
                                 }
                             } else {
-                                Color::Blue
+                                theme().info
                             }),
                         ),
-                        Span::styled(detail, Style::default().fg(Color::DarkGray)),
+                        Span::styled(detail, Style::default().fg(theme().text_subtle)),
                     ]));
                 }
             }
@@ -476,12 +492,12 @@ impl<'a> App<'a> {
         text.push_line("");
         text.push_line(Line::styled(
             "Ducky adds an independent Fast-tier reviewer only for risky tasks. Reviewer output is labeled separately and stays out of the conversation context. Agents nested below a run are ones the provider spawned for itself.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
         text.push_line("");
         text.push_line(Line::styled(
             "/agents auto enables adaptive review · /agents off disables it",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
         text
     }
@@ -491,7 +507,7 @@ impl<'a> App<'a> {
         let turn = self
             .entries
             .iter()
-            .rposition(|entry| matches!(entry, Entry::User(_)))
+            .rposition(|entry| matches!(entry, Entry::User { .. }))
             .map(|start| start + 1)
             .unwrap_or_default();
         self.entries[turn..]
@@ -512,11 +528,11 @@ mod tests {
     /// value makes the column unreadable, and the longest one is the test.
     #[test]
     fn a_long_label_never_runs_into_its_value() {
-        let line = row("Integration approval", "true".into(), Color::Gray).to_string();
+        let line = row("Integration approval", "true".into(), theme().text_muted).to_string();
         assert!(line.starts_with("Integration approval "));
         assert!(line.ends_with(" true"));
         assert!(
-            row("Cooldown", "300s".into(), Color::Gray)
+            row("Cooldown", "300s".into(), theme().text_muted)
                 .to_string()
                 .starts_with("Cooldown  ")
         );

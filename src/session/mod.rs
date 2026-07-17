@@ -26,6 +26,7 @@ use crate::{
     provider::approval::ApprovalMode,
     provider::catalog::SelectionMode,
     provider::metadata::ModelIdentity,
+    rewind::Changes,
     routing::ReviewMode,
 };
 use chrono::{DateTime, Utc};
@@ -48,11 +49,52 @@ pub struct Turn {
     pub prompt: String,
     #[serde(default)]
     pub runs: Vec<AgentRun>,
+    /// When the prompt was sent.
+    ///
+    /// `None` says Ducky does not know, and that is a real answer rather than a
+    /// gap to be filled. A turn reconstructed from a *provider's* store was had
+    /// at a time nobody recorded, and a turn written down before this field
+    /// existed has none either — `#[serde(default)]` is what lets those come
+    /// back as the unknown they are. Stamping either with the moment it was read
+    /// would put a lie in the conversation.
+    #[serde(default)]
+    pub at: Option<DateTime<Utc>>,
+    /// What this turn did to the files, **as git saw it** — not as the provider
+    /// reported it. `None` where there is no git to see with, or where the turn
+    /// changed nothing. See [`crate::rewind`] for why the provider's own account
+    /// of its edits is not usable here.
+    #[serde(default)]
+    pub changes: Option<Changes>,
+    /// Whether this turn's changes are currently taken back.
+    ///
+    /// Kept with the turn rather than in the interface: a conversation restored
+    /// tomorrow should still know which of its turns are standing.
+    #[serde(default)]
+    pub reverted: bool,
 }
 
 impl Turn {
+    /// A turn whose time is not known: one being reconstructed from somebody
+    /// else's record of it.
     pub fn new(prompt: String, runs: Vec<AgentRun>) -> Self {
-        Self { prompt, runs }
+        Self {
+            prompt,
+            runs,
+            at: None,
+            changes: None,
+            reverted: false,
+        }
+    }
+
+    /// A turn that happened here, at a time Ducky watched.
+    pub fn sent(prompt: String, runs: Vec<AgentRun>, at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            prompt,
+            runs,
+            at: at.or_else(|| Some(Utc::now())),
+            changes: None,
+            reverted: false,
+        }
     }
 
     /// The answer the user was given: the primary's. A reviewer's critique is
@@ -84,12 +126,31 @@ pub struct Conversation {
     pub review: ReviewMode,
     #[serde(default)]
     pub turns: Vec<Turn>,
+    /// A name the user gave this conversation.
+    ///
+    /// `None` means the title is the first prompt, which is right nearly always:
+    /// what you asked first is what the conversation is about. This is for the
+    /// one that turned into something else, and for the one you want to
+    /// recognise tomorrow. `#[serde(default)]` so every conversation written
+    /// down before this existed comes back unnamed rather than not at all.
+    #[serde(default)]
+    pub name: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// A title short enough to have something appended to it. A conversation's title
+/// is its first prompt, which can be a paragraph.
+fn compact(title: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    match title.char_indices().nth(40) {
+        None => title,
+        Some((cut, _)) => format!("{}…", &title[..cut]),
+    }
 }
 
 /// How a provider is given this conversation.
@@ -122,6 +183,7 @@ impl Conversation {
             subagents: true,
             review: ReviewMode::default(),
             turns: Vec::new(),
+            name: None,
             created_at: now,
             updated_at: now,
         }
@@ -221,7 +283,12 @@ impl Conversation {
     }
 
     /// What the conversation is about: the first thing the user asked.
+    /// What this conversation is called: the name the user gave it, or failing
+    /// that the first thing they asked.
     pub fn title(&self) -> &str {
+        if let Some(name) = self.name.as_deref().filter(|name| !name.trim().is_empty()) {
+            return name;
+        }
         self.turns
             .first()
             .map(|turn| turn.prompt.as_str())
@@ -363,10 +430,49 @@ impl Conversation {
 
     /// Forgets everything said, keeping the settings the user chose. This is
     /// `/new`: a fresh conversation in the same directory, not a fresh Ducky.
+    /// A conversation that keeps the first `turns` of this one and starts a life
+    /// of its own. The original is untouched.
+    ///
+    /// **Every provider session id is dropped, and that is the whole of what
+    /// makes this a fork.** The provider's own session still holds this
+    /// conversation *including the turns being left behind* — so resuming it
+    /// would hand the new conversation exactly the context it was forked to
+    /// escape, and the fork would be a lie the user could not see.
+    ///
+    /// Without a session to resume, [`continue_with`](Self::continue_with)
+    /// replays the kept turns as text. That is not a workaround: it is what this
+    /// module was built to do for a provider that never served a conversation,
+    /// and a fork is precisely that — a conversation nobody has served yet.
+    ///
+    /// It follows that a fork needs nothing from the provider CLIs, and works
+    /// the same on all of them.
+    pub fn fork(&self, turns: usize) -> Self {
+        let mut kept = self.turns.iter().take(turns).cloned().collect::<Vec<_>>();
+        for turn in &mut kept {
+            for run in &mut turn.runs {
+                run.session_id = None;
+            }
+        }
+        Self {
+            id: Uuid::new_v4().to_string(),
+            turns: kept,
+            // Both would otherwise derive the same title from the same first
+            // prompt, and `/resume` would list two conversations with one name.
+            name: Some(format!("{} · fork", compact(self.title()))),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            ..self.clone()
+        }
+    }
+
     pub fn successor(&self) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
             turns: Vec::new(),
+            // A name describes the conversation that had it, not the settings
+            // it was had under — and `..self.clone()` would carry it to a
+            // conversation it says nothing true about.
+            name: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             ..self.clone()
@@ -405,6 +511,168 @@ mod tests {
 
     fn conversation() -> Conversation {
         Conversation::new(PathBuf::from("/work/app"))
+    }
+
+    /// The title is the first prompt until somebody says otherwise, and the
+    /// point of saying otherwise is the conversation that turned into something
+    /// its first prompt no longer describes.
+    #[test]
+    fn a_conversation_is_called_what_it_was_asked_until_it_is_named() {
+        let mut conversation = conversation();
+        assert_eq!(conversation.title(), "(empty conversation)");
+
+        conversation.record(Turn::new("fix the parser".into(), Vec::new()));
+        assert_eq!(conversation.title(), "fix the parser");
+
+        conversation.name = Some("the parser rewrite".into());
+        assert_eq!(conversation.title(), "the parser rewrite");
+
+        conversation.name = Some("   ".into());
+        assert_eq!(
+            conversation.title(),
+            "fix the parser",
+            "a name of nothing is not a name"
+        );
+    }
+
+    /// `/new` keeps the settings and drops everything the old conversation was
+    /// about. A name is the latter — carrying it over would put a title on a
+    /// conversation it says nothing true about.
+    #[test]
+    fn a_new_conversation_does_not_inherit_the_old_ones_name() {
+        let mut conversation = conversation();
+        conversation.record(Turn::new("fix the parser".into(), Vec::new()));
+        conversation.name = Some("the parser rewrite".into());
+        conversation.approval = ApprovalMode::Plan;
+
+        let next = conversation.successor();
+        assert_eq!(next.name, None);
+        assert_eq!(next.title(), "(empty conversation)");
+        assert_eq!(
+            next.approval,
+            ApprovalMode::Plan,
+            "the settings it was had under do carry"
+        );
+    }
+
+    /// Every conversation written down before `name` existed has to come back
+    /// unnamed rather than not at all.
+    #[test]
+    fn a_conversation_stored_before_names_existed_comes_back_unnamed() {
+        let stored = r#"{"id":"c1","cwd":"/work","created_at":"2024-03-09T14:32:00Z",
+                         "updated_at":"2024-03-09T14:32:00Z"}"#;
+        let conversation: Conversation = serde_json::from_str(stored).unwrap();
+        assert_eq!(conversation.name, None);
+        assert_eq!(conversation.title(), "(empty conversation)");
+    }
+
+    /// Every conversation written down before `at` existed has to come back, and
+    /// come back saying it does not know when it happened — rather than failing
+    /// to parse, or defaulting to an epoch that would print as 1970.
+    #[test]
+    fn a_turn_stored_before_ducky_recorded_the_time_comes_back_without_one() {
+        let stored = r#"{"prompt":"fix the parser","runs":[]}"#;
+        let turn: Turn = serde_json::from_str(stored).unwrap();
+        assert_eq!(turn.prompt, "fix the parser");
+        assert_eq!(turn.at, None, "it does not know, and says so");
+    }
+
+    #[test]
+    fn a_turn_had_here_records_when_and_survives_the_round_trip() {
+        let turn = Turn::sent("fix the parser".into(), Vec::new(), None);
+        let at = turn.at.expect("a turn had here knows when it was had");
+
+        let back: Turn = serde_json::from_str(&serde_json::to_string(&turn).unwrap()).unwrap();
+        assert_eq!(back.at, Some(at));
+    }
+
+    /// A turn being rebuilt from a provider's own store was had at a time nobody
+    /// wrote down, and `Turn::new` is the constructor those paths use.
+    #[test]
+    fn a_turn_reconstructed_from_elsewhere_claims_no_time() {
+        assert_eq!(Turn::new("fix the parser".into(), Vec::new()).at, None);
+    }
+
+    /// A fork keeps what came before and drops the rest, and the original is
+    /// untouched.
+    #[test]
+    fn a_fork_keeps_the_turns_before_it_and_leaves_the_original_alone() {
+        let mut conversation = conversation();
+        answered(&mut conversation, "first", ProviderId::Codex, "one");
+        answered(&mut conversation, "second", ProviderId::Codex, "two");
+        answered(&mut conversation, "third", ProviderId::Codex, "three");
+
+        let forked = conversation.fork(1);
+        assert_eq!(
+            forked
+                .turns
+                .iter()
+                .map(|t| t.prompt.as_str())
+                .collect::<Vec<_>>(),
+            ["first"]
+        );
+        assert_ne!(forked.id, conversation.id);
+        assert_eq!(conversation.turns.len(), 3, "the original is untouched");
+    }
+
+    /// **The whole of what makes a fork a fork.** The provider's own session
+    /// still holds this conversation *including the turns being dropped*, so a
+    /// fork that kept the session id would resume it and be handed back exactly
+    /// the context it was forked to escape — silently, and with no way to see it.
+    #[test]
+    fn a_fork_cannot_resume_the_session_it_forked_away_from() {
+        let mut conversation = conversation();
+        answered(&mut conversation, "first", ProviderId::Codex, "one");
+        answered(
+            &mut conversation,
+            "the one that went wrong",
+            ProviderId::Codex,
+            "two",
+        );
+        assert_eq!(
+            conversation.native_session(ProviderId::Codex),
+            Some("codex-session"),
+            "the original resumes, as it should"
+        );
+
+        let forked = conversation.fork(1);
+        assert_eq!(
+            forked.native_session(ProviderId::Codex),
+            None,
+            "the fork has no session to resume"
+        );
+
+        let next = forked.continue_with(ProviderId::Codex, "try it differently");
+        assert_eq!(next.resume, None, "so it is replayed rather than resumed");
+        assert!(
+            next.prompt.contains("first") && !next.prompt.contains("went wrong"),
+            "and what is replayed is the kept turns only: {}",
+            next.prompt
+        );
+    }
+
+    #[test]
+    fn a_fork_is_named_so_the_two_are_told_apart() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "fix the parser",
+            ProviderId::Codex,
+            "done",
+        );
+
+        let forked = conversation.fork(1);
+        assert_eq!(forked.title(), "fix the parser · fork");
+        assert_ne!(forked.title(), conversation.title());
+    }
+
+    /// Forking at nothing is a conversation with nothing in it, which is what
+    /// rewinding past your first prompt asks for.
+    #[test]
+    fn a_fork_at_the_first_turn_keeps_nothing() {
+        let mut conversation = conversation();
+        answered(&mut conversation, "first", ProviderId::Codex, "one");
+        assert!(conversation.fork(0).turns.is_empty());
     }
 
     /// The provider that answered last already holds the conversation, so it is

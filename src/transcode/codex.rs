@@ -4,6 +4,27 @@
 //! call and `item.completed` delivers the finished thing. It has no sub-agents,
 //! so every event belongs to the root agent — but the moment it grows them, they
 //! arrive here rather than in the UI.
+//!
+//! # No file edits
+//!
+//! This transcoder emits no [`RunEvent::FileEdited`], while
+//! [`super::codex_app_server`] does — so **the same provider reports its changes
+//! to the diff viewer in the TUI and not under `ducky run`**, because the two
+//! are run through different transports (`provider::interactive::transport_for`).
+//! That is an inconsistency in Ducky rather than in Codex.
+//!
+//! It is unfixed for the same reason as the others: nobody has captured what a
+//! `file_change` item looks like here. The app-server's is camelCase
+//! `fileChange` carrying `changes: [{path, kind, diff}]`, and this format's is
+//! snake_case — but assuming the payloads match because the names nearly do is
+//! precisely the bug [`super::codex_app_server`] was written to undo. This one
+//! is the cheapest of the four to close: the contract is dumpable with
+//! `codex app-server generate-json-schema`, and `codex exec --json` is a plain
+//! pipe that can simply be captured.
+//!
+//! See [`docs/capturing-provider-edits.md`].
+//!
+//! [`docs/capturing-provider-edits.md`]: https://github.com/fdejean/ducky/blob/master/docs/capturing-provider-edits.md
 
 use super::Transcoder;
 use crate::{

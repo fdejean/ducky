@@ -62,11 +62,11 @@ pub(super) fn tab_row<'a>(titles: impl Iterator<Item = &'a str>, selected: usize
     for (index, title) in titles.enumerate() {
         let style = if index == selected {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme().selected_text)
+                .bg(theme().primary)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(theme().text_muted)
         };
         spans.push(Span::styled(format!(" {title} "), style));
         spans.push(Span::raw(" "));
@@ -108,7 +108,7 @@ pub(super) fn heading(title: &str) -> Line<'static> {
     Line::styled(
         title.to_owned(),
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme().primary)
             .add_modifier(Modifier::BOLD),
     )
 }
@@ -172,9 +172,6 @@ impl<'a> App<'a> {
         self.status = "refreshing provider status".into();
         let statuses = self.orchestrator.spawn_statuses();
         let commands = self.orchestrator.provider_commands();
-        if self.gemini_resume_probe.is_none() {
-            self.gemini_resume_probe = Some(self.orchestrator.spawn_gemini_resume_support());
-        }
         self.status_refresh = Some(tokio::spawn(async move {
             let (statuses, quota) = tokio::join!(statuses, usage::native::probe_all(&commands));
             StatusRefresh {
@@ -201,18 +198,6 @@ impl<'a> App<'a> {
             Err(error) => self.status = format!("status refresh failed: {error}"),
         }
         true
-    }
-    pub(super) async fn finish_gemini_resume_probe(&mut self) -> bool {
-        let Some(probe) = self
-            .gemini_resume_probe
-            .take_if(|probe| probe.is_finished())
-        else {
-            return false;
-        };
-        if let Ok(supported) = probe.await {
-            self.gemini_resume_supported = supported;
-        }
-        false
     }
     pub(super) fn reload_usage(&mut self) {
         match usage::summaries() {
@@ -241,18 +226,18 @@ impl<'a> App<'a> {
             frame.render_widget(
                 Paragraph::new("Terminal too small for the panel. Esc to close.")
                     .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(Color::Yellow)),
+                    .style(Style::default().fg(theme().warning)),
                 area,
             );
             return;
         }
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(Style::default().fg(theme().primary))
             .title(Span::styled(
                 format!(" Ducky v{} ", env!("CARGO_PKG_VERSION")),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme().primary)
                     .add_modifier(Modifier::BOLD),
             ))
             .padding(Padding::horizontal(1));
@@ -309,13 +294,13 @@ impl<'a> App<'a> {
             marks.push(format!("↓ {hidden_below} more below"));
         }
         frame.render_widget(
-            Line::styled(marks.join(" · "), Style::default().fg(Color::DarkGray)),
+            Line::styled(marks.join(" · "), Style::default().fg(theme().text_subtle)),
             indicator,
         );
         frame.render_widget(
             Line::styled(
                 panel_hint(panel.tab, footer.width),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             ),
             footer,
         );

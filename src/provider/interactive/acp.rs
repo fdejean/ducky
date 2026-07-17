@@ -2,8 +2,7 @@
 //!
 //! ACP <https://agentclientprotocol.com> is a standard, not one vendor's idea,
 //! so this is an ACP *client* rather than a Vibe transport that happens to use
-//! JSON-RPC. Vibe is currently the only agent bound to it
-//! ([`Vibe`]); Gemini speaks ACP too, if it is ever wanted back.
+//! JSON-RPC. Vibe is currently the only agent bound to it.
 //!
 //! The shape of a turn: `initialize`, `session/new`, then `session/prompt`,
 //! which does not return until the agent has finished. While it runs, the agent

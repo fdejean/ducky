@@ -49,11 +49,10 @@ use tokio::{
 pub enum ProviderId {
     Claude,
     Codex,
-    Gemini,
     Mistral,
 }
 impl ProviderId {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Gemini, Self::Mistral];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Mistral];
 
     /// The canonical name: what the user types, what `serde` writes, what the
     /// ledger stores. This is the only table of provider names in the crate —
@@ -63,7 +62,6 @@ impl ProviderId {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Gemini => "gemini",
             Self::Mistral => "mistral",
         }
     }
@@ -281,7 +279,7 @@ fn trust_flag(provider: ProviderId) -> Option<&'static str> {
     match provider {
         ProviderId::Codex => Some("--skip-git-repo-check"),
         ProviderId::Mistral => Some("--trust"),
-        ProviderId::Claude | ProviderId::Gemini => None,
+        ProviderId::Claude => None,
     }
 }
 
@@ -302,7 +300,7 @@ fn resume_args(
             args.splice(exec + 1..exec + 1, ["resume".into(), session_id.to_owned()]);
             Ok(args)
         }
-        ProviderId::Claude | ProviderId::Gemini | ProviderId::Mistral => {
+        ProviderId::Claude | ProviderId::Mistral => {
             args.extend(["--resume".into(), session_id.to_owned()]);
             Ok(args)
         }
@@ -577,16 +575,14 @@ mod tests {
         }
     }
 
-    /// Claude and Gemini have no such guard, so nothing is appended to theirs.
+    /// Claude has no such guard, so nothing is appended to its command.
     #[test]
     fn trust_adds_no_flag_to_a_provider_without_a_guard() {
-        for provider in [ProviderId::Claude, ProviderId::Gemini] {
-            let trusted = args(
-                provider,
-                RunRequest::new("hi", Path::new(".")).trusted(true),
-            );
-            assert_eq!(trusted, vec!["--json", "hi"]);
-        }
+        let trusted = args(
+            ProviderId::Claude,
+            RunRequest::new("hi", Path::new(".")).trusted(true),
+        );
+        assert_eq!(trusted, vec!["--json", "hi"]);
     }
 
     /// The mode has to survive the whole rendering, prompt and flags alike —

@@ -28,7 +28,6 @@ pub fn extract(output: &AgentOutput) -> ProviderMetadata {
     match output.provider {
         ProviderId::Claude => claude(output),
         ProviderId::Codex => codex(output),
-        ProviderId::Gemini => gemini(output),
         ProviderId::Mistral => mistral(output),
     }
 }
@@ -144,17 +143,7 @@ fn codex(output: &AgentOutput) -> ProviderMetadata {
         model,
         quota_windows,
     }
-}
-fn gemini(output: &AgentOutput) -> ProviderMetadata {
-    let model = values(output)
-        .find(|v| v.get("type").and_then(Value::as_str) == Some("init"))
-        .and_then(|v| string(v, &["/model"]));
-    ProviderMetadata {
-        model,
-        quota_windows: vec![],
-    }
-}
-fn mistral(output: &AgentOutput) -> ProviderMetadata {
+}fn mistral(output: &AgentOutput) -> ProviderMetadata {
     let model = values(output)
         .find_map(|v| string(v, &["/models/current_model_id", "/active_model", "/model"]));
     let quota_windows = values(output)
@@ -219,18 +208,7 @@ mod tests {
         ));
         assert_eq!(m.quota_windows[0].used_percent, None);
     }
-    #[test]
-    fn gemini_tokens_are_not_quota() {
-        let m = extract(&output(
-            ProviderId::Gemini,
-            vec![
-                serde_json::json!({"type":"init","model":"gemini-3-pro-preview"}),
-                serde_json::json!({"stats":{"total_tokens":100}}),
-            ],
-        ));
-        assert!(m.quota_windows.is_empty());
-    }
-    #[test]
+#[test]
     fn mistral_acp_context_usage_is_a_percentage() {
         let m = extract(&output(
             ProviderId::Mistral,

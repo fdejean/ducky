@@ -32,9 +32,7 @@ pub(super) struct PendingPrompt {
 impl<'a> App<'a> {
     pub(super) async fn submit(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let input = self.input.trim().to_owned();
-        self.input.clear();
-        self.cursor = 0;
-        self.completion = 0;
+        self.reset_draft();
         self.composer_focus = ComposerFocus::Input;
         self.dispatch(input, terminal).await
     }
@@ -48,6 +46,13 @@ impl<'a> App<'a> {
         input: String,
         terminal: &mut DefaultTerminal,
     ) -> Result<()> {
+        // A chip stands in for its paste only while the message is being
+        // written. What goes to the provider — and into the transcript, which is
+        // the record of what was asked — is the text itself. Done here rather
+        // than in `submit` so that a message queued behind a running turn keeps
+        // its chip until the moment it is sent, and can be taken back into the
+        // composer (Ctrl+Q) as the user left it.
+        let input = self.expand_pastes(&input);
         if input.is_empty() {
             return Ok(());
         }
@@ -64,7 +69,7 @@ impl<'a> App<'a> {
         // sits frozen on old text for the whole run, and it only snaps to the
         // answer once the turn ends and the scroll resets.
         self.scroll = ScrollState::Follow;
-        self.entries.push(Entry::User(input.clone()));
+        self.entries.push(Entry::sent(input.clone()));
         // The prompt itself is not built here. Whether the lead is resumed or
         // handed the conversation as text depends on which provider ends up
         // serving the turn, and that is not known until it is routed — nor
@@ -90,8 +95,14 @@ impl<'a> App<'a> {
         {
             return Ok(false);
         }
-        let next = self.queued.remove(0);
-        self.dispatch(next, terminal).await?;
+        // The first message that is *waiting to go*, not simply the first one:
+        // a stash sitting at the head of the strip is a parked draft, and it
+        // must not block the queue behind it — nor go out itself.
+        let Some(next) = self.queued.iter().position(|pending| pending.send) else {
+            return Ok(false);
+        };
+        let next = self.queued.remove(next);
+        self.dispatch(next.text, terminal).await?;
         Ok(true)
     }
 
@@ -109,9 +120,18 @@ impl<'a> App<'a> {
         self.activity =
             "Primary: selecting provider/model  ·  Sub-agent: pending task classification".into();
         let first_entry = self.entries.len();
+        let started = Instant::now();
+        // What the files look like before a provider is let at them. Here rather
+        // than in `dispatch` because this is the last place before one actually
+        // runs — a turn stopped by the trust question never reaches it, and a
+        // checkpoint for a turn that never happened is a checkpoint that goes
+        // stale waiting.
+        self.checkpoint = rewind::checkpoint(&self.cwd).await;
         match self.wait_for_chat(pending.input.clone(), terminal).await? {
             Some(Ok(result)) => {
+                self.capture_changes().await;
                 self.finish_chat(result, pending.input, first_entry);
+                self.notify_turn_ended(started, "finished");
             }
             Some(Err(error)) => match error.downcast_ref::<TrustRequest>() {
                 // Not a failure: nothing was spent. Either the user has a
@@ -127,11 +147,25 @@ impl<'a> App<'a> {
                     }
                 }
                 None => {
-                    self.status_card("Request failed", format!("{error:#}"));
+                    // The card says what to do about it, not only what went
+                    // wrong. A failure whose only remedy is retyping the prompt
+                    // is a failure that reads as a dead end, and moving the work
+                    // to another subscription is the whole reason Ducky is here.
+                    self.status_card(
+                        "Request failed",
+                        format!(
+                            "{error:#}\n\n\
+                             /retry sends it again · /retry {} sends it to somebody else",
+                            self.other_provider()
+                        ),
+                    );
                     self.activity = "Primary: failed  ·  Sub-agents: not started".into();
                     self.status = "failed".into();
+                    self.notify_turn_ended(started, "failed");
                 }
             },
+            // Cancelled turns say nothing: the user stopped this one themselves,
+            // so they are at the keyboard and already know.
             None => {
                 self.status_card("Request cancelled", "The provider process was stopped.");
                 self.activity = "Primary: cancelled  ·  Sub-agents: not started".into();
@@ -140,6 +174,33 @@ impl<'a> App<'a> {
         }
         self.scroll = ScrollState::Follow;
         Ok(())
+    }
+
+    /// Read off disk what the turn just changed, before anything else touches it.
+    ///
+    /// Async, which is why it is here and not in `record_turn`: the answer comes
+    /// from `git diff`, and it has to be asked for while the answer is still
+    /// about this turn.
+    async fn capture_changes(&mut self) {
+        let Some((from, before)) = self.checkpoint.take() else {
+            return; // no git here — see the trust dialog, which says so already
+        };
+        self.changed = rewind::changes_since(&self.cwd, &from, &before)
+            .await
+            .ok()
+            .filter(|changes| !changes.is_empty());
+    }
+
+    /// Tell the user how a turn ended, when they have likely stopped watching.
+    ///
+    /// Best-effort by design: a terminal that ignores the escape, or a write
+    /// that fails, must not turn a finished turn into a failed one.
+    fn notify_turn_ended(&self, started: Instant, outcome: &str) {
+        let elapsed = started.elapsed();
+        if !self.orchestrator.config().interface.notify || elapsed < notify::QUIET_UNDER {
+            return;
+        }
+        let _ = notify::notify(&format!("Ducky: {outcome} in {}", format_elapsed(elapsed)));
     }
 
     /// Close out a finished turn.
@@ -238,10 +299,31 @@ impl<'a> App<'a> {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Run(run) => Some((**run).clone()),
-                Entry::User(_) | Entry::Status(_) => None,
+                Entry::User { .. } | Entry::Status(_) => None,
             })
             .collect::<Vec<_>>();
-        self.conversation.record(Turn::new(input, runs));
+        // When the prompt this turn answers was sent, taken from the entry that
+        // recorded it rather than from the clock here: this runs when the turn
+        // *finished*, which for a long one is minutes later and a different
+        // answer to the question the transcript is asking.
+        let prompt = self.entries[..first_entry.min(self.entries.len())]
+            .iter()
+            .rposition(|entry| matches!(entry, Entry::User { .. }));
+        let at = prompt.and_then(|index| match &self.entries[index] {
+            Entry::User { at, .. } => *at,
+            _ => None,
+        });
+        let index = self.conversation.turns.len();
+        let mut turn = Turn::sent(input, runs, at);
+        turn.changes = self.changed.take();
+        self.conversation.record(turn);
+        // Tell the prompt which turn it started. Nothing else can work this out
+        // afterwards: a prompt whose turn failed leaves an entry with no turn
+        // behind it, so counting prompts and counting turns give different
+        // answers the moment anything goes wrong. `/fork` needs the right one.
+        if let Some(Entry::User { turn, .. }) = prompt.map(|index| &mut self.entries[index]) {
+            *turn = Some(index);
+        }
         self.save_conversation();
         self.session_selection = self
             .conversation
@@ -322,8 +404,12 @@ impl<'a> App<'a> {
         );
         tokio::pin!(request);
         self.active_run = Some(ActiveRun::new());
+        // 100ms whatever the user's animation setting is: this tick is also how
+        // Esc is heard. What the setting changes is how many ticks pass before
+        // anything is redrawn — see `repaint_every`.
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut ticks = 0u32;
 
         loop {
             tokio::select! {
@@ -361,8 +447,14 @@ impl<'a> App<'a> {
                         return Ok(None);
                     }
                     // Redrawn even with nothing new, so spinners and the
-                    // elapsed clocks on running agents keep moving.
-                    terminal.draw(|frame| self.draw(frame))?;
+                    // elapsed clocks on running agents keep moving — unless
+                    // nothing is moving, in which case repainting a whole
+                    // transcript ten times a second is work for a frame that
+                    // would be identical, and noise for anything reading it out.
+                    ticks += 1;
+                    if ticks.is_multiple_of(self.repaint_every()) {
+                        terminal.draw(|frame| self.draw(frame))?;
+                    }
                 }
             }
         }
@@ -510,7 +602,11 @@ impl<'a> App<'a> {
         while event::poll(Duration::ZERO)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    match running_key(key, self.interaction_dialog.is_some()) {
+                    match running_key(
+                        key,
+                        self.interaction_dialog.is_some(),
+                        self.composer_focus == ComposerFocus::Queued,
+                    ) {
                         RunningKey::Quit => {
                             self.quit = true;
                             return Ok(true);
@@ -518,11 +614,15 @@ impl<'a> App<'a> {
                         RunningKey::Cancel => return Ok(true),
                         RunningKey::Dialog => self.interaction_key(key),
                         RunningKey::Edit => self.edit_composer(key),
+                        RunningKey::Queued => self.queued_key(key),
                         RunningKey::Queue => self.queue_input(),
                         RunningKey::CycleApproval => self.cycle_approval(),
                         RunningKey::Ignore => {}
                     }
                 }
+                // Pasting the next message while this turn runs is drafting it,
+                // which is what every other editing key does here.
+                Event::Paste(text) => self.paste_event(text),
                 // The run loop redraws on every tick, so the new size reaches the
                 // screen without a redraw here.
                 Event::Resize(columns, rows) => self.resize((columns, rows)),
@@ -543,18 +643,10 @@ impl<'a> App<'a> {
     /// waits for the turn — Enter is deliberately not one of them — so the draft
     /// is simply there, ready, when the turn ends.
     fn edit_composer(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.insert(character)
-            }
-            KeyCode::Backspace => self.backspace(),
-            KeyCode::Delete => self.delete(),
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.chars().count()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.chars().count(),
-            _ => {}
-        }
+        // Up and Down are not offered mid-turn: they scroll the transcript the
+        // user is watching, which is the more useful thing to be doing while
+        // something else is writing it.
+        self.composer_key(key);
     }
 
     /// Send the drafted message anyway, mid-turn, by queueing it. A turn owns
@@ -567,10 +659,8 @@ impl<'a> App<'a> {
         if message.is_empty() {
             return;
         }
-        self.queued.push(message);
-        self.input.clear();
-        self.cursor = 0;
-        self.completion = 0;
+        self.queued.push(Pending::queued(message));
+        self.reset_draft();
     }
 }
 
@@ -582,6 +672,8 @@ enum RunningKey {
     Dialog,
     Edit,
     Queue,
+    /// The queued strip has focus, or is being asked for it.
+    Queued,
     /// Shift+Tab keeps its normal meaning while a provider is running.
     CycleApproval,
     Ignore,
@@ -590,12 +682,22 @@ enum RunningKey {
 /// Split out from [`App::running_cancel_requested`] so the routing can be tested
 /// without a terminal: the reader around it owns a real crossterm event queue,
 /// which a test cannot feed.
-fn running_key(key: KeyEvent, dialog_open: bool) -> RunningKey {
-    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+fn running_key(key: KeyEvent, dialog_open: bool, queue_focused: bool) -> RunningKey {
+    // Ctrl+D outranks the dialog, exactly as Ctrl+C used to: a modal must never
+    // be able to trap the user. Ctrl+C clears the draft now, so stopping a turn
+    // and abandoning Ducky are no longer neighbouring keys.
+    if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::CONTROL {
         return RunningKey::Quit;
     }
     if dialog_open {
         return RunningKey::Dialog;
+    }
+    // A message is nearly always queued while a turn runs, so this is the reader
+    // that has to be able to drive the strip. Once focused it owns every key,
+    // including Esc — which leaves the strip rather than cancelling the turn, as
+    // it does for the session strip.
+    if queue_focused || (key.code == KeyCode::Char('q') && key.modifiers == KeyModifiers::CONTROL) {
+        return RunningKey::Queued;
     }
     if key.code == KeyCode::Esc {
         return RunningKey::Cancel;
@@ -610,11 +712,19 @@ fn running_key(key: KeyEvent, dialog_open: bool) -> RunningKey {
     }
     // Enter sends — but a turn is in flight, so the message is queued and goes
     // out the moment this turn ends rather than starting a second one on top of
-    // it. Everything else that shapes the message drafts it live; keys that are
+    // it. A *modified* Enter is a newline in the draft, so it is not a send.
+    // Everything else that shapes the message drafts it live; keys that are
     // neither (the arrows that scroll, function keys) wait for the turn.
+    if key.code == KeyCode::Enter
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
+    {
+        return RunningKey::Queue;
+    }
     match key.code {
-        KeyCode::Enter => RunningKey::Queue,
-        KeyCode::Char(_)
+        KeyCode::Enter
+        | KeyCode::Char(_)
         | KeyCode::Backspace
         | KeyCode::Delete
         | KeyCode::Left
@@ -646,7 +756,7 @@ mod tests {
             KeyCode::Char(' '),
             KeyCode::Enter,
         ] {
-            assert_eq!(running_key(press(code), true), RunningKey::Dialog);
+            assert_eq!(running_key(press(code), true, false), RunningKey::Dialog);
         }
     }
 
@@ -655,16 +765,106 @@ mod tests {
     /// the command must not also kill the turn that asked.
     #[test]
     fn esc_declines_a_dialog_but_cancels_a_bare_turn() {
-        assert_eq!(running_key(press(KeyCode::Esc), true), RunningKey::Dialog);
-        assert_eq!(running_key(press(KeyCode::Esc), false), RunningKey::Cancel);
+        assert_eq!(
+            running_key(press(KeyCode::Esc), true, false),
+            RunningKey::Dialog
+        );
+        assert_eq!(
+            running_key(press(KeyCode::Esc), false, false),
+            RunningKey::Cancel
+        );
     }
 
-    /// Ctrl+C outranks the dialog: a modal must never be able to trap the user.
+    /// Ctrl+D outranks the dialog: a modal must never be able to trap the user.
+    /// This was Ctrl+C's job until it was given the composer to clear.
     #[test]
-    fn ctrl_c_quits_even_with_a_dialog_open() {
+    fn ctrl_d_quits_even_with_a_dialog_open() {
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(running_key(ctrl_d, true, false), RunningKey::Quit);
+        assert_eq!(running_key(ctrl_d, false, false), RunningKey::Quit);
+    }
+
+    /// Ctrl+C stops the turn's neighbour from being "throw the draft away and
+    /// leave": it edits the composer now, and must not still be an exit.
+    #[test]
+    fn ctrl_c_edits_rather_than_quits() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(running_key(ctrl_c, true), RunningKey::Quit);
-        assert_eq!(running_key(ctrl_c, false), RunningKey::Quit);
+        assert_eq!(running_key(ctrl_c, false, false), RunningKey::Edit);
+        assert_eq!(
+            running_key(ctrl_c, true, false),
+            RunningKey::Dialog,
+            "a dialog still owns the keyboard while it is open"
+        );
+    }
+
+    /// A message is nearly always queued *during* a turn, so this reader is the
+    /// one that has to drive the strip. If only the idle reader could, the strip
+    /// would be unreachable at the one moment it has anything in it.
+    #[test]
+    fn the_queued_strip_is_reachable_and_drivable_mid_turn() {
+        let ctrl_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert_eq!(running_key(ctrl_q, false, false), RunningKey::Queued);
+
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Backspace,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(
+                running_key(press(code), false, true),
+                RunningKey::Queued,
+                "{code:?} belongs to the strip while it has focus"
+            );
+        }
+    }
+
+    /// Esc leaves the strip rather than cancelling the turn, the same as it does
+    /// for the session strip: a key meaning "put this list down" must not also
+    /// kill the run behind it.
+    #[test]
+    fn esc_leaves_the_queued_strip_rather_than_cancelling() {
+        assert_eq!(
+            running_key(press(KeyCode::Esc), false, true),
+            RunningKey::Queued
+        );
+        assert_eq!(
+            running_key(press(KeyCode::Esc), false, false),
+            RunningKey::Cancel,
+            "and still cancels when the strip is not holding it"
+        );
+    }
+
+    /// The strip is not a modal: the dialog asking a question and the way out
+    /// both still outrank it.
+    #[test]
+    fn the_queued_strip_never_traps_the_user() {
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(running_key(ctrl_d, false, true), RunningKey::Quit);
+        assert_eq!(
+            running_key(press(KeyCode::Char('y')), true, true),
+            RunningKey::Dialog
+        );
+    }
+
+    /// A modified Enter adds a line to the draft; only a bare one sends it.
+    #[test]
+    fn a_modified_enter_drafts_a_newline_instead_of_queueing() {
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+        ] {
+            assert_eq!(
+                running_key(KeyEvent::new(KeyCode::Enter, modifiers), false, false),
+                RunningKey::Edit,
+                "{modifiers:?}+Enter is a newline"
+            );
+        }
+        assert_eq!(
+            running_key(press(KeyCode::Enter), false, false),
+            RunningKey::Queue
+        );
     }
 
     /// Typing while a turn runs and nothing is asking drafts the next message
@@ -682,7 +882,7 @@ mod tests {
             KeyCode::Home,
             KeyCode::End,
         ] {
-            assert_eq!(running_key(press(code), false), RunningKey::Edit);
+            assert_eq!(running_key(press(code), false, false), RunningKey::Edit);
         }
     }
 
@@ -691,11 +891,14 @@ mod tests {
     #[test]
     fn shift_tab_cycles_approval_while_a_turn_runs() {
         assert_eq!(
-            running_key(press(KeyCode::BackTab), false),
+            running_key(press(KeyCode::BackTab), false, false),
             RunningKey::CycleApproval
         );
         let shifted_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
-        assert_eq!(running_key(shifted_tab, false), RunningKey::CycleApproval);
+        assert_eq!(
+            running_key(shifted_tab, false, false),
+            RunningKey::CycleApproval
+        );
     }
 
     /// Enter mid-turn sends — but a turn already owns the provider, so the
@@ -703,7 +906,10 @@ mod tests {
     /// It goes out on its own when this turn ends.
     #[test]
     fn enter_queues_the_message_while_a_turn_runs() {
-        assert_eq!(running_key(press(KeyCode::Enter), false), RunningKey::Queue);
+        assert_eq!(
+            running_key(press(KeyCode::Enter), false, false),
+            RunningKey::Queue
+        );
     }
 
     /// With a dialog open, the same keys answer the dialog instead of drafting:
@@ -712,7 +918,7 @@ mod tests {
     #[test]
     fn a_dialog_outranks_the_draft() {
         assert_eq!(
-            running_key(press(KeyCode::Char('y')), true),
+            running_key(press(KeyCode::Char('y')), true, false),
             RunningKey::Dialog
         );
     }

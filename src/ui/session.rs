@@ -62,13 +62,6 @@ impl<'a> App<'a> {
                 return;
             }
         };
-        if spec.provider == ProviderId::Gemini && self.gemini_resume_supported == Some(false) {
-            self.status_card(
-                "Provider session unavailable",
-                "The installed Gemini CLI does not support exact session resume. Upgrade Gemini CLI, then run `ducky providers doctor`.",
-            );
-            return;
-        }
         let detached_matches = self
             .detached_session
             .as_ref()
@@ -218,13 +211,20 @@ impl<'a> App<'a> {
         self.resume_ducky_screen(terminal);
     }
 
-    pub(super) fn resume_ducky_screen(&self, terminal: &mut DefaultTerminal) {
+    pub(super) fn resume_ducky_screen(&mut self, terminal: &mut DefaultTerminal) {
         // Never leave the alternate screen here: doing so exposes the shell for
         // a frame. Hold terminal rendering while Ducky reasserts raw/alternate
         // mode and paints its complete replacement frame.
         let mut stdout = std::io::stdout();
         let _ = execute!(stdout, BeginSynchronizedUpdate);
         *terminal = ratatui::init();
+        // The program that had this terminal in between left it however it
+        // liked, and `ratatui::init` does not ask for bracketed paste.
+        enable_bracketed_paste();
+        // It will have named the window after itself, too. Forget what Ducky
+        // last set so the next frame says it again rather than deciding the
+        // title is already right.
+        self.title.clear();
         for _ in 0..8 {
             if !event::poll(Duration::ZERO).unwrap_or(false) {
                 break;
@@ -272,11 +272,9 @@ impl<'a> App<'a> {
     }
 
     /// Whether a prompt can continue this provider's conversation without an
-    /// interactive terminal. Gemini only gained an exact `--resume` recently, so
-    /// an older installation is reported rather than silently starting a new
-    /// conversation under the restored transcript.
-    pub(super) fn can_continue(&self, provider: ProviderId) -> bool {
-        provider != ProviderId::Gemini || self.gemini_resume_supported == Some(true)
+    /// interactive terminal.
+    pub(super) fn can_continue(&self, _provider: ProviderId) -> bool {
+        true
     }
 
     /// The model a continued turn would use. The provider's store does not say
@@ -337,7 +335,7 @@ impl<'a> App<'a> {
         if sessions.is_empty() {
             return Line::styled(
                 " sessions · no resumable provider chat yet",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             );
         }
         let mut spans = vec![Span::styled(
@@ -346,19 +344,19 @@ impl<'a> App<'a> {
             } else {
                 " ↓  "
             },
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         )];
         for index in 0..sessions.len() {
             let selected = index == self.session_selection;
             let label = if selected { "●" } else { "○" };
             let style = if selected && self.composer_focus == ComposerFocus::Sessions {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme().primary)
                     .add_modifier(Modifier::BOLD)
             } else if selected {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(theme().text_muted)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(theme().text_subtle)
             };
             spans.push(Span::styled(label, style));
             spans.push(Span::raw(" "));
@@ -386,7 +384,7 @@ impl<'a> App<'a> {
         spans.extend([
             Span::styled(
                 format!(" {}", session.title),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme().primary),
             ),
             Span::raw(format!(
                 " · {} · {} · {}",
@@ -402,7 +400,7 @@ impl<'a> App<'a> {
                 } else {
                     format!("   ←/→ choose · Enter resume · {DETACH_KEY} returns to Ducky")
                 },
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             ),
         ]);
         Line::from(spans)

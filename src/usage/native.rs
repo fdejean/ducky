@@ -38,7 +38,6 @@ pub async fn probe_all(
             timeout(PROBE_TIMEOUT, codex(codex_command)).await,
         )
     });
-    tasks.spawn(async { (ProviderId::Gemini, timeout(PROBE_TIMEOUT, gemini()).await) });
     tasks.spawn(async { (ProviderId::Mistral, timeout(PROBE_TIMEOUT, mistral()).await) });
     let mut result = BTreeMap::new();
     while let Some(Ok((provider, probe))) = tasks.join_next().await {
@@ -139,68 +138,6 @@ async fn codex(command: Option<String>) -> Result<ProviderMetadata> {
         exit_code: Some(0),
     };
     Ok(crate::usage::quota::extract(&output))
-}
-
-async fn gemini() -> Result<ProviderMetadata> {
-    let credentials = read_json(home(".gemini/oauth_creds.json"))?;
-    let token = credentials
-        .get("access_token")
-        .and_then(Value::as_str)
-        .context("Gemini OAuth token is unavailable")?;
-    let load = curl_json(
-        "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-        token,
-        Some(json!({
-            "metadata": {
-                "ideType": "IDE_UNSPECIFIED",
-                "platform": "PLATFORM_UNSPECIFIED",
-                "pluginType": "GEMINI"
-            }
-        })),
-        &[],
-    )
-    .await?;
-    let project = load
-        .get("cloudaicompanionProject")
-        .and_then(Value::as_str)
-        .context("Gemini Code Assist project is unavailable")?;
-    let quota = curl_json(
-        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
-        token,
-        Some(json!({"project": project})),
-        &[],
-    )
-    .await?;
-    let mut windows = quota
-        .get("buckets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|bucket| {
-            let remaining = bucket.get("remainingFraction")?.as_f64()?;
-            let used = valid_percent((1.0 - remaining) * 100.0)?;
-            Some(QuotaWindow {
-                label: bucket
-                    .get("modelId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Gemini quota")
-                    .to_owned(),
-                used_percent: Some(used),
-                window_minutes: None,
-                resets_at: parse_time(bucket.get("resetTime").and_then(Value::as_str)),
-                source: QuotaSource::ProviderReported,
-            })
-        })
-        .collect::<Vec<_>>();
-    windows.sort_by(|a, b| {
-        b.used_percent
-            .partial_cmp(&a.used_percent)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    Ok(ProviderMetadata {
-        model: None,
-        quota_windows: windows,
-    })
 }
 
 async fn mistral() -> Result<ProviderMetadata> {

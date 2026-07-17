@@ -20,6 +20,7 @@ pub mod doctor;
 pub mod history;
 pub mod orchestrator;
 pub mod provider;
+pub mod rewind;
 pub mod routing;
 pub mod session;
 pub mod store;

@@ -37,6 +37,19 @@ impl ModelTier {
             Self::Fast => "fast",
         }
     }
+
+    /// The next tier round, for the key that cycles them.
+    ///
+    /// In `ALL`'s order — frontier, balanced, fast — which reads as most to
+    /// least, so the cycle goes one way down the ramp and wraps. Three values is
+    /// short enough that wrapping is quicker than any pair of keys would be.
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|tier| *tier == self)
+            .unwrap_or_default();
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
 }
 
 impl fmt::Display for ModelTier {
@@ -197,7 +210,7 @@ impl ModelCatalog {
     /// intentionally easy to override through `replace_provider` or `upsert`.
     pub fn suggested() -> Self {
         use ModelTier::{Balanced, Fast, Frontier};
-        use ProviderId::{Claude, Codex, Gemini, Mistral};
+        use ProviderId::{Claude, Codex, Mistral};
 
         let mut catalog = Self::empty();
         for spec in [
@@ -207,9 +220,6 @@ impl ModelCatalog {
             suggested(Codex, "gpt-5.6-sol", "GPT-5.6 Sol", Frontier),
             suggested(Codex, "gpt-5.6-terra", "GPT-5.6 Terra", Balanced),
             suggested(Codex, "gpt-5.6-luna", "GPT-5.6 Luna", Fast),
-            suggested(Gemini, "pro", "Gemini Pro", Frontier),
-            suggested(Gemini, "flash", "Gemini Flash", Balanced),
-            suggested(Gemini, "flash-lite", "Gemini Flash Lite", Fast),
             // Vibe resolves `VIBE_ACTIVE_MODEL` against the `alias` field of its
             // own `[[models]]` config, and rejects anything else outright with
             // "Active model not found in configuration". These are aliases, not
@@ -399,7 +409,6 @@ pub fn display_model_name(provider: ProviderId, raw: &str) -> String {
     match provider {
         ProviderId::Claude => claude_display_name(raw),
         ProviderId::Codex => codex_display_name(raw),
-        ProviderId::Gemini => gemini_display_name(raw),
         ProviderId::Mistral => generic_display_name(raw),
     }
 }
@@ -435,15 +444,6 @@ fn codex_display_name(raw: &str) -> String {
         name.replace_range(..3, "GPT");
     }
     name
-}
-
-fn gemini_display_name(raw: &str) -> String {
-    let name = generic_display_name(raw);
-    if name.to_ascii_lowercase().starts_with("gemini ") {
-        format!("Gemini{}", &name[6..])
-    } else {
-        name
-    }
 }
 
 fn generic_display_name(raw: &str) -> String {
@@ -558,7 +558,7 @@ mod tests {
                     provider: ProviderId::Claude,
                     tier: ModelTier::Balanced,
                 },
-                ProviderId::Gemini,
+                ProviderId::Mistral,
             )
             .unwrap_err();
         assert!(matches!(error, ResolveModelError::ProviderMismatch { .. }));
@@ -629,10 +629,6 @@ mod tests {
         assert_eq!(
             display_model_name(ProviderId::Codex, "gpt-5.3-codex"),
             "GPT 5.3 Codex"
-        );
-        assert_eq!(
-            display_model_name(ProviderId::Gemini, "models/gemini-2.5-pro"),
-            "Gemini 2.5 Pro"
         );
         assert_eq!(
             display_model_name(ProviderId::Mistral, "devstral-small-2"),

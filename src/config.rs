@@ -5,7 +5,7 @@
 //! spelled out. A provider whose output Ducky cannot parse is a provider
 //! configured with the wrong `--output` flag; see [`crate::transcode`].
 
-use crate::{provider::ProviderId, routing::policy::ProviderPolicy};
+use crate::{provider::ProviderId, routing::policy::ProviderPolicy, ui::theme::Appearance};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -13,11 +13,42 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
+    pub interface: InterfaceConfig,
+    #[serde(default)]
     pub routing: RoutingConfig,
     #[serde(default)]
     pub policy: PolicyConfig,
     #[serde(default = "default_providers")]
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterfaceConfig {
+    /// `dark` or `light`, to match the terminal it is drawn in.
+    #[serde(default)]
+    pub appearance: Appearance,
+    /// Ask the terminal to raise a notification when a long turn ends.
+    #[serde(default = "default_true")]
+    pub notify: bool,
+    /// Whether anything moves on its own.
+    ///
+    /// Off, the spinner holds still and a running turn repaints once a second
+    /// rather than ten times. Two people want this and neither is being fussy:
+    /// a slow terminal — or a slow link — is repainting a whole transcript at
+    /// 10Hz to move one braille dot, and a screen reader announces every one of
+    /// those repaints.
+    #[serde(default = "default_true")]
+    pub animations: bool,
+}
+
+impl Default for InterfaceConfig {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::default(),
+            notify: true,
+            animations: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +92,7 @@ pub struct ProviderConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            interface: InterfaceConfig::default(),
             routing: RoutingConfig::default(),
             policy: PolicyConfig::default(),
             providers: default_providers(),
@@ -166,26 +198,6 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
             },
         ),
         (
-            Gemini,
-            ProviderConfig {
-                enabled: true,
-                command: "gemini".into(),
-                args: vec![
-                    "-p".into(),
-                    "{prompt}".into(),
-                    "--output-format".into(),
-                    "stream-json".into(),
-                ],
-                review_args: vec![],
-                strengths: vec![
-                    "research".into(),
-                    "multimodal".into(),
-                    "large-context".into(),
-                ],
-                daily_request_limit: Some(1500),
-            },
-        ),
-        (
             Mistral,
             ProviderConfig {
                 enabled: true,
@@ -230,6 +242,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The appearance is spelled `dark`/`light` in TOML rather than in Rust's
+    /// casing, and a `config.toml` written before the section existed has to go
+    /// on loading.
+    /// Every interface preference defaults to the thing that was true before it
+    /// existed, so a config written yesterday means the same today.
+    #[test]
+    fn interface_preferences_predate_their_own_keys() {
+        let existing: Config = toml::from_str("[interface]\nappearance = \"light\"\n").unwrap();
+        assert!(existing.interface.animations, "animations were always on");
+        assert!(existing.interface.notify);
+
+        let off: Config = toml::from_str("[interface]\nanimations = false\n").unwrap();
+        assert!(!off.interface.animations);
+    }
+
+    #[test]
+    fn appearance_round_trips_and_predates_its_own_section() {
+        let written = toml::to_string(&Config::default()).unwrap();
+        assert!(
+            written.contains("appearance = \"dark\""),
+            "default config should spell out its appearance: {written}"
+        );
+
+        let light: Config = toml::from_str("[interface]\nappearance = \"light\"\n").unwrap();
+        assert_eq!(light.interface.appearance, Appearance::Light);
+
+        let existing: Config = toml::from_str("[policy]\nallow_network_tools = true\n").unwrap();
+        assert_eq!(existing.interface.appearance, Appearance::Dark);
+        assert!(
+            existing.interface.notify,
+            "a config written before the switch existed still notifies"
+        );
+    }
+
+    /// `#[serde(default = ...)]` and `Default` are two separate answers to the
+    /// same question, and nothing makes them agree. A config loaded from an
+    /// empty file must match one built in code, or Ducky behaves differently
+    /// depending on which way it was made.
+    #[test]
+    fn an_absent_config_and_a_default_one_are_the_same_config() {
+        let loaded: Config = toml::from_str("").unwrap();
+        let built = Config::default();
+        assert_eq!(loaded.interface.notify, built.interface.notify);
+        assert_eq!(loaded.interface.appearance, built.interface.appearance);
     }
 
     /// Every provider Ducky knows about needs an invocation, or it can never run.

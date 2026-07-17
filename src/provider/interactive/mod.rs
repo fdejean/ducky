@@ -86,16 +86,14 @@ pub trait InteractiveTransport: Send + Sync {
 
 /// The transport `provider` can be asked over, if it has one.
 ///
-/// Gemini is `None` by decision rather than by capability — it speaks ACP, and
-/// [`acp`] would take it. Before adding a `None` here, read the provider's own
-/// documentation: "Vibe has no ACP" was once recorded as fact in `AGENTS.md` on
-/// the strength of `vibe acp` opening a TUI, when the entry point was simply a
-/// different binary that was already installed.
+/// Before adding a `None` here, read the provider's own documentation: "Vibe has no
+/// ACP" was once recorded as fact in `AGENTS.md` on the strength of `vibe acp`
+/// opening a TUI, when the entry point was simply a different binary that was
+/// already installed.
 pub fn transport_for(provider: ProviderId) -> Option<&'static dyn InteractiveTransport> {
     match provider {
         ProviderId::Claude => Some(&claude::Claude),
         ProviderId::Codex => Some(&codex::Codex),
         ProviderId::Mistral => Some(&acp::Vibe),
-        ProviderId::Gemini => None,
     }
 }

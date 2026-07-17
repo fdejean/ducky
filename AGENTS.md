@@ -4,7 +4,7 @@ This file is the working guide for coding agents contributing to Ducky.
 
 ## Project intent
 
-Ducky is a Rust terminal UI that provides one coding-agent interface over subscription-backed provider CLIs: Claude Code, Codex, Gemini CLI, and Mistral Vibe. It routes a task to a suitable provider, supports automatic or explicit model selection, and presents provider activity without exposing raw event streams by default.
+Ducky is a Rust terminal UI that provides one coding-agent interface over subscription-backed provider CLIs: Claude Code, Codex, and Mistral Vibe. It routes a task to a suitable provider, supports automatic or explicit model selection, and presents provider activity without exposing raw event streams by default.
 
 Keep Ducky local-first. Prefer invoking an installed provider CLI over adding direct paid API integration. Do not claim access to quota information a provider does not expose.
 
@@ -31,6 +31,12 @@ Check the 80-column layout as well as a wider terminal. Verify `/` completion, c
 
 ## Architecture
 
+`docs/features.md` is the inventory: every command, key, flag and setting, in one place.
+Its command and key tables are checked against `COMMANDS` and `KEYS` by tests in
+`ui/command.rs`, in both directions — **add a command and the build fails until you write
+the row.** That is deliberate. This repository's planning document was wrong about Ducky
+six times because nothing checked it.
+
 `docs/user-stories.md` is what Ducky does, from the user's side, with a code pointer on
 every story. Read it first if you are new here: it is the fastest way to find the module
 that owns a behaviour, and it states what Ducky deliberately does *not* do.
@@ -53,7 +59,6 @@ The crate is layered, and the layers only point downwards. Every module carries 
   | Codex | `app-server` JSON-RPC over stdio | `codex exec --json` is one-shot and cannot |
   | Claude | `--input-format stream-json` + `--permission-prompt-tool stdio` | `--verbose` is mandatory alongside `--print`; `claude --print` alone cannot |
   | Vibe | ACP (JSON-RPC) via the **`vibe-acp`** binary | a *separate* executable shipped beside `vibe`, not `vibe acp` — which is swallowed as a prompt |
-  | Gemini | none wired | dropped by decision, not capability — it also speaks ACP |
 
   A cautionary tale, because it was written into this file as fact: `vibe acp` opening the
   TUI was taken as proof Vibe had no ACP mode, and "do not plan a transport for it" became
@@ -171,7 +176,7 @@ Quota data must remain honest:
 - Only provider-reported account windows may steer routing. A session-context metric, such as Vibe's, is not subscription quota. A provider that reports nothing stays `unknown`; the routing policy decides how to rank it and must never invent a percentage.
 - Do not combine incompatible windows into a global percentage. A global summary may report how many providers have known data.
 
-Live status collectors are in `src/usage/native.rs`: Claude uses the OAuth service behind `/usage`, Codex uses app-server `account/rateLimits/read`, Gemini uses Code Assist `retrieveUserQuota`, and Vibe uses ACP/persisted session context usage. Keep credentials out of process arguments and logs. Treat Vibe context usage as a session-context metric, not an account subscription quota.
+Live status collectors are in `src/usage/native.rs`: Claude uses the OAuth service behind `/usage`, Codex uses app-server `account/rateLimits/read`, and Vibe uses ACP/persisted session context usage. Keep credentials out of process arguments and logs. Treat Vibe context usage as a session-context metric, not an account subscription quota.
 
 Provider CLI behavior and model IDs change. Before changing command flags or hard-coded models, verify against the installed CLI help and current official provider documentation.
 
@@ -182,11 +187,11 @@ Ducky restores a conversation by reading the provider's own store, never a secon
 - Treat a provider store as an evolving external format. Skip a record that does not parse rather than failing the chat, and skip a chat that does not parse rather than failing the listing. A missing store means no chats, not an error.
 - Restore conversation only. Tool calls, tool results, sub-agent sidechains, injected context, and locally handled slash commands were never part of the chat.
 - Do not attribute a model to a restored turn. The stores do not record which model wrote it.
-- Scope a listing by the working directory each store recorded, not by the directory key in its path. Claude's project slug and Gemini's project hash are lookup hints, and a slug is ambiguous.
+- Scope a listing by the working directory each store recorded, not by the directory key in its path. Claude's project slug is a lookup hint, and a slug is ambiguous.
 - Keep the scan off the UI thread and bounded. A long-lived store holds thousands of conversations.
 - A resumed prompt is passed to the provider's own resume flag, and the provider supplies the context. Do not also replay Ducky's transcript wrapper into it.
 - A restored chat pins its provider. A lock on a different provider is a conflict to report, not something to resolve by switching the conversation or the model.
-- Never let a prompt silently start a new conversation under a restored transcript. A CLI that cannot resume non-interactively — Gemini 0.11.0 has no exact `--resume` — restores read-only and says so.
+- Never let a prompt silently start a new conversation under a restored transcript.
 
 ## TUI conventions
 
@@ -224,7 +229,7 @@ Every frame is measured against the current terminal, and a resize repaints on i
 - Keep Ducky's alternate screen active in both directions. While a native provider starts, leave Ducky visible until its first render. On provider exit, reassert terminal modes and paint Ducky inside one synchronized update without restoring to the shell or clearing to a blank intermediate frame.
 - Always restore the terminal on success, error, cancellation, and panic paths where practical.
 - Keep provider waits outside the normal input handler's blocking path. The active run loop must continue redrawing phase/elapsed-time feedback and accept `Esc` cancellation.
-- Capture provider-native session IDs from structured output (`session_id` for Claude/Gemini/Vibe and `thread_id` for Codex). Vibe programmatic output omits the ID, so associate its newly written `meta.json` by working directory and run start time.
+- Capture provider-native session IDs from structured output (`session_id` for Claude/Vibe and `thread_id` for Codex). Vibe programmatic output omits the ID, so associate its newly written `meta.json` by working directory and run start time.
 - `/session` pauses Ratatui rendering and resumes the selected Ducky conversation in its provider's native interactive CLI without restoring the underlying shell first. Never substitute a fresh provider session when an exact ID is missing. Reinitialize and redraw Ducky atomically after every provider exit or launch failure.
 - Prewarm at most one exact Claude session. Never send a prompt during prewarm, cancel it before a new Ducky task, and terminate/reap it on replacement, `/new`, or application exit. Preserve raw terminal bytes and resize the provider PTY when attached.
 - Strip nested provider alternate-screen enter/leave sequences at the PTY boundary, including sequences split across reads. Keep the post-exit drain bounded; a lingering reader or descendant must never delay Ducky's repaint.

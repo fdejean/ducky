@@ -2,11 +2,25 @@
 //!
 //! ACP <https://agentclientprotocol.com> is a standard rather than one vendor's
 //! format, so this transcoder is named for the protocol and not for a provider.
-//! Vibe speaks it through its `vibe-acp` binary; Gemini speaks it too.
+//! Vibe speaks it through its `vibe-acp` binary.
 //!
 //! Only the notification stream is translated here. The requests ACP sends *to*
 //! Ducky — permission prompts — are a conversation rather than narration, and
 //! belong to [`crate::provider::interactive::acp`].
+//!
+//! # No file edits
+//!
+//! This transcoder emits no [`RunEvent::FileEdited`], so an ACP agent's changes
+//! do not reach the diff viewer. The protocol does define a place for them — a
+//! `tool_call` may carry `content` blocks of a `diff` kind, alongside the
+//! `locations` it touched — but whether Vibe populates either is unverified:
+//! `tests/fixtures/streams/vibe_tool.jsonl` is a real captured run and contains
+//! neither, and the tests here never invoke a model.
+//!
+//! Writing the parser from the specification and shipping it untested would be
+//! the mistake [`super::codex_app_server`] documents — a payload that is nearly
+//! right fails silently. Capture a Vibe run that edits a file, and this becomes
+//! a small change against a real example rather than against a document.
 
 use crate::{
     agent::event::{AgentPath, RunEvent, ToolOutcome},

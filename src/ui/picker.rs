@@ -15,6 +15,7 @@ use crate::{
     history::{ChatSummary, HistoryScope},
     provider::ProviderId,
     store::ConversationSummary,
+    ui::mention::score,
 };
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -53,8 +54,15 @@ impl Restorable {
         }
     }
 
+    /// Whether this is one of the things the user is looking for.
+    ///
+    /// The **title** is matched fuzzily — it is a sentence somebody typed days
+    /// ago and half-remembers now, which is exactly what a subsequence match is
+    /// for: `fxprsr` finds "fix the parser". Everything else here is an
+    /// identifier or a path, where a substring is what you mean and a fuzzy
+    /// match over a long absolute path would hit nearly everything.
     fn matches(&self, needle: &str) -> bool {
-        if self.title().to_lowercase().contains(needle) {
+        if score(needle, self.title()).is_some() {
             return true;
         }
         if self
@@ -298,7 +306,6 @@ mod tests {
         picker.present(vec![
             chat(ProviderId::Claude, "Add pagination", 3),
             chat(ProviderId::Codex, "Fix the parser", 2),
-            chat(ProviderId::Gemini, "Explain the router", 1),
         ]);
         picker
     }
@@ -395,6 +402,36 @@ mod tests {
         assert_eq!(picker.filter(), "parse");
     }
 
+    /// A session title is a sentence somebody typed days ago and half-remembers
+    /// now, which is what a subsequence match is for.
+    #[test]
+    fn a_title_is_found_from_what_you_remember_of_it() {
+        let mut picker = picker(None);
+        for character in "fxprsr".chars() {
+            picker.handle_key(press(KeyCode::Char(character)));
+        }
+
+        assert_eq!(picker.visible().len(), 1);
+        assert_eq!(picker.selected().unwrap().title(), "Fix the parser");
+    }
+
+    /// The list is filtered by the match and never reordered by it: it arrives
+    /// newest-first, and that order is the useful one.
+    #[test]
+    fn filtering_keeps_the_order_the_sessions_arrived_in() {
+        let mut picker = picker(None);
+        for character in "a".chars() {
+            picker.handle_key(press(KeyCode::Char(character)));
+        }
+
+        let titles = picker
+            .visible()
+            .iter()
+            .map(|item| item.title().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["Add pagination", "Fix the parser"]);
+    }
+
     #[test]
     fn a_filter_that_matches_nothing_leaves_enter_inert() {
         let mut picker = picker(None);
@@ -420,7 +457,7 @@ mod tests {
         assert_eq!(picker.handle_key(press(KeyCode::Up)), PickerAction::Redraw);
         assert_eq!(
             picker.selection(),
-            2,
+            1,
             "up from the top wraps to the last chat"
         );
 
@@ -445,8 +482,7 @@ mod tests {
     fn filtering_resets_the_selection_so_enter_cannot_restore_a_stale_row() {
         let mut picker = picker(None);
         picker.handle_key(press(KeyCode::Down));
-        picker.handle_key(press(KeyCode::Down));
-        assert_eq!(picker.selected().unwrap().providers(), [ProviderId::Gemini]);
+        assert_eq!(picker.selected().unwrap().providers(), [ProviderId::Codex]);
 
         picker.handle_key(press(KeyCode::Char('f')));
 

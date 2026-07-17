@@ -43,11 +43,9 @@ use chrono::{DateTime, Utc};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
 };
 use tokio::{
-    process::Command,
     sync::mpsc,
     task::{JoinHandle, JoinSet},
     time::{Duration, timeout},
@@ -59,9 +57,6 @@ const UI_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// The same probe when routing depends on the answer. Longer, because picking
 /// the wrong provider costs more than the wait.
 const ROUTING_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Budget for shelling out to a provider's `--help` to sniff a feature flag.
-const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub struct Orchestrator {
     config: Config,
     adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>,
@@ -378,32 +373,7 @@ impl Orchestrator {
             .map(|(id, provider)| (*id, provider.command.clone()))
             .collect()
     }
-    pub fn spawn_gemini_resume_support(&self) -> JoinHandle<Option<bool>> {
-        let command = self
-            .config
-            .providers
-            .get(&ProviderId::Gemini)
-            .map(|provider| provider.command.clone());
-        tokio::spawn(async move {
-            let command = command?;
-            let output = timeout(
-                HELP_PROBE_TIMEOUT,
-                Command::new(command)
-                    .arg("--help")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output(),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            Some(resume_help_exposes_flag(&output.stdout, &output.stderr))
-        })
-    }
-    /// What every provider looks like right now: whether it is installed, and
+/// What every provider looks like right now: whether it is installed, and
     /// whether it is serving. A provider that ran out of quota is *installed and
     /// not serving*, which is a state `ProviderStatus` already knows how to be.
     pub async fn statuses(&self) -> BTreeMap<ProviderId, ProviderStatus> {
@@ -930,16 +900,11 @@ impl Orchestrator {
 
 fn native_resume_args(provider: ProviderId, session_id: &str) -> Vec<String> {
     match provider {
-        ProviderId::Claude | ProviderId::Gemini | ProviderId::Mistral => {
+        ProviderId::Claude | ProviderId::Mistral => {
             vec!["--resume".into(), session_id.into()]
         }
         ProviderId::Codex => vec!["resume".into(), session_id.into()],
     }
-}
-
-fn resume_help_exposes_flag(stdout: &[u8], stderr: &[u8]) -> bool {
-    String::from_utf8_lossy(stdout).contains("--resume")
-        || String::from_utf8_lossy(stderr).contains("--resume")
 }
 
 fn notify(progress: &Option<mpsc::UnboundedSender<ChatProgress>>, event: ChatProgress) {
@@ -1135,23 +1100,12 @@ mod tests {
             vec!["resume", id]
         );
         assert_eq!(
-            native_resume_args(ProviderId::Gemini, id),
-            vec!["--resume", id]
-        );
-        assert_eq!(
             native_resume_args(ProviderId::Mistral, id),
             vec!["--resume", id]
         );
     }
 
-    #[test]
-    fn detects_gemini_resume_support_from_either_help_stream() {
-        assert!(resume_help_exposes_flag(b"-r, --resume <session>", b""));
-        assert!(resume_help_exposes_flag(b"", b"gemini --resume latest"));
-        assert!(!resume_help_exposes_flag(b"gemini [options]", b""));
-    }
-
-    #[test]
+#[test]
     fn dropped_chat_session_is_marked_cancelled() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_at(temp.path().join("orchestrator.db")).unwrap();

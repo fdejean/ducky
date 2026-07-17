@@ -9,7 +9,6 @@ mod acp;
 mod claude;
 mod codex;
 mod codex_app_server;
-mod gemini;
 mod vibe;
 
 use crate::{agent::event::RunEvent, provider::ProviderId};
@@ -37,7 +36,6 @@ pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
     match provider {
         ProviderId::Claude => Box::new(claude::Claude::default()),
         ProviderId::Codex => Box::new(codex::Codex),
-        ProviderId::Gemini => Box::new(gemini::Gemini),
         ProviderId::Mistral => Box::new(vibe::Vibe),
     }
 }
@@ -99,11 +97,6 @@ mod tests {
                 "pick_provider",
             ),
             (
-                ProviderId::Gemini,
-                include_str!("../../tests/fixtures/streams/gemini_tool.jsonl"),
-                "pick_provider",
-            ),
-            (
                 ProviderId::Mistral,
                 include_str!("../../tests/fixtures/streams/vibe_tool.jsonl"),
                 "pick_provider",
@@ -133,10 +126,6 @@ mod tests {
             (
                 ProviderId::Claude,
                 include_str!("../../tests/fixtures/streams/claude_subagent.jsonl"),
-            ),
-            (
-                ProviderId::Gemini,
-                include_str!("../../tests/fixtures/streams/gemini_tool.jsonl"),
             ),
             (
                 ProviderId::Mistral,
@@ -169,10 +158,6 @@ mod tests {
             (
                 ProviderId::Codex,
                 include_str!("../../tests/fixtures/streams/codex_tool.jsonl"),
-            ),
-            (
-                ProviderId::Gemini,
-                include_str!("../../tests/fixtures/streams/gemini_tool.jsonl"),
             ),
             (
                 ProviderId::Mistral,

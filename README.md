@@ -1,6 +1,6 @@
 # Ducky
 
-Ducky is a full-screen coding-agent interface over subscription-backed Claude Code, Codex, Gemini CLI, and Mistral Vibe.
+Ducky is a full-screen coding-agent interface over subscription-backed Claude Code, Codex, and Mistral Vibe.
 
 ```sh
 cargo install --path . --force
@@ -8,9 +8,45 @@ ducky config --init
 ducky
 ```
 
+Every command, key, flag and setting is listed in
+[docs/features.md](docs/features.md); `ducky doctor` says what is wrong with the machine
+and what to type to fix it.
+
 ## Interactive controls
 
-Type `/` to open command completion. Use Up/Down to select and Tab to complete.
+Type `/` — or press `Ctrl+P` — to browse commands. Matching is fuzzy, so `/tsm` finds
+`/timestamps`. Use Up/Down to select and Tab to complete.
+
+The prompt box takes the editing keys you already know — word movement, kills, undo,
+selection — and `/help` lists them. From an empty box, Up walks back through prompts
+you've already sent. `Ctrl+X` opens the draft in `$VISUAL` when it wants a real editor.
+Paste a wall of text and it folds into a chip you can see past; `Ctrl+T` shows it in full,
+and what gets sent is the whole thing either way. Type `@` to name a file — `@srmn` finds
+`src/main.rs` — and it lights up only once the file is really there, so a typo is yours to
+catch rather than the agent's to report back.
+
+```text
+@                   Name a file; Tab completes it from the repo
+Alt+Enter           Add a line without sending
+Alt+←/→             Move a word at a time
+Shift+←/→           Select (add Alt to select a word)
+Ctrl+W              Delete the word behind the cursor
+Ctrl+K / Ctrl+U     Delete to the end / start of the line
+Ctrl+A / Ctrl+E     Jump to the start / end of the line
+Ctrl+Z / Ctrl+Y     Undo / redo the prompt
+Ctrl+X              Write the prompt in $VISUAL / $EDITOR
+Ctrl+T              Show a large paste in full, or fold it back up
+Ctrl+Q              Manage the messages queued behind a running turn
+Up                  Recall a previous prompt, from an empty box
+F1                  Every command and key
+F2                  Cycle the effort: Frontier, Balanced, Fast
+Alt+↑/↓             Jump to the previous / next message
+Ctrl+↑/↓            Scroll the transcript one line
+PgUp/PgDn           Scroll the transcript half a screen
+Esc                 Stop the running turn
+Ctrl+C              Clear the composer
+Ctrl+D              Exit
+```
 
 ```text
 /status             Open the panel on session and routing state
@@ -35,6 +71,8 @@ Type `/` to open command completion. Use Up/Down to select and Tab to complete.
 /trust              Answer, or revise, whether you trust this directory
 /resume [provider]  Restore a stored chat from any provider
 /session [provider] Resume a Ducky chat in its provider CLI
+/copy               Copy the transcript to the clipboard
+/diff               Review what this conversation changed
 /details            Toggle raw provider events
 /new                Clear the conversation
 /quit               Exit
@@ -61,7 +99,7 @@ Status shows the version, working directory, config path, version control, curre
 
 ## Trusting a directory
 
-Some providers will not work properly in a directory nobody has vouched for. Codex refuses to edit one that git does not track at all, because nothing it changed there could be undone. Vibe runs, but ignores the project's `AGENTS.md`, so the agent silently works without your instructions. Claude and Gemini have no such requirement.
+Some providers will not work properly in a directory nobody has vouched for. Codex refuses to edit one that git does not track at all, because nothing it changed there could be undone. Vibe runs, but ignores the project's `AGENTS.md`, so the agent silently works without your instructions. Claude has no such requirement.
 
 Rather than letting either surface as a failed request, Ducky asks — before it spends anything:
 
@@ -95,13 +133,14 @@ Ducky redraws on every terminal resize rather than waiting for the next keystrok
 
 The conversation uses a transcript-first layout with a single bordered composer. Its empty state gets a small ASCII Ducky welcome; it scrolls away with the conversation rather than becoming a persistent header. Compact lines beneath the composer show the active provider/model, effort tier, session input/output tokens, and the selected provider's remaining quota. Vibe is labeled as context remaining because its available percentage is a session-context metric, not subscription quota.
 
-An answer is written into the transcript as the agent produces it, not after the provider exits. While a request is running, Ducky animates routing inside the answer area, and each agent then narrates itself: its prose as it arrives, its tool calls as they start and finish, and its elapsed time and tokens when it is done. Press `Esc` to cancel the active provider process. `Ctrl-C` cancels and exits.
+An answer is written into the transcript as the agent produces it, not after the provider exits. While a request is running, Ducky animates routing inside the answer area, and each agent then narrates itself: its prose as it arrives, its tool calls as they start and finish, and its elapsed time and tokens when it is done. Press `Esc` to cancel the active provider process — and only that: `Ctrl-C` clears the
+composer, and `Ctrl-D` cancels and exits.
 
 An agent that delegates to a sub-agent shows it nested where it was spawned, with the task it was given and the model running it. The sub-agent stays open and streaming while it works, then folds down to one summary line—its tool count, tokens, and duration—so a long run stays readable. `/details` reveals the reasoning behind an answer. Ducky's own reviewer is drawn the same way, because it is the same thing: an agent Ducky started.
 
 ## Restoring a chat
 
-`/resume` restores a past conversation into Ducky, from any provider, whether or not Ducky started it. Every supported CLI keeps its own conversations on disk, so the picker reads those stores directly instead of a separate Ducky copy: a chat you had in plain `claude`, `codex`, `gemini`, or `vibe` is restorable here, and a chat you restore stays the same conversation for the provider.
+`/resume` restores a past conversation into Ducky, from any provider, whether or not Ducky started it. Every supported CLI keeps its own conversations on disk, so the picker reads those stores directly instead of a separate Ducky copy: a chat you had in plain `claude`, `codex`, or `vibe` is restorable here, and a chat you restore stays the same conversation for the provider.
 
 The picker opens over the transcript and lists the chats recorded for the current directory, newest first. Type to filter by title, provider, directory, or ID; `Ctrl-A` widens the search to every directory; `↑/↓` selects; `Enter` restores; `Esc` closes. `/resume <provider>` lists one provider's chats.
 
@@ -109,7 +148,7 @@ Restoring replaces the transcript with the stored conversation and pins the next
 
 Only what the two parties said is restored. Tool calls, tool results, sub-agent sidechains, and locally handled slash commands are left out, and a restored answer is not labeled with a model, because the provider stores do not record which model wrote each turn. A very long chat restores its most recent turns and says so; the provider still holds the whole conversation.
 
-Continuing a restored chat from the composer works with Claude Code, Codex, and Mistral Vibe. Gemini CLI 0.11.0 has no exact `--resume`, so its chats restore read-only: Ducky says the next prompt would start a new conversation rather than quietly starting one, and offers the native-CLI handoff instead.
+Continuing a restored chat from the composer works with Claude Code, Codex, and Mistral Vibe.
 
 ## Native provider sessions
 
@@ -117,7 +156,7 @@ After Ducky receives an answer, it captures that CLI's native session/thread ID 
 
 `Ctrl-B` returns to Ducky **without ending the session**. Quitting the provider CLI itself (its own `Ctrl-C` twice, `/exit`, and so on) closes the agent as usual; the detach key instead steps back to Ducky and leaves the provider process running. `Ctrl-C` is passed straight through so it still interrupts the provider's own work. A detached session reads as `detached` in the session strip, survives sending further Ducky messages, and re-attaches with Enter — replaying whatever it printed while you were away. Switching conversations (`/new`, `/resume`) ends a detached session, as it belongs to the chat you left.
 
-Exact-ID handoff is supported for Claude Code, Codex, and Mistral Vibe. Current Gemini CLI versions also accept an exact ID through `--resume`; Ducky checks the installed CLI before handoff because older releases, including 0.11.0, do not expose that option. An unsupported installation gets an upgrade message instead of opening an unrelated conversation.
+Exact-ID handoff is supported for Claude Code, Codex, and Mistral Vibe.
 
 Provider resume capability is probed in the background. Selecting and entering a session never waits for a version or help command. Ducky keeps its current screen visible during native CLI initialization; the provider replaces it on its first render, so the underlying shell does not flash between the two interfaces.
 
@@ -127,11 +166,11 @@ The PTY bridge contains the provider's alternate-screen enter/leave controls so 
 
 Model tiers currently map to replaceable provider suggestions:
 
-| Tier | Claude | Codex | Gemini | Mistral Vibe |
-|---|---|---|---|---|
-| Frontier | Opus | GPT-5.6 Sol | Pro | Medium |
-| Balanced | Sonnet | GPT-5.6 Terra | Flash | Medium |
-| Fast | Haiku | GPT-5.6 Luna | Flash Lite | Devstral Small |
+| Tier | Claude | Codex | Mistral Vibe |
+|---|---|---|---|
+| Frontier | Opus | GPT-5.6 Sol | Medium |
+| Balanced | Sonnet | GPT-5.6 Terra | Medium |
+| Fast | Haiku | GPT-5.6 Luna | Devstral Small |
 
 Availability depends on the installed CLI, subscription, region, and rollout. Direct `/model` selection accepts newer provider model IDs before Ducky's catalog is updated.
 
@@ -182,7 +221,6 @@ The status page refreshes provider-specific usage in the background and lists ea
 
 - Claude uses the OAuth usage service behind `/usage` for current-session and weekly limits.
 - Codex uses app-server `account/rateLimits/read`.
-- Gemini uses Code Assist `retrieveUserQuota` and reports model-bucket usage/reset times.
 - Vibe uses ACP `usage_update` during a session and persisted `/status` statistics for latest-session context usage.
 
 `/usage` separately reports requests and tokens observed through Ducky. Percentages from incompatible provider windows are never averaged into a misleading global percentage.
@@ -197,6 +235,81 @@ ducky providers doctor
 ```
 
 `ducky run` retains isolated Git worktrees, adaptive review, and central integration approval.
+
+## Taking a turn back
+
+`/rewind` undoes what a turn did to your files; `/rewind` again puts it back. It reverses
+only that turn — what you wrote afterwards is yours, and where the two are close enough to
+be ambiguous it refuses and moves nothing rather than choosing between you.
+
+It asks git, not the transcript. Ducky records what each provider *said* it changed, which
+is enough to draw a diff and not enough to act on: an edit that failed to apply is still an
+edit the provider announced. So a checkpoint is taken before each turn with
+`git stash create` — which touches neither your working tree, your index, nor your stash
+stack — and the rewind is `git apply -R` of the difference. A file the turn *created* is
+reported and left: git cannot see an untracked file, and deleting one is the only part of
+this that could not be undone again.
+
+In a directory git does not track there is nothing to rewind, which is exactly what
+`/trust` warns about before a provider edits anything.
+
+## Reviewing changes
+
+`/diff` opens a full-screen review of every file this conversation's turns changed: a file
+tree on the left, the diff on the right.
+
+```text
+n / p     Next / previous file        v    Unified or side-by-side
+] / [     Next / previous change      w    Wrap long lines
+tab       Tree or diff                s    Every file as one patch
+← / →     Collapse / expand           E    Expand everything
+b         Show or hide the tree       ?    All of the above · esc closes
+```
+
+What the viewer can show depends on what each provider reports about its own edits, and
+they do not report the same things:
+
+| Provider | What it reports | What you see |
+| --- | --- | --- |
+| Claude | The fragment it replaced, and its replacement | The change, with no line numbers — it never says where the fragment landed |
+| Codex, in the TUI | A real unified diff | Full diffs, with line numbers |
+| Codex, under `ducky run` | Nothing yet | Its changes do not appear |
+| Vibe | Nothing yet | Its changes do not appear |
+
+Where a provider did not say where a change landed, Ducky draws no line-number gutter and
+heads the hunk `@@ position not reported @@` rather than working the numbers out for
+itself: a wrong line number is read as a fact.
+
+The blanks are not oversights: a provider's edit format cannot be read until somebody has
+seen one, and writing a parser from a vendor's documentation is how you get a diff that is
+plausible and wrong. Codex appears twice because a provider is not one format — which one
+a turn uses depends on how it was run. See
+[docs/capturing-provider-edits.md](docs/capturing-provider-edits.md).
+
+## Theme
+
+Every colour in the interface comes from `src/ui/theme.rs`, named by the role it
+plays rather than by its hue — `text_muted`, `border_active`, `primary`. Views
+never name a colour directly, and the sixteen ANSI colours go unused: they are
+whatever the user's terminal says they are, which is the control a palette needs
+to keep.
+
+Ducky draws dark by default. For a light terminal, in `config.toml`:
+
+```toml
+[interface]
+appearance = "light"   # or "dark"
+notify = true          # raise a terminal notification when a long turn ends
+```
+
+`notify` asks the terminal to do it, with OSC 9, so it still reaches you when
+Ducky is running over SSH. Turns under 15 seconds pass without one — you were
+still watching. Terminals that don't know the escape drop it silently; the same
+is true of `/copy`, which offers the transcript over OSC 52.
+
+The token set and the neutral ramp are adapted from
+[opencode](https://github.com/anomalyco/opencode)'s theme, used under the MIT
+licence. The hues are Ducky's own.
 
 ## Development
 

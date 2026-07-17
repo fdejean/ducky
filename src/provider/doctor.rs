@@ -168,14 +168,13 @@ impl<L: ReleaseLookup> Doctor<L> {
     }
 
     pub async fn check(&self, statuses: BTreeMap<ProviderId, ProviderStatus>) -> DoctorReport {
-        let (claude, codex, gemini, mistral) = tokio::join!(
+        let (claude, codex, mistral) = tokio::join!(
             self.check_provider(ProviderId::Claude, statuses.get(&ProviderId::Claude)),
             self.check_provider(ProviderId::Codex, statuses.get(&ProviderId::Codex)),
-            self.check_provider(ProviderId::Gemini, statuses.get(&ProviderId::Gemini)),
             self.check_provider(ProviderId::Mistral, statuses.get(&ProviderId::Mistral)),
         );
         DoctorReport {
-            providers: vec![claude, codex, gemini, mistral],
+            providers: vec![claude, codex, mistral],
         }
     }
 
@@ -230,13 +229,10 @@ fn result(
 }
 
 /// Minimum releases that support Ducky's non-interactive stream invocation.
-/// Gemini 0.12 is additionally the first release Ducky supports for exact
-/// non-interactive resume (0.11 lacked that capability).
 fn minimum_version(provider: ProviderId) -> Version {
     match provider {
         ProviderId::Claude => Version::new(1, 0, 0),
         ProviderId::Codex => Version::new(0, 1, 0),
-        ProviderId::Gemini => Version::new(0, 12, 0),
         ProviderId::Mistral => Version::new(0, 1, 0),
     }
 }
@@ -273,7 +269,6 @@ impl ReleaseLookup for RegistryLookup {
         let version = match provider {
             ProviderId::Claude => npm(&self.client, "@anthropic-ai%2Fclaude-code").await?,
             ProviderId::Codex => npm(&self.client, "@openai%2Fcodex").await?,
-            ProviderId::Gemini => npm(&self.client, "@google%2Fgemini-cli").await?,
             ProviderId::Mistral => pypi(&self.client).await?,
         };
         Version::parse(&version).ok_or(())
@@ -340,19 +335,5 @@ mod tests {
         assert_eq!(Version::parse("v2.4"), Some(Version::new(2, 4, 0)));
         assert_eq!(Version::parse("version unknown"), None);
     }
-    #[tokio::test]
-    async fn identifies_unsupported_gemini_and_an_update() {
-        let doctor = Doctor::with_lookup(StaticLookup(Ok(Version::new(0, 13, 0))));
-        let item = doctor
-            .check_provider(
-                ProviderId::Gemini,
-                Some(&status(ProviderId::Gemini, "0.11.0")),
-            )
-            .await;
-        assert!(matches!(
-            item.compatibility,
-            Compatibility::Unsupported { .. }
-        ));
-        assert!(matches!(item.update, UpdateStatus::Available { .. }));
-    }
+
 }

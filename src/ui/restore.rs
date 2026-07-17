@@ -14,14 +14,17 @@ pub(super) fn chat_row(chat: &Restorable, width: u16, directory_only: bool) -> L
     // that served it are a fact *about* the conversation, and they are said in the
     // note at the end of the row rather than in the column that says whose it is.
     let owner = match chat {
-        Restorable::Ducky(_) => ("ducky".to_owned(), Color::Yellow),
+        Restorable::Ducky(_) => ("ducky".to_owned(), theme().warning),
         Restorable::Provider(chat) => (
             provider_title(chat.provider).to_owned(),
             provider_color(chat.provider),
         ),
     };
     let mut spans = vec![
-        Span::styled(format!("{age:>7}  "), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{age:>7}  "),
+            Style::default().fg(theme().text_subtle),
+        ),
         Span::styled(format!("{:<7}", owner.0), Style::default().fg(owner.1)),
     ];
     let note = match chat {
@@ -51,10 +54,41 @@ pub(super) fn chat_row(chat: &Restorable, width: u16, directory_only: bool) -> L
     if let Some(note) = note {
         spans.push(Span::styled(
             format!("  {note}"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme().text_subtle),
         ));
     }
     Line::from(spans)
+}
+
+/// The transcript a conversation draws as: each turn's prompt, then the runs
+/// that answered it.
+///
+/// The inverse of `record_turn`, and the reason a restored prompt knows which
+/// turn it is — built from the turns, every one of them has one. Live, a prompt
+/// only learns its turn once a turn is recorded for it, and a prompt whose turn
+/// failed never learns at all. See [`Entry::User::turn`].
+pub(super) fn entries_of(conversation: &Conversation) -> Vec<Entry> {
+    conversation
+        .turns
+        .iter()
+        .enumerate()
+        .flat_map(|(index, turn)| {
+            // `turn.at` carries the time forward when the record has one, and
+            // stays empty when it does not — a conversation rebuilt from a
+            // provider's own store was had at a time nobody wrote down.
+            std::iter::once(Entry::User {
+                text: turn.prompt.clone(),
+                at: turn.at,
+                turn: Some(index),
+            })
+            .chain(
+                turn.runs
+                    .iter()
+                    .cloned()
+                    .map(|run| Entry::Run(Box::new(run))),
+            )
+        })
+        .collect()
 }
 
 /// A compact age such as `3m`, `2h`, or `5d`. A chat with a clock-skewed future
@@ -176,18 +210,7 @@ impl<'a> App<'a> {
         // to whichever chat was selected before, so neither survives the switch.
         self.prepared_session = None;
         self.detached_session = None;
-        self.entries = conversation
-            .turns
-            .iter()
-            .flat_map(|turn| {
-                std::iter::once(Entry::User(turn.prompt.clone())).chain(
-                    turn.runs
-                        .iter()
-                        .cloned()
-                        .map(|run| Entry::Run(Box::new(run))),
-                )
-            })
-            .collect();
+        self.entries = entries_of(&conversation);
         self.session_input_tokens = 0;
         self.session_output_tokens = 0;
         for run in conversation.turns.iter().flat_map(|turn| &turn.runs) {
@@ -275,18 +298,7 @@ impl<'a> App<'a> {
         conversation.approval = self.conversation.approval;
         conversation.subagents = self.conversation.subagents;
         conversation.review = self.conversation.review;
-        self.entries = conversation
-            .turns
-            .iter()
-            .flat_map(|turn| {
-                std::iter::once(Entry::User(turn.prompt.clone())).chain(
-                    turn.runs
-                        .iter()
-                        .cloned()
-                        .map(|run| Entry::Run(Box::new(run))),
-                )
-            })
-            .collect();
+        self.entries = entries_of(&conversation);
 
         let continuable = self.can_continue(chat.provider);
         self.active_provider = Some(chat.provider);
@@ -356,8 +368,15 @@ impl<'a> App<'a> {
         if added.is_empty() {
             return Ok(0);
         }
-        for turn in &added {
-            self.entries.push(Entry::User(turn.prompt.clone()));
+        // These were just appended to the conversation, so they are its last
+        // `added.len()` turns and each one knows which it is.
+        let first = self.conversation.turns.len() - added.len();
+        for (offset, turn) in added.iter().enumerate() {
+            self.entries.push(Entry::User {
+                text: turn.prompt.clone(),
+                at: turn.at,
+                turn: Some(first + offset),
+            });
             self.entries.extend(
                 turn.runs
                     .iter()
@@ -376,7 +395,7 @@ impl<'a> App<'a> {
             frame.render_widget(
                 Paragraph::new("Terminal too small to restore a chat. Esc to close.")
                     .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(Color::Yellow)),
+                    .style(Style::default().fg(theme().warning)),
                 area,
             );
             return;
@@ -388,14 +407,14 @@ impl<'a> App<'a> {
         };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(Style::default().fg(theme().primary))
             .title(Span::styled(
                 format!(
                     " Restore a chat · {} · {scope} ",
                     picker.provider().map_or("all providers", provider_title)
                 ),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(theme().primary)
                     .add_modifier(Modifier::BOLD),
             ))
             .padding(Padding::horizontal(1));
@@ -411,9 +430,9 @@ impl<'a> App<'a> {
 
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("Search ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Search ", Style::default().fg(theme().text_subtle)),
                 Span::raw(picker.filter().to_owned()),
-                Span::styled("▏", Style::default().fg(Color::Cyan)),
+                Span::styled("▏", Style::default().fg(theme().primary)),
             ])),
             search,
         );
@@ -423,13 +442,13 @@ impl<'a> App<'a> {
             frame.render_widget(
                 Paragraph::new(error.to_owned())
                     .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(Color::Yellow)),
+                    .style(Style::default().fg(theme().warning)),
                 content,
             );
         } else if picker.loading_now() {
             frame.render_widget(
                 Paragraph::new(format!("{} reading provider history…", self.spinner()))
-                    .style(Style::default().fg(Color::DarkGray)),
+                    .style(Style::default().fg(theme().text_subtle)),
                 content,
             );
         } else if chats.is_empty() {
@@ -438,7 +457,7 @@ impl<'a> App<'a> {
                     "No stored chat matches. Ctrl-A widens the search to every directory.",
                 )
                 .wrap(Wrap { trim: false })
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(theme().text_subtle)),
                 content,
             );
         } else {
@@ -450,7 +469,7 @@ impl<'a> App<'a> {
             frame.render_stateful_widget(
                 List::new(items).highlight_style(
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme().primary)
                         .add_modifier(Modifier::BOLD),
                 ),
                 content,
@@ -461,7 +480,7 @@ impl<'a> App<'a> {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "↑/↓ select · Enter restore · Ctrl-A scope · type to filter · Esc close",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             )),
             footer,
         );

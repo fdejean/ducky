@@ -56,9 +56,6 @@ pub fn extract_model_metadata(
             ProviderId::Codex => {
                 collect_codex(value, &mut primary_candidates, &mut observed_models)
             }
-            ProviderId::Gemini => {
-                collect_gemini(value, &mut primary_candidates, &mut observed_models)
-            }
             ProviderId::Mistral => {
                 collect_mistral(value, &mut primary_candidates, &mut observed_models)
             }
@@ -95,7 +92,7 @@ pub fn extract_model_metadata(
 /// exact CLI session in an interactive terminal.
 pub fn extract_session_id(output: &AgentOutput) -> Option<String> {
     let paths: &[&str] = match output.provider {
-        ProviderId::Claude | ProviderId::Gemini | ProviderId::Mistral => &[
+        ProviderId::Claude | ProviderId::Mistral => &[
             "/session_id",
             "/sessionId",
             "/params/session_id",
@@ -157,15 +154,6 @@ fn collect_codex(value: &Value, primary: &mut Vec<String>, observed: &mut Vec<St
     }
 }
 
-fn collect_gemini(value: &Value, primary: &mut Vec<String>, observed: &mut Vec<String>) {
-    if value.get("type").and_then(Value::as_str) == Some("init") {
-        push_pointer(value, "/model", primary);
-    }
-    // Non-streaming JSON retains per-model statistics, including models used
-    // by routing and subagents. The streaming result intentionally aggregates.
-    push_object_keys(value.pointer("/stats/models"), observed);
-}
-
 fn collect_mistral(value: &Value, primary: &mut Vec<String>, observed: &mut Vec<String>) {
     // Vibe ACP exposes the active alias through model state/config options.
     // Its `--output json|streaming` message objects contain no model field.
@@ -215,7 +203,6 @@ pub fn friendly_model_name(provider: ProviderId, id: &str) -> String {
     match provider {
         ProviderId::Claude => friendly_claude(id),
         ProviderId::Codex => friendly_codex(id),
-        ProviderId::Gemini => friendly_gemini(id),
         ProviderId::Mistral => friendly_mistral(id),
     }
 }
@@ -251,21 +238,6 @@ fn friendly_codex(id: &str) -> String {
         };
     }
     title_identifier(id)
-}
-
-fn friendly_gemini(id: &str) -> String {
-    let lower = id.to_ascii_lowercase();
-    let rest = lower.strip_prefix("gemini-").unwrap_or(&lower);
-    let words = rest
-        .split('-')
-        .map(title_word)
-        .collect::<Vec<_>>()
-        .join(" ");
-    if words.is_empty() {
-        "Gemini".to_owned()
-    } else {
-        format!("Gemini {words}")
-    }
 }
 
 fn friendly_mistral(id: &str) -> String {
@@ -370,29 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn gemini_reports_routed_models_from_stats() {
-        let metadata = extract_model_metadata(
-            &output(
-                ProviderId::Gemini,
-                vec![
-                    json!({"type":"init","session_id":"abc","model":"gemini-3-pro-preview"}),
-                    json!({"response":"done","stats":{"models":{
-                        "gemini-3-pro-preview":{},
-                        "gemini-2.5-flash-lite":{}
-                    }}}),
-                ],
-            ),
-            Some("auto"),
-        );
-
-        assert_eq!(
-            metadata.primary.unwrap().display_name,
-            "Gemini 3 Pro Preview"
-        );
-        assert_eq!(metadata.additional[0].display_name, "Gemini 2.5 Flash Lite");
-    }
-
-    #[test]
     fn mistral_reads_acp_state_or_falls_back_to_requested_alias() {
         let acp = extract_model_metadata(
             &output(
@@ -425,11 +374,6 @@ mod tests {
                 ProviderId::Codex,
                 json!({"type":"thread.started","thread_id":"codex-thread"}),
                 "codex-thread",
-            ),
-            (
-                ProviderId::Gemini,
-                json!({"type":"init","session_id":"gemini-session"}),
-                "gemini-session",
             ),
             (
                 ProviderId::Mistral,

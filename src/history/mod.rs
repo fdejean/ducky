@@ -13,12 +13,10 @@
 
 pub mod claude;
 pub mod codex;
-pub mod gemini;
 pub mod vibe;
 
 pub use claude::ClaudeHistory;
 pub use codex::CodexHistory;
-pub use gemini::GeminiHistory;
 pub use vibe::VibeHistory;
 
 use crate::provider::ProviderId;
@@ -120,7 +118,6 @@ impl HistoryIndex {
             readers.push(Box::new(CodexHistory::new(
                 home.join(".codex").join("sessions"),
             )));
-            readers.push(Box::new(GeminiHistory::new(home.join(".gemini/tmp"))));
         }
         let vibe_home = std::env::var_os("VIBE_HOME")
             .map(PathBuf::from)
@@ -136,8 +133,7 @@ impl HistoryIndex {
     }
 
     /// Chats from every provider, newest first. A provider whose store is
-    /// missing or unreadable contributes nothing instead of failing the listing:
-    /// a user without Gemini installed should still see their Claude chats.
+    /// missing or unreadable contributes nothing instead of failing the listing.
     pub fn list(&self, scope: &HistoryScope, limit_per_provider: usize) -> Vec<ChatSummary> {
         let mut chats = self
             .readers
@@ -482,41 +478,7 @@ mod tests {
         assert_eq!(transcript.messages[1].text, "Parser fixed");
     }
 
-    #[test]
-    fn reads_a_gemini_chat_from_the_hashed_project_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().to_path_buf();
-        let hash = GeminiHistory::project_hash(Path::new("/work/app"));
-        write(
-            &root.join(&hash).join("chats/session-2026-07-13.json"),
-            r#"{
-                "sessionId": "38e2773e",
-                "lastUpdated": "2026-07-13T19:24:08.266Z",
-                "messages": [
-                    {"type": "user", "content": "Explain the router"},
-                    {"type": "gemini", "content": "It scores providers"},
-                    {"type": "tool", "content": "ignored"}
-                ]
-            }"#,
-        );
-        let history = GeminiHistory::new(root);
-
-        let chats = history.list(&scope("/work/app"), 10).unwrap();
-        assert_eq!(chats.len(), 1);
-        assert_eq!(chats[0].native_id, "38e2773e");
-        assert_eq!(chats[0].title, "Explain the router");
-        assert_eq!(
-            chats[0].updated_at.to_rfc3339(),
-            "2026-07-13T19:24:08.266+00:00"
-        );
-        assert!(history.list(&scope("/other"), 10).unwrap().is_empty());
-
-        let transcript = history.load(&chats[0]).unwrap();
-        assert_eq!(transcript.messages.len(), 2);
-        assert_eq!(transcript.messages[1].role, ChatRole::Assistant);
-    }
-
-    #[test]
+#[test]
     fn reads_a_vibe_session_and_skips_injected_turns() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
@@ -565,12 +527,6 @@ mod tests {
         );
         assert!(
             CodexHistory::new(missing.clone())
-                .list(&HistoryScope::Anywhere, 10)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            GeminiHistory::new(missing.clone())
                 .list(&HistoryScope::Anywhere, 10)
                 .unwrap()
                 .is_empty()
@@ -669,10 +625,6 @@ mod tests {
         assert_eq!(
             ClaudeHistory::project_slug(Path::new("/home/deno/coding/vibe/ducky")),
             "-home-deno-coding-vibe-ducky"
-        );
-        assert_eq!(
-            GeminiHistory::project_hash(Path::new("/home/deno")),
-            "5e838237728048e1e1c245b2d5a57ca6c2e6dbaf484974fa430b40ce73dc6eea"
         );
     }
 }

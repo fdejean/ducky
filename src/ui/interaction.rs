@@ -240,12 +240,12 @@ impl InteractionDialog {
         let Some(question) = self.current_question() else {
             return Vec::new();
         };
-        let accent = Color::Yellow;
+        let accent = theme().warning;
         let mut lines = vec![
             Line::styled(
                 question.prompt.clone(),
                 Style::default()
-                    .fg(Color::White)
+                    .fg(theme().text)
                     .add_modifier(Modifier::BOLD),
             ),
             Line::raw(""),
@@ -266,12 +266,12 @@ impl InteractionDialog {
             if question.multi_select {
                 spans.push(Span::styled(
                     if chosen { "[x] " } else { "[ ] " },
-                    Style::default().fg(if chosen { accent } else { Color::DarkGray }),
+                    Style::default().fg(if chosen { accent } else { theme().text_subtle }),
                 ));
             }
             spans.push(Span::styled(
                 format!("{}. ", index + 1),
-                Style::default().fg(if chosen { accent } else { Color::DarkGray }),
+                Style::default().fg(if chosen { accent } else { theme().text_subtle }),
             ));
             spans.push(Span::styled(
                 choice.label.clone(),
@@ -285,7 +285,7 @@ impl InteractionDialog {
             if !choice.description.is_empty() {
                 lines.push(Line::styled(
                     format!("     {}", choice.description),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().text_subtle),
                 ));
             }
         }
@@ -295,24 +295,24 @@ impl InteractionDialog {
             let number = question.options.len() + 1;
             let mut spans = vec![Span::styled(
                 format!("  {number}. "),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             )];
             if self.answer.is_empty() {
                 spans.push(Span::styled(
                     "Type something…",
                     Style::default()
-                        .fg(Color::DarkGray)
+                        .fg(theme().text_subtle)
                         .add_modifier(Modifier::ITALIC),
                 ));
             } else if question.secret {
                 spans.push(Span::styled(
                     "•".repeat(self.answer.chars().count()),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(theme().text_muted),
                 ));
             } else {
                 spans.push(Span::styled(
                     self.answer.clone(),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(theme().text),
                 ));
                 spans.push(Span::styled("▏", Style::default().fg(accent)));
             }
@@ -541,11 +541,11 @@ impl<'a> App<'a> {
         let (title, body, footer) = dialog.content();
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow))
+            .border_style(Style::default().fg(theme().warning))
             .title(Span::styled(
                 title,
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme().warning)
                     .add_modifier(Modifier::BOLD),
             ))
             .padding(Padding::horizontal(1));
@@ -564,7 +564,10 @@ impl<'a> App<'a> {
                 content,
             );
             frame.render_widget(
-                Paragraph::new(Line::styled(footer, Style::default().fg(Color::DarkGray))),
+                Paragraph::new(Line::styled(
+                    footer,
+                    Style::default().fg(theme().text_subtle),
+                )),
                 hint,
             );
             return;
@@ -579,19 +582,22 @@ impl<'a> App<'a> {
         frame.render_widget(
             Paragraph::new(body)
                 .wrap(Wrap { trim: false })
-                .style(Style::default().fg(Color::Gray)),
+                .style(Style::default().fg(theme().text_muted)),
             content,
         );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                button(" Approve ", dialog.approve, Color::Yellow),
+                button(" Approve ", dialog.approve, theme().warning),
                 Span::raw("   "),
-                button(" Decline ", !dialog.approve, Color::Cyan),
+                button(" Decline ", !dialog.approve, theme().primary),
             ])),
             buttons,
         );
         frame.render_widget(
-            Paragraph::new(Line::styled(footer, Style::default().fg(Color::DarkGray))),
+            Paragraph::new(Line::styled(
+                footer,
+                Style::default().fg(theme().text_subtle),
+            )),
             hint,
         );
     }

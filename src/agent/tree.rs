@@ -16,6 +16,7 @@
 //! be able to say how long it took.
 
 use crate::{
+    agent::event::FileEdit,
     agent::{
         event::{AgentPath, RunEvent, ToolOutcome},
         interaction::{InteractionId, InteractionRequest},
@@ -96,6 +97,10 @@ pub enum Node {
     Tool(ToolCall),
     Interaction(Interaction),
     Agent(Agent),
+    /// A file this agent changed, in the order it changed it. Held in the tree
+    /// rather than beside it so that a restored conversation still knows what
+    /// its turns touched, and so a sub-agent's edits stay its own.
+    Edit(FileEdit),
 }
 
 /// A question the provider stopped to ask, and what it was told.
@@ -202,9 +207,19 @@ impl Agent {
                         .answer
                         .get_or_insert_with(|| "unanswered".into());
                 }
-                Node::Text(_) | Node::Reasoning(_) => {}
+                // An edit already happened, and a text chunk is already said.
+                // Neither has an outcome to settle.
+                Node::Text(_) | Node::Reasoning(_) | Node::Edit(_) => {}
             }
         }
+    }
+
+    /// Every file this agent changed, in order, without its sub-agents'.
+    pub fn edits(&self) -> impl Iterator<Item = &FileEdit> {
+        self.nodes.iter().filter_map(|node| match node {
+            Node::Edit(edit) => Some(edit),
+            _ => None,
+        })
     }
 
     fn push_text(&mut self, chunk: &str) {
@@ -415,6 +430,11 @@ impl AgentRun {
                     agent.finish(State::Done);
                 }
             }
+            RunEvent::FileEdited { path, edit } => {
+                if let Some(agent) = self.root.agent_mut(&path) {
+                    agent.nodes.push(Node::Edit(edit));
+                }
+            }
             RunEvent::Usage { path, sample } => {
                 if let Some(agent) = self.root.agent_mut(&path) {
                     agent.usage.input_tokens += sample.input_tokens;
@@ -610,6 +630,7 @@ mod tests {
                 Node::Tool(_) => "tool",
                 Node::Interaction(_) => "interaction",
                 Node::Agent(_) => "agent",
+                Node::Edit(_) => "edit",
             })
             .collect::<Vec<_>>();
         assert_eq!(shape, ["text", "agent", "text"]);

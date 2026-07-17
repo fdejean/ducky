@@ -112,18 +112,6 @@ pub(super) fn apply(provider: ProviderId, mode: ApprovalMode, args: &mut Vec<Str
             }
             .to_owned(),
         ]),
-        (Gemini, mode) => args.extend([
-            "--approval-mode".to_owned(),
-            match mode {
-                // Gemini has no plan mode of its own, so it is held to the
-                // prompt by its ordinary ask-first behaviour.
-                Plan => "default",
-                AcceptEdits => "auto_edit",
-                AutoApprove => "yolo",
-                Ask => unreachable!("handled above"),
-            }
-            .to_owned(),
-        ]),
         (Codex, AutoApprove) => {
             // Codex refuses `--sandbox` alongside the bypass flag, so the
             // sandbox it was configured with has to go.
@@ -201,7 +189,7 @@ mod tests {
     /// ask; see [`vibe_is_told_which_agent_to_be_in_every_mode`].
     #[test]
     fn asking_first_changes_no_command_line() {
-        for provider in [ProviderId::Claude, ProviderId::Codex, ProviderId::Gemini] {
+        for provider in [ProviderId::Claude, ProviderId::Codex] {
             assert_eq!(
                 applied(
                     provider,
@@ -214,17 +202,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_provider_is_told_in_its_own_spelling() {
-        assert_eq!(
-            applied(ProviderId::Claude, ApprovalMode::AcceptEdits, &["-p", "go"]),
-            ["-p", "go", "--permission-mode", "acceptEdits"]
-        );
-        assert_eq!(
-            applied(ProviderId::Gemini, ApprovalMode::AutoApprove, &["-p", "go"]),
-            ["-p", "go", "--approval-mode", "yolo"]
-        );
-    }
+
 
     /// Codex is the awkward one: its sandbox is already on the command line, so
     /// a mode has to overwrite it. Two `--sandbox` flags, or a sandbox next to

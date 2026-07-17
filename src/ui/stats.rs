@@ -63,15 +63,14 @@ impl StatsRange {
 }
 
 /// A dot for a day that saw nothing, and four weights of block for one that did.
-/// Rendered in RGB because the point of the graph is the ramp, and the sixteen
-/// ANSI colours have no ramp to offer.
-const EMPTY_CELL: Color = Color::Rgb(64, 68, 82);
-const LEVELS: [Color; 4] = [
-    Color::Rgb(104, 56, 46),
-    Color::Rgb(154, 74, 58),
-    Color::Rgb(200, 96, 70),
-    Color::Rgb(232, 126, 94),
-];
+/// The ramp lives in the theme because the point of the graph is the ramp, and
+/// the sixteen ANSI colours have no ramp to offer.
+fn empty_cell() -> Color {
+    theme().heat_empty
+}
+fn levels() -> [Color; 4] {
+    theme().heat
+}
 const CELL: &str = "▇";
 
 /// Columns the graph would like: a year, as a contribution graph is usually
@@ -89,7 +88,7 @@ fn level(count: u64, busiest: u64) -> Option<usize> {
         return None;
     }
     let share = (count as f64) / (busiest as f64);
-    Some(((share * LEVELS.len() as f64).ceil() as usize).clamp(1, LEVELS.len()) - 1)
+    Some(((share * levels().len() as f64).ceil() as usize).clamp(1, levels().len()) - 1)
 }
 
 /// The longest run of consecutive active days, and the run still going.
@@ -177,14 +176,19 @@ fn range_row(selected: StatsRange) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, range) in StatsRange::ALL.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                " · ",
+                Style::default().fg(theme().text_subtle),
+            ));
         }
         spans.push(Span::styled(
             range.title(),
             if *range == selected {
-                Style::default().fg(LEVELS[3]).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(theme().primary)
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(theme().text_subtle)
             },
         ));
     }
@@ -252,7 +256,7 @@ impl<'a> App<'a> {
             Span::raw(" ".repeat(GUTTER)),
             Span::styled(
                 months.into_iter().collect::<String>(),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(theme().text_muted),
             ),
         ])];
 
@@ -265,7 +269,7 @@ impl<'a> App<'a> {
             };
             let mut spans = vec![Span::styled(
                 format!("{label:<GUTTER$}"),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(theme().text_muted),
             )];
             for column in 0..columns {
                 let day = first + Days::weeks(column as i64) + Days::days(weekday);
@@ -277,8 +281,8 @@ impl<'a> App<'a> {
                 }
                 let count = self.statistics.days.get(&day).map_or(0, |day| day.sessions);
                 spans.push(match level(count, busiest) {
-                    Some(level) => Span::styled(CELL, Style::default().fg(LEVELS[level])),
-                    None => Span::styled("·", Style::default().fg(EMPTY_CELL)),
+                    Some(level) => Span::styled(CELL, Style::default().fg(levels()[level])),
+                    None => Span::styled("·", Style::default().fg(empty_cell())),
                 });
             }
             lines.push(Line::from(spans));
@@ -286,12 +290,15 @@ impl<'a> App<'a> {
         lines.push(Line::raw(""));
         let mut legend = vec![
             Span::raw(" ".repeat(GUTTER)),
-            Span::styled("Less ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Less ", Style::default().fg(theme().text_subtle)),
         ];
-        for color in LEVELS {
+        for color in levels() {
             legend.push(Span::styled(CELL, Style::default().fg(color)));
         }
-        legend.push(Span::styled(" More", Style::default().fg(Color::DarkGray)));
+        legend.push(Span::styled(
+            " More",
+            Style::default().fg(theme().text_subtle),
+        ));
         lines.push(Line::from(legend));
         lines
     }
@@ -344,34 +351,34 @@ impl<'a> App<'a> {
             (
                 "Favorite model",
                 favorite,
-                LEVELS[3],
+                theme().primary,
                 "Total tokens",
                 compact_number(tokens),
-                LEVELS[3],
+                theme().primary,
             ),
             (
                 "Sessions",
                 sessions.to_string(),
-                Color::Cyan,
+                theme().primary,
                 "Longest session",
                 format_duration(longest_session),
-                Color::Cyan,
+                theme().primary,
             ),
             (
                 "Active days",
                 format!("{}/{span}", active.len()),
-                Color::Cyan,
+                theme().primary,
                 "Longest streak",
                 format!("{longest_streak} days"),
-                Color::Cyan,
+                theme().primary,
             ),
             (
                 "Most active day",
                 busiest,
-                Color::Cyan,
+                theme().primary,
                 "Current streak",
                 format!("{current_streak} days"),
-                Color::Cyan,
+                theme().primary,
             ),
         ];
         for (left, left_value, left_color, right, right_value, right_color) in grid {
@@ -382,7 +389,10 @@ impl<'a> App<'a> {
 
         if let Some(comparison) = yardstick(tokens) {
             lines.push(Line::raw(""));
-            lines.push(Line::styled(comparison, Style::default().fg(LEVELS[3])));
+            lines.push(Line::styled(
+                comparison,
+                Style::default().fg(theme().primary),
+            ));
         }
         Text::from(lines)
     }
@@ -401,7 +411,7 @@ impl<'a> App<'a> {
         if models.is_empty() {
             lines.push(Line::styled(
                 "No usage recorded yet. Ducky records a model's tokens once a run reports them.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             ));
             return Text::from(lines);
         }
@@ -442,7 +452,7 @@ impl<'a> App<'a> {
                         ),
                         width = column
                     ),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().text_subtle),
                 ));
             }
             lines.push(Line::from(title));
@@ -459,7 +469,7 @@ impl<'a> App<'a> {
                     scroll + shown,
                     models.len()
                 ),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme().text_subtle),
             ));
         }
         Text::from(lines)
@@ -491,7 +501,7 @@ impl<'a> App<'a> {
             return frame.render_widget(
                 Paragraph::new(Line::styled(
                     "Tokens per Day — nothing recorded in this window",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().text_subtle),
                 )),
                 area,
             );
@@ -571,13 +581,13 @@ impl<'a> App<'a> {
             Chart::new(datasets)
                 .x_axis(
                     Axis::default()
-                        .style(Style::default().fg(Color::DarkGray))
+                        .style(Style::default().fg(theme().text_subtle))
                         .bounds([0.0, span])
                         .labels(horizontal),
                 )
                 .y_axis(
                     Axis::default()
-                        .style(Style::default().fg(Color::DarkGray))
+                        .style(Style::default().fg(theme().text_subtle))
                         .bounds([0.0, ceiling])
                         .labels(vertical),
                 )
@@ -590,7 +600,10 @@ impl<'a> App<'a> {
         let mut spans = Vec::new();
         for (rank, model) in models.iter().take(LINES).enumerate() {
             if rank > 0 {
-                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(
+                    " · ",
+                    Style::default().fg(theme().text_subtle),
+                ));
             }
             spans.push(Span::styled("● ", Style::default().fg(model_color(rank))));
             spans.push(Span::raw(compact_title(&model.model, 16)));
@@ -642,15 +655,8 @@ pub(super) const MODEL_ROWS: usize = 2;
 /// A stable colour per model, by rank. Ranked rather than hashed so the busiest
 /// model is always the same colour as the top of the legend.
 pub(super) fn model_color(rank: usize) -> Color {
-    const WHEEL: [Color; 6] = [
-        Color::Rgb(138, 138, 245),
-        Color::Rgb(90, 190, 120),
-        Color::Rgb(220, 170, 60),
-        Color::Rgb(200, 96, 70),
-        Color::Rgb(120, 180, 220),
-        Color::Rgb(190, 130, 200),
-    ];
-    WHEEL[rank % WHEEL.len()]
+    let wheel = theme().wheel;
+    wheel[rank % wheel.len()]
 }
 
 #[cfg(test)]

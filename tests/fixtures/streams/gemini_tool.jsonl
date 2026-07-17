@@ -1,7 +1,0 @@
-{"type":"init","timestamp":"2026-07-14T00:55:29.275Z","session_id":"7d279839-13d8-4bf0-b081-564a0d50c274","model":"gemini-2.5-pro"}
-{"type":"message","timestamp":"2026-07-14T00:55:29.276Z","role":"user","content":"List the function names defined in src/router.py. Be brief."}
-{"type":"tool_use","timestamp":"2026-07-14T00:55:31.604Z","tool_name":"search_file_content","tool_id":"search_file_content-1783990531604-901355ed9725d","parameters":{"pattern":"def\\s+([a-zA-Z_][a-zA-Z0-9_]*)","include":"src/router.py"}}
-{"type":"tool_result","timestamp":"2026-07-14T00:55:31.654Z","tool_id":"search_file_content-1783990531604-901355ed9725d","status":"success","output":"Found 2 matches"}
-{"type":"message","timestamp":"2026-07-14T00:55:32.719Z","role":"assistant","content":"- pick_provider\n","delta":true}
-{"type":"message","timestamp":"2026-07-14T00:55:32.761Z","role":"assistant","content":"- classify","delta":true}
-{"type":"result","timestamp":"2026-07-14T00:55:32.773Z","status":"success","stats":{"total_tokens":9811,"input_tokens":9732,"output_tokens":42,"duration_ms":3498,"tool_calls":1}}

@@ -11,11 +11,29 @@ pub(super) fn format_elapsed(duration: Duration) -> String {
     }
 }
 
+/// When something happened, as short as it can be and still be unambiguous.
+///
+/// The time alone for today, the date as well for anything older. This is the
+/// whole reason timestamps are worth showing: the case they are for is coming
+/// back to a conversation hours or days later, and a transcript from last week
+/// whose every message reads `14:32` answers the question wrongly rather than
+/// not at all.
+///
+/// In the user's own timezone. The store keeps UTC, which is right for a record
+/// and useless to read.
+pub(super) fn format_moment(at: DateTime<Utc>) -> String {
+    let local = at.with_timezone(&chrono::Local);
+    if local.date_naive() == chrono::Local::now().date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%-d %b %H:%M").to_string()
+    }
+}
+
 pub(super) fn provider_title(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "Claude",
         ProviderId::Codex => "Codex",
-        ProviderId::Gemini => "Gemini",
         ProviderId::Mistral => "Vibe",
     }
 }
@@ -33,12 +51,7 @@ pub(super) fn compact_title(value: &str, maximum: usize) -> String {
 }
 
 pub(super) fn provider_color(provider: ProviderId) -> Color {
-    match provider {
-        ProviderId::Claude => Color::Magenta,
-        ProviderId::Codex => Color::Green,
-        ProviderId::Gemini => Color::Blue,
-        ProviderId::Mistral => Color::Yellow,
-    }
+    theme().provider(provider)
 }
 
 /// The visual height a wrapped paragraph will occupy, measured with the same

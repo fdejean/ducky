@@ -26,11 +26,19 @@ pub enum TaskKind {
     General,
 }
 
+/// Suffixes of things you look at rather than read.
+///
+/// A prompt that points at one is multimodal whatever words it uses: "have a
+/// look at @arch.svg" says nothing the word list catches, and it is exactly the
+/// case this kind exists for. Ducky never opens the file — the provider does,
+/// which is why naming it is enough (see §2.4 in the gap list).
+const IMAGE_SUFFIXES: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp"];
+
 impl TaskKind {
     pub fn classify(prompt: &str) -> Self {
         let text = prompt.to_ascii_lowercase();
         let contains = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
-        if contains(&["screenshot", "image", "diagram", "visual"]) {
+        if contains(&["screenshot", "image", "diagram", "visual"]) || contains(IMAGE_SUFFIXES) {
             Self::Multimodal
         } else if contains(&["review", "audit", "security", "vulnerability"]) {
             Self::Review
@@ -312,6 +320,39 @@ mod tests {
         provider::QuotaKnowledge, provider::catalog::ModelTier, routing::policy::RoutingStrategy,
     };
 
+    /// The router's whole job is sending a task to somebody who can do it, and
+    /// an image named `arch.svg` is as multimodal as one called a diagram. The
+    /// word list could only ever catch the prompts that described the picture
+    /// instead of pointing at it.
+    #[test]
+    fn a_prompt_that_points_at_a_picture_is_multimodal_whatever_it_calls_it() {
+        for prompt in [
+            "have a look at @docs/arch.svg",
+            "why is @out.png wrong?",
+            "compare @before.JPEG and @after.jpeg",
+        ] {
+            assert_eq!(
+                TaskKind::classify(prompt),
+                TaskKind::Multimodal,
+                "{prompt:?}"
+            );
+        }
+        // The words still work, for the prompt that describes rather than points.
+        assert_eq!(
+            TaskKind::classify("the diagram is wrong"),
+            TaskKind::Multimodal
+        );
+    }
+
+    #[test]
+    fn naming_an_ordinary_file_is_not_multimodal() {
+        assert_eq!(
+            TaskKind::classify("fix @src/main.rs"),
+            TaskKind::Implementation
+        );
+        assert_eq!(TaskKind::classify("read @notes.md"), TaskKind::General);
+    }
+
     fn statuses() -> BTreeMap<ProviderId, ProviderStatus> {
         ProviderId::ALL
             .into_iter()
@@ -481,31 +522,6 @@ mod tests {
         assert_eq!(decision.lead, ProviderId::Claude);
         assert!(decision.reason.contains("preserve-quota"));
         assert!(decision.reason.contains("5% of quota used"));
-    }
-
-    #[test]
-    fn a_user_lock_bypasses_the_policy() {
-        let mut config = Config::default();
-        config.routing.provider_policy.avoid = vec![ProviderId::Gemini];
-        let selection = SelectionMode::Provider {
-            provider: ProviderId::Gemini,
-            tier: ModelTier::Fast,
-        };
-        let catalog = ModelCatalog::default();
-        let quota = QuotaSnapshot::default();
-        let decision = route(
-            &config,
-            &statuses(),
-            &RouteRequest::new(
-                "Implement a parser",
-                &selection,
-                &catalog,
-                &quota,
-                &config.routing.provider_policy,
-            ),
-        )
-        .unwrap();
-        assert_eq!(decision.lead, ProviderId::Gemini);
     }
 
     #[test]

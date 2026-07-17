@@ -10,6 +10,40 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// One file an agent changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEdit {
+    /// As the provider reported it — usually absolute, occasionally relative to
+    /// the working directory. Not resolved here: which one it is is a fact about
+    /// the provider, and the reader needs the path it was given.
+    pub file: String,
+    pub change: FileChange,
+}
+
+/// What a provider said it did to a file.
+///
+/// Kept in the shape the provider reported rather than flattened to one
+/// representation, because they are not equally informative and pretending
+/// otherwise would mean inventing lines nobody wrote. A [`FileChange::Patch`]
+/// knows where it landed; a [`FileChange::Replacement`] does not, and a viewer
+/// has to say so rather than guess at line numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChange {
+    /// A unified diff. Codex hands one over already made.
+    Patch(String),
+    /// A fragment, before and after — Claude's `Edit`, and all it reports. There
+    /// are no line numbers here and no surrounding context: where in the file
+    /// this landed is not something the provider said.
+    Replacement {
+        before: String,
+        after: String,
+    },
+    /// The whole file, written at once.
+    Written(String),
+    Deleted,
+}
+
 /// Which agent inside one provider run an event belongs to.
 ///
 /// A sub-agent is spawned by a tool call, so the call identifiers leading to an
@@ -114,6 +148,14 @@ pub enum RunEvent {
     AgentFinished {
         path: AgentPath,
     },
+    /// An agent changed a file.
+    ///
+    /// Separate from the tool call that did it: one call may touch several
+    /// files, and what a reader wants is the files.
+    FileEdited {
+        path: AgentPath,
+        edit: FileEdit,
+    },
     /// Tokens attributed to one agent. Emitted as the provider reports them.
     Usage {
         path: AgentPath,
@@ -139,6 +181,7 @@ impl RunEvent {
             | Self::ToolFinished { path, .. }
             | Self::InteractionRequested { path, .. }
             | Self::AgentFinished { path }
+            | Self::FileEdited { path, .. }
             | Self::Usage { path, .. } => Some(path),
             Self::Started { .. } | Self::Finished { .. } | Self::Note(_) => None,
         }

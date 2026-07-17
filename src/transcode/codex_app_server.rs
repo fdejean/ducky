@@ -19,7 +19,7 @@
 
 use super::Transcoder;
 use crate::{
-    agent::event::{AgentPath, RunEvent, ToolOutcome},
+    agent::event::{AgentPath, FileChange, FileEdit, RunEvent, ToolOutcome},
     usage::UsageSample,
 };
 use serde_json::Value;
@@ -169,6 +169,13 @@ impl AppServer {
                         summary,
                     });
                 }
+                // Only on completion: a `fileChange` announced at `item/started`
+                // has not happened yet, and reporting an edit before it lands
+                // would show the user a change that may still be declined.
+                out.extend(edits(item).into_iter().map(|edit| RunEvent::FileEdited {
+                    path: root.clone(),
+                    edit,
+                }));
                 out.push(RunEvent::ToolFinished {
                     path: root,
                     call,
@@ -245,6 +252,36 @@ fn joined(value: Option<&Value>) -> Option<String> {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
     (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// The files a `fileChange` item changed.
+///
+/// Codex is the one provider that hands over a real unified diff, so this is the
+/// only place Ducky gets a change it does not have to reconstruct. A change
+/// without a diff is still reported — the file was touched, and saying so with
+/// nothing to show beats not saying it.
+fn edits(item: &Value) -> Vec<FileEdit> {
+    if item.get("type").and_then(Value::as_str) != Some("fileChange") {
+        return Vec::new();
+    }
+    let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .filter_map(|change| {
+            let file = text(change.get("path"))?;
+            let kind = change.get("kind").and_then(Value::as_str);
+            let diff = text(change.get("diff"));
+            let change = match (kind, diff) {
+                (Some("delete"), _) => FileChange::Deleted,
+                (_, Some(diff)) => FileChange::Patch(diff),
+                // Touched, with nothing to show for it.
+                (_, None) => FileChange::Patch(String::new()),
+            };
+            Some(FileEdit { file, change })
+        })
+        .collect()
 }
 
 fn paths(changes: Option<&Value>) -> Option<String> {
@@ -462,6 +499,57 @@ mod tests {
         assert_eq!(tools(&out)[0].2, Some(ToolOutcome::Failed));
     }
 
+    fn edits_of(out: &[RunEvent]) -> Vec<&FileEdit> {
+        out.iter()
+            .filter_map(|event| match event {
+                RunEvent::FileEdited { edit, .. } => Some(edit),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Codex is the only provider that hands over a real unified diff, so this
+    /// is the one place a change arrives complete rather than reconstructed.
+    #[test]
+    fn a_file_change_carries_the_diff_codex_made() {
+        let out = events(&[item(
+            "item/completed",
+            json!({"id": "f1", "type": "fileChange", "status": "completed",
+                   "changes": [{"path": "src/main.rs", "kind": "update",
+                                "diff": "@@ -1 +1 @@\n-old\n+new"}]}),
+        )]);
+        let edits = edits_of(&out);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].file, "src/main.rs");
+        assert_eq!(
+            edits[0].change,
+            FileChange::Patch("@@ -1 +1 @@\n-old\n+new".into())
+        );
+    }
+
+    #[test]
+    fn a_deleted_file_is_a_deletion_rather_than_an_empty_patch() {
+        let out = events(&[item(
+            "item/completed",
+            json!({"id": "f1", "type": "fileChange", "status": "completed",
+                   "changes": [{"path": "src/gone.rs", "kind": "delete"}]}),
+        )]);
+        assert_eq!(edits_of(&out)[0].change, FileChange::Deleted);
+    }
+
+    /// An edit announced before it runs has not happened, and Codex asks about
+    /// some of them. Showing the change at that point would show the user a diff
+    /// they may be about to decline.
+    #[test]
+    fn an_edit_is_reported_when_it_lands_rather_than_when_it_is_announced() {
+        let out = events(&[item(
+            "item/started",
+            json!({"id": "f1", "type": "fileChange",
+                   "changes": [{"path": "src/main.rs", "kind": "update", "diff": "@@"}]}),
+        )]);
+        assert!(edits_of(&out).is_empty(), "started is not landed");
+    }
+
     #[test]
     fn a_file_change_names_the_files_it_touched() {
         let out = events(&[item(
@@ -470,6 +558,7 @@ mod tests {
                    "changes": [{"path": "src/main.rs", "kind": "update", "diff": "@@"},
                                {"path": "src/lib.rs", "kind": "add", "diff": "@@"}]}),
         )]);
+        assert_eq!(edits_of(&out).len(), 2, "one edit per file, not per call");
         assert_eq!(
             tools(&out)[0],
             (
