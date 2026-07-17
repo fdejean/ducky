@@ -45,6 +45,22 @@ pub struct UsageSummary {
 /// the one that was asked for and is never in the usage numbers themselves. It
 /// is passed in because only the caller, holding the finished run, knows it.
 pub fn capture(output: &AgentOutput, model: Option<&str>) -> Result<UsageSample> {
+    let sample = sample(output);
+    record(output.provider, model, &sample)?;
+    Ok(sample)
+}
+
+/// What a finished run says it spent.
+///
+/// Split from [`capture`] so it can be read without writing: `capture` records
+/// to the ledger in the user's data directory, so a test of the *numbers* that
+/// went through it would spend its time inserting rows into whatever database
+/// the machine running it happens to own.
+///
+/// Every counter takes the `max` rather than a sum, because these keys are
+/// searched for recursively and a provider restates its running totals as the
+/// turn goes: adding them up counts the same tokens once per event.
+fn sample(output: &AgentOutput) -> UsageSample {
     let mut sample = UsageSample::default();
     for event in &output.events {
         let AgentEvent::Json(value) = event else {
@@ -90,8 +106,7 @@ pub fn capture(output: &AgentOutput, model: Option<&str>) -> Result<UsageSample>
                 .map(str::to_owned);
         }
     }
-    record(output.provider, model, &sample)?;
-    Ok(sample)
+    sample
 }
 
 pub fn summaries() -> Result<Vec<UsageSummary>> {
@@ -276,11 +291,106 @@ fn find_numbers(value: &Value, keys: &[&str]) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
     #[test]
     fn parses_claude_usage_shape() {
         let value = serde_json::json!({"usage":{"input_tokens":12,"output_tokens":34,"cache_read_input_tokens":500},"total_cost_usd":0.02,"rate_limit_info":{"resetsAt":1783912800}});
         assert_eq!(find_u64(&value, &["input_tokens"]), 12);
         assert_eq!(find_i64(&value, &["resetsAt"]), Some(1783912800));
         assert_eq!(find_f64(&value, &["total_cost_usd"]), 0.02);
+    }
+
+    fn run(events: Vec<Value>) -> AgentOutput {
+        AgentOutput {
+            provider: ProviderId::Claude,
+            events: events.into_iter().map(AgentEvent::Json).collect(),
+            success: true,
+            exit_code: Some(0),
+        }
+    }
+
+    /// A provider restates its running totals as a turn goes, so the same tokens
+    /// arrive several times. Summing them bills the user once per event: the
+    /// final `input_tokens` here is 100, and a sum would call it 180.
+    #[test]
+    fn a_running_total_restated_is_not_spent_twice() {
+        let sample = sample(&run(vec![
+            json!({"usage": {"input_tokens": 30, "output_tokens": 5}}),
+            json!({"usage": {"input_tokens": 50, "output_tokens": 20}}),
+            json!({"usage": {"input_tokens": 100, "output_tokens": 60}}),
+        ]));
+        assert_eq!(sample.input_tokens, 100);
+        assert_eq!(sample.output_tokens, 60);
+    }
+
+    /// The counters are searched for recursively by bare key name, so a total
+    /// nested anywhere still counts — this is what lets one reader serve every
+    /// provider's spelling, and it is also why `max` and not `+`.
+    #[test]
+    fn a_total_is_found_wherever_the_provider_nests_it() {
+        let sample = sample(&run(vec![json!({
+            "type": "result",
+            "modelUsage": {"claude-opus-4-8": {"inputTokens": 7, "outputTokens": 3}},
+            "total_cost_usd": 0.25
+        })]));
+        assert_eq!(sample.input_tokens, 7);
+        assert_eq!(sample.output_tokens, 3);
+        assert!((sample.cost_usd - 0.25).abs() < f64::EPSILON);
+    }
+
+    /// A run that says nothing about tokens spent nothing it is willing to
+    /// report. Zero is the honest answer *here* — unlike a quota percentage,
+    /// this is Ducky's own observation, and "it did not say" and "there was
+    /// none" are the same thing for a counter that only ever grows.
+    #[test]
+    fn a_silent_run_reports_nothing_spent() {
+        let sample = sample(&run(vec![json!({"type": "system", "subtype": "init"})]));
+        assert_eq!(sample, UsageSample::default());
+        assert_eq!(sample.limit_status, None);
+        assert_eq!(sample.reset_at, None);
+    }
+
+    /// `limit_status` is only ever read off a `rate_limit_event`. A status word
+    /// on any other event is somebody else's field with the same name.
+    #[test]
+    fn a_limit_status_is_only_believed_from_a_rate_limit_event() {
+        let unrelated = sample(&run(vec![
+            json!({"type": "tool_result", "status": "rejected"}),
+        ]));
+        assert_eq!(
+            unrelated.limit_status, None,
+            "a tool's own status was read as the account's limit status"
+        );
+
+        let reported = sample(&run(vec![json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed", "resetsAt": 1_783_912_800_i64}
+        })]));
+        assert_eq!(reported.limit_status.as_deref(), Some("allowed"));
+        assert_eq!(reported.reset_at, Some(1_783_912_800));
+    }
+
+    /// SQLite has no unsigned integer, so a corrupt or half-written row comes
+    /// back negative. The cast this replaces would have drawn it as roughly
+    /// eighteen quintillion tokens on the usage panel.
+    #[test]
+    fn a_negative_row_is_clamped_rather_than_wrapped() {
+        assert_eq!(counter(-1), 0);
+        assert_eq!(counter(i64::MIN), 0);
+        assert_eq!(counter(0), 0);
+        assert_eq!(counter(i64::MAX), i64::MAX as u64);
+    }
+
+    /// The panel is a fixed-width column, so a count is abbreviated once it
+    /// stops fitting. The boundaries are exact: 999 is itself, 1000 is `1.0k`.
+    #[test]
+    fn a_count_is_abbreviated_only_once_it_needs_to_be() {
+        assert_eq!(compact(0), "0");
+        assert_eq!(compact(999), "999");
+        assert_eq!(compact(1_000), "1.0k");
+        assert_eq!(compact(999_999), "1000.0k");
+        assert_eq!(compact(1_000_000), "1.0m");
+        assert_eq!(compact(2_500_000), "2.5m");
     }
 }

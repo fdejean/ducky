@@ -523,6 +523,145 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{store::Store, usage::quota::QuotaSource};
+
+    /// A temporary store: a test must neither read nor write the user's own
+    /// history. Mirrors `stats.rs`'s `render`.
+    fn fixture() -> (tempfile::TempDir, Orchestrator) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open_at(temp.path().join("test.db")).unwrap();
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        (temp, orchestrator)
+    }
+
+    fn window(used_percent: Option<f64>) -> QuotaWindow {
+        QuotaWindow {
+            label: "current week".into(),
+            used_percent,
+            window_minutes: None,
+            resets_at: None,
+            source: QuotaSource::ProviderReported,
+        }
+    }
+
+    fn reporting(windows: Vec<QuotaWindow>) -> ProviderMetadata {
+        ProviderMetadata {
+            model: None,
+            quota_windows: windows,
+        }
+    }
+
+    /// A page's text as the plain lines it would put on screen.
+    fn plain(text: &Text<'static>) -> String {
+        text.lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The count behind "n/3 providers reporting". `AGENTS.md` allows a global
+    /// summary to say *how many* providers have known data, precisely because it
+    /// forbids averaging their incompatible windows into one percentage — so
+    /// this number is the only honest global figure on the panel, and it means
+    /// nothing if a provider that declined to answer is counted as having.
+    #[test]
+    fn a_provider_that_will_not_say_is_not_counted_as_reporting() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        app.quota = [
+            (ProviderId::Claude, reporting(vec![window(Some(40.0))])),
+            // Refreshed, present, and saying nothing about how much is left.
+            (ProviderId::Codex, reporting(vec![window(None)])),
+            // Answered, with no windows at all.
+            (ProviderId::Mistral, ProviderMetadata::default()),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            app.providers_reporting_quota(),
+            1,
+            "a window with no percentage was counted as a provider reporting quota"
+        );
+    }
+
+    /// One window with a number is enough — a provider that reports its weekly
+    /// limit but not its five-hour one is still reporting.
+    #[test]
+    fn a_provider_reporting_any_window_is_counted_once() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        app.quota = [(
+            ProviderId::Claude,
+            reporting(vec![window(None), window(Some(12.0)), window(None)]),
+        )]
+        .into_iter()
+        .collect();
+
+        assert_eq!(app.providers_reporting_quota(), 1);
+    }
+
+    /// `/usage` is what Ducky watched itself do from this machine. It is not
+    /// subscription quota and `AGENTS.md` forbids labelling it as such — the two
+    /// are a tab apart in the same panel, which is exactly why the page has to
+    /// say which one it is.
+    #[test]
+    fn the_usage_page_says_it_is_not_subscription_quota() {
+        let (_temp, orchestrator) = fixture();
+        let app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        let text = plain(&app.usage_text(80));
+
+        assert!(
+            text.contains("This is not subscription quota."),
+            "the observed-usage page did not disclaim subscription quota:\n{text}"
+        );
+        assert!(
+            text.contains("Observed locally"),
+            "the observed-usage page did not say what it is:\n{text}"
+        );
+    }
+
+    /// Ducky has not asked anyone anything yet, and must not imply it has. "not
+    /// refreshed yet" and "0% used" are different claims.
+    #[test]
+    fn a_panel_that_has_not_refreshed_says_so_rather_than_reporting_zero() {
+        let (_temp, orchestrator) = fixture();
+        let app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+
+        assert_eq!(app.freshness(), "not refreshed yet");
+        let text = plain(&app.providers_text(80));
+        assert!(
+            text.contains("0/3 providers report live quota"),
+            "an unrefreshed panel did not say nobody had reported:\n{text}"
+        );
+    }
+
+    /// A directory git does not track is the question `/trust` exists to ask.
+    /// The page states the consequence each provider actually has rather than
+    /// flattening them into one warning, and every unanswered case names the
+    /// command that answers it.
+    #[test]
+    fn an_untracked_directory_is_reported_with_the_command_that_answers_it() {
+        let (_temp, orchestrator) = fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let app = App::new(&orchestrator, temp.path().to_path_buf());
+        let text = plain(&app.status_text());
+
+        assert!(
+            text.contains("Version control") && text.contains("none"),
+            "an untracked directory was not reported:\n{text}"
+        );
+        assert!(
+            text.contains("/trust"),
+            "the user was told there is no git, but not what to do about it:\n{text}"
+        );
+    }
 
     /// Every page lines a label up against its value. A label that runs into its
     /// value makes the column unreadable, and the longest one is the test.

@@ -61,6 +61,20 @@ async fn claude() -> Result<ProviderMetadata> {
         &["anthropic-beta: oauth-2025-04-20"],
     )
     .await?;
+    Ok(ProviderMetadata {
+        model: None,
+        quota_windows: claude_windows(&value),
+    })
+}
+
+/// The account windows in Claude's OAuth usage response.
+///
+/// Split from [`claude`] so the shape can be tested without a token or a
+/// network: everything above is I/O, and this is the whole of the decision. It
+/// is also where "missing data is `unknown`, never `0%`" is settled for the
+/// gauge — a window Claude declines to quantify is dropped here rather than
+/// reported as zero, and the only way to prove that is to hand it one.
+fn claude_windows(value: &Value) -> Vec<QuotaWindow> {
     let mut windows = Vec::new();
     for (key, label) in [
         ("five_hour", "current session"),
@@ -82,10 +96,7 @@ async fn claude() -> Result<ProviderMetadata> {
             source: QuotaSource::ProviderReported,
         });
     }
-    Ok(ProviderMetadata {
-        model: None,
-        quota_windows: windows,
-    })
+    windows
 }
 
 async fn codex(command: Option<String>) -> Result<ProviderMetadata> {
@@ -149,6 +160,16 @@ async fn mistral() -> Result<ProviderMetadata> {
         .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
         .context("Vibe has no saved sessions")?;
     let meta = read_json(latest.path().join("meta.json"))?;
+    mistral_metadata(&meta)
+}
+
+/// What one Vibe session's `meta.json` says about its context.
+///
+/// Split from [`mistral`] for the same reason as [`claude_windows`]: finding the
+/// newest session directory is I/O, and reading it is a decision. This one is a
+/// *session-context* metric and not an account quota — see `AGENTS.md` — so the
+/// only thing it may ever produce is the one window below.
+fn mistral_metadata(meta: &Value) -> Result<ProviderMetadata> {
     let used = meta
         .pointer("/stats/context_tokens")
         .and_then(Value::as_f64)
@@ -281,5 +302,155 @@ mod tests {
         );
         assert_eq!(valid_percent(101.0), Some(100.0));
         assert_eq!(valid_percent(f64::NAN), None);
+    }
+
+    /// The shape Claude's OAuth usage surface actually returns, with every
+    /// window populated.
+    fn claude_usage() -> Value {
+        json!({
+            "five_hour": {"utilization": 42.0, "resets_at": "2026-07-14T00:06:59Z"},
+            "seven_day": {"utilization": 7.5, "resets_at": "2026-07-20T00:00:00Z"},
+            "seven_day_opus": {"utilization": 0.0, "resets_at": "2026-07-20T00:00:00Z"},
+            "seven_day_sonnet": {"utilization": 99.0, "resets_at": "2026-07-20T00:00:00Z"}
+        })
+    }
+
+    #[test]
+    fn claude_reports_every_window_it_is_given() {
+        let windows = claude_windows(&claude_usage());
+        let labels: Vec<&str> = windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "current session",
+                "current week",
+                "weekly Opus",
+                "weekly Sonnet"
+            ]
+        );
+        assert_eq!(windows[0].used_percent, Some(42.0));
+        assert_eq!(windows[0].resets_at, Some(1_783_987_619));
+        assert!(
+            windows
+                .iter()
+                .all(|w| w.source == QuotaSource::ProviderReported)
+        );
+    }
+
+    /// The rule, at the layer where it reaches the gauge. `usage::quota` proves
+    /// it for a window parsed out of a *run*; this is the live account probe,
+    /// which is the other way a percentage gets on screen — and the two derive it
+    /// independently, so covering one says nothing about the other.
+    ///
+    /// A window Claude declines to quantify must vanish, not arrive as zero: an
+    /// absent `utilization` means "not saying", and `0%` means "you have used
+    /// nothing", which is the most reassuring possible way to be wrong.
+    #[test]
+    fn a_window_claude_will_not_quantify_is_dropped_rather_than_called_zero() {
+        let windows = claude_windows(&json!({
+            // Present, but says nothing about how much is used.
+            "five_hour": {"resets_at": "2026-07-14T00:06:59Z"},
+            "seven_day": {"utilization": null},
+            "seven_day_opus": null,
+            "seven_day_sonnet": {"utilization": 12.0}
+        }));
+        assert_eq!(
+            windows.len(),
+            1,
+            "only the window that reported a number may appear: {windows:?}"
+        );
+        assert_eq!(windows[0].label, "weekly Sonnet");
+        assert_eq!(windows[0].used_percent, Some(12.0));
+    }
+
+    /// A reset time is not evidence of remaining percentage. The window above
+    /// carries one and is still dropped; this pins that it is the number, and
+    /// only the number, that earns a place on the gauge.
+    #[test]
+    fn an_empty_response_reports_nothing_rather_than_a_full_quota() {
+        assert!(claude_windows(&json!({})).is_empty());
+        assert!(claude_windows(&Value::Null).is_empty());
+        assert!(
+            claude_windows(&json!({"five_hour": {"resets_at": "2026-07-14T00:06:59Z"}})).is_empty(),
+            "a reset time alone said how much was left"
+        );
+    }
+
+    /// Claude has reported a utilization above 100 during a rollout. It is
+    /// clamped rather than dropped — "over the limit" is still a number, and the
+    /// gauge can draw it — but it must never leave the range the bar assumes.
+    #[test]
+    fn a_percentage_outside_the_gauge_is_clamped_not_dropped() {
+        let windows = claude_windows(&json!({"five_hour": {"utilization": 137.0}}));
+        assert_eq!(windows[0].used_percent, Some(100.0));
+
+        let broken = claude_windows(&json!({"five_hour": {"utilization": "lots"}}));
+        assert!(
+            broken.is_empty(),
+            "a utilization that is not a number is not a utilization"
+        );
+    }
+
+    fn vibe_meta(config: Value) -> Value {
+        json!({"stats": {"context_tokens": 40_000.0}, "config": config})
+    }
+
+    /// Vibe names its active model by `alias` as often as by `name`, and the
+    /// limit lives on whichever entry matches. Missing either lookup silently
+    /// falls back to the global threshold, which is a different number.
+    #[test]
+    fn vibe_finds_the_context_limit_by_either_name_or_alias() {
+        for key in ["name", "alias"] {
+            let meta = vibe_meta(json!({
+                "active_model": "devstral",
+                "models": [
+                    {"name": "other", "alias": "other", "auto_compact_threshold": 1.0},
+                    {key: "devstral", "auto_compact_threshold": 80_000.0}
+                ],
+                "auto_compact_threshold": 999.0
+            }));
+            let metadata = mistral_metadata(&meta).expect("a model with a limit");
+            assert_eq!(
+                metadata.quota_windows[0].used_percent,
+                Some(50.0),
+                "the limit was not found by {key}, so the global fallback was used instead"
+            );
+            assert_eq!(metadata.model.as_deref(), Some("devstral"));
+        }
+    }
+
+    #[test]
+    fn vibe_falls_back_to_the_global_context_limit() {
+        let meta = vibe_meta(json!({"auto_compact_threshold": 160_000.0}));
+        let metadata = mistral_metadata(&meta).expect("a global limit is enough");
+        assert_eq!(metadata.quota_windows[0].used_percent, Some(25.0));
+        assert_eq!(metadata.quota_windows[0].label, "session context");
+        assert_eq!(
+            metadata.quota_windows[0].resets_at, None,
+            "a context window does not reset on a clock"
+        );
+    }
+
+    /// A zero limit is the divide-by-zero: `used / 0.0` is `inf`, which
+    /// `valid_percent` would reject — but only after the division. Rejecting the
+    /// limit first means the probe reports *nothing*, which is honest, rather
+    /// than a window whose percentage is unknown for a reason nobody can name.
+    #[test]
+    fn vibe_reports_nothing_rather_than_dividing_by_a_zero_limit() {
+        for limit in [json!(0.0), json!(-1.0)] {
+            let meta = vibe_meta(json!({"auto_compact_threshold": limit}));
+            assert!(
+                mistral_metadata(&meta).is_err(),
+                "a limit of {limit} produced a context percentage"
+            );
+        }
+        assert!(
+            mistral_metadata(&vibe_meta(json!({}))).is_err(),
+            "no limit at all produced a context percentage"
+        );
+        assert!(
+            mistral_metadata(&json!({"config": {"auto_compact_threshold": 1000.0}})).is_err(),
+            "no usage at all produced a context percentage"
+        );
     }
 }
