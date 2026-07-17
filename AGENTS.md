@@ -29,6 +29,21 @@ rejected, with the reason, so they are not proposed again.
 
 Tests must not invoke external models, consume subscription quota, require provider authentication, or depend on network access. Use fixtures and synthetic JSON events for provider parsing tests.
 
+They must also not touch the machine running them. Every file Ducky owns has a seam,
+and a test that skips one is reading or writing the developer's own: `Store::open_at`
+(the ledger), `Orchestrator::with_store` (which starts with an **in-memory**
+`TrustStore` — only `Orchestrator::new` loads `trust.toml`), `TrustStore::at`,
+`HistoryIndex::new` and `ClaudeHistory::new` (the provider chat stores), and
+`usage::open_at`. `usage::sample`, `native::claude_windows` and
+`native::mistral_metadata` are pure and need no seam at all — prefer those.
+
+`Orchestrator::with_adapters` supplies the providers. It is the seam that makes the
+turn itself testable — routing, failover, and the reviewer — without an executable on
+disk, and `orchestrator.rs`'s `FakeProvider` is the stand-in to copy. Note the split
+in what proves what: the shell scripts in `tests/failover_integration.rs` are there
+because *that* file is proving Ducky drives a real child process; a unit test about
+which provider Ducky picks gains nothing from a subprocess but a way to fail.
+
 For a manual UI smoke test:
 
 ```sh

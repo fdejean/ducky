@@ -248,11 +248,16 @@ pub struct RunResult {
 
 impl Orchestrator {
     pub fn new(config: Config, assume_yes: bool) -> Result<Self> {
-        Ok(Self::with_store(config, assume_yes, Store::open()?))
+        Ok(Self::with_store(config, assume_yes, Store::open()?).with_trust(TrustStore::load()))
     }
 
     /// An orchestrator writing to a store of the caller's choosing. Tests use it
     /// to keep their turns out of the user's own ledger.
+    ///
+    /// The trust store it starts with is **in memory**, for the same reason: the
+    /// ledger is not the only file an orchestrator writes to, and a seam that
+    /// isolates one of the two is a seam that reads like it isolated both.
+    /// [`Orchestrator::new`] asks for the user's remembered answers explicitly.
     pub fn with_store(config: Config, assume_yes: bool, store: Store) -> Self {
         let adapters = config
             .providers
@@ -271,8 +276,27 @@ impl Orchestrator {
             store,
             catalog: ModelCatalog::default(),
             routing: Mutex::new(RoutingState::default()),
-            trust: Mutex::new(TrustStore::load()),
+            trust: Mutex::new(TrustStore::default()),
         }
+    }
+
+    /// The remembered trust answers this orchestrator honours and adds to.
+    #[must_use]
+    pub fn with_trust(mut self, trust: TrustStore) -> Self {
+        self.trust = Mutex::new(trust);
+        self
+    }
+
+    /// The providers this orchestrator runs a turn on.
+    ///
+    /// Every adapter is a [`CommandAdapter`] in production — a real CLI, as a
+    /// subprocess — which is why the paths that pick *between* providers went so
+    /// long without tests: reaching them meant putting an executable on disk.
+    /// A test supplies its own [`AgentAdapter`] here instead.
+    #[must_use]
+    pub fn with_adapters(mut self, adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>) -> Self {
+        self.adapters = adapters;
+        self
     }
 
     /// The user's answer for `cwd`, if they have given one.
@@ -1004,6 +1028,76 @@ mod tests {
         )
     }
 
+    /// A provider that answers without being installed, spawned, or paid for.
+    ///
+    /// `tests/failover_integration.rs` fakes a provider the other way — a shell
+    /// script on disk — because it is proving that Ducky drives a real child
+    /// process correctly. That is the right tool there and the wrong one here:
+    /// these tests are about which provider Ducky *chooses* and what it says
+    /// when it cannot choose, and a subprocess would only add a way to fail.
+    struct FakeProvider {
+        id: ProviderId,
+        answer: String,
+        /// Every prompt this provider was handed, in order. What a reviewer is
+        /// asked is part of the contract — it must be told not to touch
+        /// anything — and it is invisible from the outside otherwise.
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeProvider {
+        fn new(id: ProviderId, answer: &str) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answer: answer.to_owned(),
+                seen: Arc::new(Mutex::new(Vec::new())),
+            })
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentAdapter for FakeProvider {
+        fn id(&self) -> ProviderId {
+            self.id
+        }
+
+        async fn status(&self) -> ProviderStatus {
+            ProviderStatus {
+                id: self.id,
+                enabled: true,
+                installed: true,
+                version: Some("1.0.0".into()),
+                quota: QuotaKnowledge::Unknown,
+                cooldown_until: None,
+                last_error: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            request: RunRequest<'_>,
+            _events: Option<EventSink>,
+        ) -> Result<AgentOutput> {
+            self.seen.lock().unwrap().push(request.prompt.to_owned());
+            Ok(AgentOutput {
+                provider: self.id,
+                events: vec![AgentEvent::Text(self.answer.clone())],
+                success: true,
+                exit_code: Some(0),
+            })
+        }
+    }
+
+    fn adapters(providers: Vec<Arc<FakeProvider>>) -> BTreeMap<ProviderId, Arc<dyn AgentAdapter>> {
+        providers
+            .into_iter()
+            .map(|provider| (provider.id(), provider as Arc<dyn AgentAdapter>))
+            .collect()
+    }
+
     fn statuses() -> BTreeMap<ProviderId, ProviderStatus> {
         ProviderId::ALL
             .into_iter()
@@ -1033,6 +1127,114 @@ mod tests {
         });
         conversation.record(Turn::new("fix the parser".into(), vec![run]));
         conversation
+    }
+
+    /// A conversation in a git-tracked directory, which is the ordinary case:
+    /// no provider raises a trust question about one, so these tests are about
+    /// routing rather than about trust.
+    fn tracked() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join(".git")).unwrap();
+        let cwd = temp.path().to_path_buf();
+        (temp, cwd)
+    }
+
+    /// A reviewer is an enhancement, and one that cannot run here is dropped
+    /// rather than failing a primary run that is otherwise fine. The rule is
+    /// worth a test because the *failure* is invisible: the turn succeeds either
+    /// way, and the only difference is whether the user was told the review they
+    /// asked for did not happen.
+    #[tokio::test]
+    async fn a_turn_whose_reviewer_cannot_run_here_still_answers() {
+        let (_temp, cwd) = tracked();
+        let store = Store::open_at(cwd.join("test.db")).unwrap();
+        let claude = FakeProvider::new(ProviderId::Claude, "the parser is fixed");
+
+        let orchestrator = Orchestrator::with_store(Config::default(), true, store)
+            // Only one provider exists, so nobody can review.
+            .with_adapters(adapters(vec![claude.clone()]));
+
+        let mut conversation = Conversation::new(cwd.clone());
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+
+        let (sender, mut progress) = mpsc::unbounded_channel();
+        let result = orchestrator
+            .chat(ChatRequest {
+                conversation: &conversation,
+                input: "review this for security holes",
+                progress: Some(sender),
+                interactions: None,
+            })
+            .await
+            .expect("a turn nobody can review is still a turn");
+
+        assert_eq!(result.decision.lead, ProviderId::Claude);
+        assert!(
+            result
+                .primary
+                .display_text(false)
+                .contains("parser is fixed"),
+            "the primary answer was lost with the reviewer"
+        );
+
+        let mut narrated = Vec::new();
+        while let Ok(event) = progress.try_recv() {
+            narrated.push(event);
+        }
+        assert!(
+            narrated.contains(&ChatProgress::ReviewerSkipped),
+            "the review was dropped without telling the user: {narrated:?}"
+        );
+    }
+
+    /// What a reviewer is *told* is the whole of what makes it a reviewer. It
+    /// gets its own prompt — not the user's — and that prompt has to forbid
+    /// touching anything, because nothing else does: the reviewer is a second
+    /// full CLI with the same abilities as the first.
+    #[tokio::test]
+    async fn a_reviewer_is_told_to_critique_rather_than_to_do_the_work() {
+        let (_temp, cwd) = tracked();
+        let store = Store::open_at(cwd.join("test.db")).unwrap();
+        let claude = FakeProvider::new(ProviderId::Claude, "done");
+        let codex = FakeProvider::new(ProviderId::Codex, "looks fine");
+
+        let orchestrator = Orchestrator::with_store(Config::default(), true, store)
+            .with_adapters(adapters(vec![claude.clone(), codex.clone()]));
+
+        let mut conversation = Conversation::new(cwd.clone());
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+
+        let result = orchestrator
+            .chat(ChatRequest::new(
+                &conversation,
+                "audit this for security vulnerabilities",
+            ))
+            .await
+            .expect("the turn is served");
+
+        let Some(reviewer) = result.reviewer else {
+            panic!("a security audit was not reviewed: {:?}", result.decision);
+        };
+        assert!(reviewer.display_text(false).contains("looks fine"));
+
+        let asked = codex.prompts();
+        assert_eq!(asked.len(), 1, "the reviewer ran once");
+        assert!(
+            asked[0].contains("Do not modify files"),
+            "the reviewer was not told to keep its hands off: {}",
+            asked[0]
+        );
+        assert!(
+            asked[0].contains("audit this for security vulnerabilities"),
+            "the reviewer was not told what it is reviewing: {}",
+            asked[0]
+        );
     }
 
     /// The provider that has been serving the conversation keeps it, even when
