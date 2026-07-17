@@ -9,6 +9,44 @@ license = "MIT"
 name = "ducky"
 path = "src/main.rs"
 
+# AGENTS.md asks for `cargo clippy --all-targets -- -D warnings` before a
+# handoff, and nothing enforced it: the checklist was the whole mechanism. These
+# are the rules that checklist was standing in for, so a build says so rather
+# than a reviewer.
+#
+# The set is deliberately narrow. Every lint here was measured at zero hits
+# before being added, because a table that starts out noisy teaches the next
+# person to add `#[allow]` — and this crate has none, which is worth keeping.
+# `clippy::pedantic` as a whole is 600 hits and mostly `#[must_use]` paperwork;
+# it was considered and rejected.
+[lints.rust]
+# `ui/editor.rs` explains why it routes around `set_var` rather than reach for
+# an unsafe block. This is that decision, made permanent.
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Provider output is an evolving external protocol, and a panic on it is the
+# failure AGENTS.md names first. These are the shapes that hide one.
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+mem_forget = "deny"
+lossy_float_literal = "warn"
+# A struct gaining a field should not silently keep matching here.
+rest_pat_in_fully_bound_structs = "warn"
+verbose_file_reads = "warn"
+inefficient_to_string = "warn"
+implicit_clone = "warn"
+cloned_instead_of_copied = "warn"
+explicit_iter_loop = "warn"
+uninlined_format_args = "warn"
+manual_let_else = "warn"
+# Two were tried and rejected rather than allowed: `float_cmp` cannot see that
+# `ui/theme.rs` compares against `r.max(g).max(b)`, which is an identity and not
+# an approximation, and `ref_option` is signature churn for its own sake.
+# Rejecting a lint is cheaper than carrying an `#[allow]` that outlives its
+# reason.
+
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"

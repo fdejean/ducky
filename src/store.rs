@@ -143,7 +143,7 @@ impl Store {
         let base = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("ducky");
-        fs::create_dir_all(&base)?;
+        fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
         Self::open_at(base.join("ducky.db"))
     }
 

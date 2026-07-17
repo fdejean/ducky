@@ -6,7 +6,7 @@
 pub mod preflight;
 
 use crate::Config;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -105,9 +105,10 @@ impl TrustStore {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        fs::write(path, toml::to_string_pretty(&self.remembered)?)?;
+        fs::write(path, toml::to_string_pretty(&self.remembered)?)
+            .with_context(|| format!("remembering this answer in {}", path.display()))?;
         Ok(())
     }
 }
@@ -135,6 +136,33 @@ mod tests {
             .unwrap();
         assert_eq!(store.decision(Path::new("/work")), Some(Trust::Trusted));
         assert!(store.remembered.trusted.is_empty());
+    }
+
+    /// The test above cannot fail on a store whose `path` is `None`, because
+    /// `save` returns early there whatever `record` decided — it proves the
+    /// bookkeeping and not the rule. "Yes, just this once" is a claim about the
+    /// disk, so it takes a real file to refute: the store is given somewhere it
+    /// *could* write, and the assertion is that it did not.
+    #[test]
+    fn an_unremembered_answer_never_reaches_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trust.toml");
+
+        let mut store = TrustStore::at(Some(file.clone()));
+        store
+            .record(Path::new("/work"), Trust::Trusted, false)
+            .unwrap();
+
+        assert!(
+            !file.exists(),
+            "an answer given for this session only was written to {}",
+            file.display()
+        );
+        assert_eq!(
+            TrustStore::at(Some(file)).decision(Path::new("/work")),
+            None,
+            "the next session inherited an answer that was never meant to outlive this one"
+        );
     }
 
     /// "Don't ask again" has to survive the process, which is the whole point of

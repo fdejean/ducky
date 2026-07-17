@@ -5,8 +5,12 @@
 //! spelled out. A provider whose output Ducky cannot parse is a provider
 //! configured with the wrong `--output` flag; see [`crate::transcode`].
 
-use crate::{provider::ProviderId, routing::policy::ProviderPolicy, ui::theme::Appearance};
-use anyhow::{Context, Result};
+use crate::{
+    provider::ProviderId,
+    routing::{TaskKind, policy::ProviderPolicy},
+    ui::theme::Appearance,
+};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
@@ -145,16 +149,45 @@ impl Config {
         }
         let input =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&input).with_context(|| format!("parsing {}", path.display()))
+        let config: Self =
+            toml::from_str(&input).with_context(|| format!("parsing {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("in {}", path.display()))?;
+        Ok(config)
+    }
+
+    /// Checks what parses cleanly but cannot work.
+    ///
+    /// A `strengths` word is matched against [`TaskKind::strength`] by string
+    /// equality, so one outside that vocabulary is not a parse error — the
+    /// provider simply never scores for the task the user was trying to hand it.
+    /// That is worth refusing to start over: the setting did nothing, it did it
+    /// quietly, and a strength match outweighs every other routing signal, so the
+    /// silent failure is the reverse of what was asked for. Ducky shipped exactly
+    /// this typo itself once (`"fast"`, a tier word), and nothing noticed.
+    fn validate(&self) -> Result<()> {
+        for (id, provider) in &self.providers {
+            for strength in &provider.strengths {
+                if !TaskKind::is_known_strength(strength) {
+                    bail!(
+                        "provider `{id}` claims the strength `{strength}`, which no task maps to, so it can never match.\nKnown strengths: {}",
+                        TaskKind::ALL.map(TaskKind::strength).join(", ")
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn init() -> Result<PathBuf> {
         let path = Self::path()?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         if !path.exists() {
-            fs::write(&path, toml::to_string_pretty(&Self::default())?)?;
+            fs::write(&path, toml::to_string_pretty(&Self::default())?)
+                .with_context(|| format!("writing {}", path.display()))?;
         }
         Ok(path)
     }
@@ -241,6 +274,60 @@ mod tests {
                     "{id} claims the strength {strength:?}, which no task maps to"
                 );
             }
+        }
+        Config::default()
+            .validate()
+            .expect("the shipped config must pass the check a user's config is held to");
+    }
+
+    /// The rule the shipped defaults are held to is only worth having if a user's
+    /// config is held to it too. A strength the router cannot match is inert, and
+    /// an inert setting that never says so is indistinguishable from a working
+    /// one until the routing goes quietly wrong.
+    #[test]
+    fn a_strength_no_task_maps_to_is_refused_rather_than_ignored() {
+        let config: Config =
+            toml::from_str("[providers.claude]\ncommand = \"claude\"\nstrengths = [\"fast\"]\n")
+                .expect("an unknown strength is a valid string, so it parses");
+
+        let error = config
+            .validate()
+            .expect_err("`fast` is a tier, not a task: it can never match")
+            .to_string();
+
+        assert!(
+            error.contains("claude") && error.contains("fast"),
+            "the user is told which provider and which word: {error}"
+        );
+        assert!(
+            error.contains("implementation") && error.contains("large-context"),
+            "the user is told what the accepted words are: {error}"
+        );
+    }
+
+    /// `General`'s strength word is `analysis`, not `general` — the one task
+    /// whose word is not its own name, and so the one a user is most likely to
+    /// guess wrong.
+    #[test]
+    fn every_word_the_router_matches_is_a_word_the_config_accepts() {
+        for task in TaskKind::ALL {
+            let config = Config {
+                providers: [(
+                    ProviderId::Claude,
+                    ProviderConfig {
+                        strengths: vec![task.strength().into()],
+                        ..default_providers()[&ProviderId::Claude].clone()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Config::default()
+            };
+            assert!(
+                config.validate().is_ok(),
+                "{task:?} scores on the word {:?}, so a config claiming it must load",
+                task.strength()
+            );
         }
     }
 

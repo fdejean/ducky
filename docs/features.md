@@ -183,7 +183,7 @@ the standing answer, and nothing in the TUI writes to it.
 | `providers.<id>.command` | per provider | The binary to run |
 | `providers.<id>.args` | per provider | Its arguments; `{prompt}` is substituted |
 | `providers.<id>.review_args` | per provider | Arguments for a review run, where it has a native one |
-| `providers.<id>.strengths` | per provider | Task kinds it claims — from `TaskKind::ALL`, and a word outside it never matches |
+| `providers.<id>.strengths` | per provider | Task kinds it claims — from `TaskKind::ALL`. A word outside it could never match, so Ducky refuses to start rather than ignore it |
 
 `<id>` is `claude`, `codex`, or `mistral`.
 

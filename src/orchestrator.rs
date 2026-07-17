@@ -696,7 +696,9 @@ impl Orchestrator {
         );
         let Some(adapter) = self.adapters.get(&provider) else {
             let _ = session.finish(SessionStatus::Failed);
-            bail!("reviewer adapter missing");
+            bail!(
+                "{provider} was routed to review this work, but it is not configured, so it cannot be run.\nRun `ducky doctor` to see what this machine has."
+            );
         };
         // The reviewer does not inherit the turn's approval mode. It was asked to
         // critique without touching anything, so autonomy it has no use for is
@@ -823,7 +825,15 @@ impl Orchestrator {
             .await?;
         print_output(&lead);
         if !lead.success {
-            bail!("{} exited with {:?}", decision.lead, lead.exit_code);
+            // `failure_text` and not the answer stream: a provider explains a
+            // refusal on stderr and produces no answer, so the reason is missing
+            // from exactly the run that needs it explained.
+            bail!(
+                "{} exited with {:?}:\n\n{}",
+                decision.lead,
+                lead.exit_code,
+                lead.failure_text()
+            );
         }
         let review = if let Some(reviewer) = decision.reviewer {
             let review_prompt = format!(

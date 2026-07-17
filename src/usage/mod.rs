@@ -9,7 +9,7 @@ pub mod native;
 pub mod quota;
 
 use crate::{AgentEvent, AgentOutput, ProviderId};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use serde_json::Value;
@@ -197,7 +197,7 @@ pub(super) fn open() -> Result<Connection> {
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ducky");
-    fs::create_dir_all(&base)?;
+    fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
     open_at(&base.join("ducky.db"))
 }
 

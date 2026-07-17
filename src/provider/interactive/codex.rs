@@ -628,6 +628,115 @@ mod tests {
         );
     }
 
+    /// A `PendingRequest` of every kind, including the one Codex's own `request`
+    /// cannot build. `declined` and `decline` are written against
+    /// [`InteractionKind`], not against the subset this transport happens to
+    /// parse today, and the round-trip below is what the safety path depends on.
+    fn pending_of_each_kind() -> Vec<(&'static str, PendingRequest)> {
+        let kinds = [
+            (
+                "questions",
+                InteractionKind::Questions {
+                    questions: vec![Question {
+                        id: "database".into(),
+                        header: "Database".into(),
+                        prompt: "Which database?".into(),
+                        options: vec![Choice {
+                            label: "Postgres".into(),
+                            description: "recommended".into(),
+                        }],
+                        allow_other: true,
+                        secret: false,
+                        multi_select: false,
+                    }],
+                },
+            ),
+            (
+                "approval",
+                InteractionKind::Approval {
+                    title: "Approve command?".into(),
+                    detail: "rm -rf /".into(),
+                    allow_session: true,
+                },
+            ),
+            (
+                "plan review",
+                InteractionKind::PlanReview {
+                    plan: "1. delete everything".into(),
+                },
+            ),
+        ];
+        kinds
+            .into_iter()
+            .map(|(name, kind)| {
+                (
+                    name,
+                    PendingRequest {
+                        wire_id: json!(7),
+                        request: InteractionRequest {
+                            id: InteractionId("7".into()),
+                            kind,
+                        },
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// `decline` sends `response(declined())` and `bail!`s if that returns
+    /// `None`. A kind whose refusal does not round-trip would therefore *fail the
+    /// turn* at the exact moment it was trying to refuse — and the arms that call
+    /// it are the cancelled turn, the absent UI, and the mismatched answer, none
+    /// of which a test can reach by accident. So the round-trip is asserted here
+    /// directly, for every kind rather than the two Codex parses today.
+    #[test]
+    fn every_kind_of_question_can_be_declined() {
+        for (name, pending) in pending_of_each_kind() {
+            let declined = pending.declined();
+            assert_eq!(
+                declined.id(),
+                &pending.request().id,
+                "a {name} refusal must answer the question that was asked"
+            );
+            assert!(
+                pending.response(declined).is_some(),
+                "a {name} cannot be refused: `decline` would fail the turn instead"
+            );
+        }
+    }
+
+    /// The refusal has to *be* a refusal on the wire. Each kind spells it
+    /// differently, and a decline that serialises as anything else is the one bug
+    /// that lets an agent do what the user never agreed to.
+    #[test]
+    fn a_refusal_never_serialises_as_an_approval() {
+        for (name, pending) in pending_of_each_kind() {
+            let wire = pending
+                .response(pending.declined())
+                .unwrap_or_else(|| panic!("a {name} must be refusable"));
+            let result = &wire["result"];
+            match name {
+                // Not an empty string per question: a blank answer is an answer.
+                "questions" => assert!(
+                    result["answers"]["database"]["answers"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty),
+                    "a refused question gave an answer: {wire}"
+                ),
+                "approval" => assert_eq!(
+                    result["decision"], "decline",
+                    "a refused approval did not decline: {wire}"
+                ),
+                "plan review" => assert_eq!(
+                    result["approved"],
+                    json!(false),
+                    "a refused plan was approved: {wire}"
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     #[test]
     fn ask_is_the_only_mode_that_lets_codex_ask() {
         // The interactive transport is pointless if Codex is told never to ask.

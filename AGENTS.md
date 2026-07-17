@@ -19,6 +19,14 @@ cargo test
 cargo build
 ```
 
+The rules that checklist used to stand in for now live in `[lints]` in `Cargo.toml`,
+so a build enforces them rather than a reviewer remembering to. The set is narrow on
+purpose: every lint in it was measured at zero hits before being added, because a
+table that starts out noisy is a table that teaches people to write `#[allow]`. This
+crate has no `#[allow]` anywhere, which is worth more than any lint in the list —
+**prefer dropping a lint to allowing it.** Two are recorded there as tried and
+rejected, with the reason, so they are not proposed again.
+
 Tests must not invoke external models, consume subscription quota, require provider authentication, or depend on network access. Use fixtures and synthetic JSON events for provider parsing tests.
 
 For a manual UI smoke test:
@@ -126,9 +134,19 @@ terminal are `crate::confirm`, which is the asking. Keep those two apart.
 `CommandAdapter` still branches on the provider it is running: `--model` is withheld
 from Mistral, and `resume_args` matches on the id. Each such branch is provider
 knowledge living outside `config.toml`, and is why adding a provider still touches more
-than one file. `strengths` is matched against `TaskKind::strength` by string equality,
-so a word outside that vocabulary is silently inert rather than an error; the shipped
-defaults are covered by a test, but a user's `config.toml` is not validated.
+than one file. Two of them are not caught by the compiler when a provider is added:
+`--model` (`provider/mod.rs`) and the `VIBE_ACTIVE_MODEL` env var that is its other
+half test `self.id != ProviderId::Mistral` rather than matching exhaustively, so a
+fourth provider silently takes the non-Mistral path. `trust_flag` and `resume_args`
+`match` and would fail the build, which is the shape to prefer.
+
+`strengths` is matched against `TaskKind::strength` by string equality, so a word
+outside that vocabulary can never match. `Config::validate` now refuses one on load
+rather than letting it sit inert: a strength match outweighs every other routing
+signal, so a typo silently routed the *opposite* of what the user asked for. Ducky
+shipped that exact bug itself (`"fast"`, a tier word in a task-kind list). Validation
+runs on `Config::load` only — a `Config` built in code is not checked, which is what
+lets the tests construct deliberately invalid ones.
 
 ## Product vocabulary
 
