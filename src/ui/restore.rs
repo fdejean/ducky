@@ -112,7 +112,7 @@ impl<'a> App<'a> {
     /// history of thousands of chats never blocks input.
     pub(super) fn open_resume_picker(&mut self, provider: Option<ProviderId>) {
         self.panel = None;
-        let mut picker = ResumePicker::loading(provider, self.cwd.clone());
+        let mut picker = ResumePicker::loading(provider, self.conversation.cwd.clone());
         picker.present_conversations(self.stored_conversations(&picker.scope()));
         self.scan_history(picker.scope());
         self.resume_picker = Some(picker);
@@ -206,29 +206,7 @@ impl<'a> App<'a> {
                 return;
             }
         };
-        // A prewarmed process — and any session the user detached from — belongs
-        // to whichever chat was selected before, so neither survives the switch.
-        self.prepared_session = None;
-        self.detached_session = None;
-        self.entries = entries_of(&conversation);
-        self.session_input_tokens = 0;
-        self.session_output_tokens = 0;
-        for run in conversation.turns.iter().flat_map(|turn| &turn.runs) {
-            let usage = run.usage();
-            self.session_input_tokens = self
-                .session_input_tokens
-                .saturating_add(usage.input_tokens)
-                .saturating_add(usage.cache_tokens);
-            self.session_output_tokens = self
-                .session_output_tokens
-                .saturating_add(usage.output_tokens);
-        }
         let provider = conversation.last_provider();
-        self.active_provider = provider;
-        self.active_model = provider
-            .and_then(|provider| conversation.native_model(provider))
-            .cloned();
-        self.reviewer_model = None;
         let turns = conversation.turns.len();
         let providers = conversation
             .providers()
@@ -236,8 +214,7 @@ impl<'a> App<'a> {
             .map(|provider| provider_title(*provider).to_owned())
             .collect::<Vec<_>>()
             .join(" → ");
-        self.conversation = conversation;
-        self.session_selection = self.provider_sessions().len().saturating_sub(1);
+        self.replace_conversation(conversation);
         self.status_card(
             "Conversation restored",
             format!(
@@ -283,29 +260,18 @@ impl<'a> App<'a> {
             }
         };
 
-        // A prewarmed process — and any session the user detached from — belongs
-        // to whichever chat was selected before, so neither survives the switch.
-        self.prepared_session = None;
-        self.detached_session = None;
-        self.session_input_tokens = 0;
-        self.session_output_tokens = 0;
         // The provider's store keeps what was said, not the tools or sub-agents
         // that produced it, so the conversation this becomes is prose. From here
         // on it is an ordinary Ducky conversation: it is stored whole, and the
         // turns Ducky adds to it do keep their trees.
-        let mut conversation = Conversation::from_provider_chat(&transcript, self.cwd.clone());
+        let mut conversation =
+            Conversation::from_provider_chat(&transcript, self.conversation.cwd.clone());
         conversation.selection = self.conversation.selection.clone();
         conversation.approval = self.conversation.approval;
         conversation.subagents = self.conversation.subagents;
         conversation.review = self.conversation.review;
-        self.entries = entries_of(&conversation);
-
-        let continuable = self.can_continue(chat.provider);
+        self.replace_conversation(conversation);
         self.active_provider = Some(chat.provider);
-        self.active_model = None;
-        self.reviewer_model = None;
-        self.conversation = conversation;
-        self.session_selection = self.provider_sessions().len().saturating_sub(1);
 
         let mut notes = vec![format!(
             "Restored {} turn(s) from {} · {}",
@@ -319,15 +285,7 @@ impl<'a> App<'a> {
                 provider_title(chat.provider)
             ));
         }
-        notes.push(if continuable {
-            "Your next message continues this conversation in the provider, which supplies its own context. Enter on the chat below opens it in the provider's own CLI.".into()
-        } else {
-            format!(
-                "The installed {} CLI cannot continue a conversation non-interactively, so your next message would start a new one. Press Enter on the chat below to continue it in {}'s own CLI instead.",
-                provider_title(chat.provider),
-                provider_title(chat.provider)
-            )
-        });
+        notes.push("Your next message continues this conversation in the provider, which supplies its own context. Enter on the chat below opens it in the provider's own CLI.".into());
         self.status_card("Chat restored", notes.join("\n"));
         self.status = format!("resumed {} chat", chat.provider);
         self.activity = format!(
@@ -342,6 +300,46 @@ impl<'a> App<'a> {
         if chat.provider == ProviderId::Claude {
             self.prewarm_session(self.session_selection);
         }
+    }
+
+    /// Switch conversations and reset state tied to the old one.
+    /// The working directory lives on the conversation, so turns, trust,
+    /// checkpoints, exports and native sessions all use the same project.
+    pub(super) fn replace_conversation(&mut self, conversation: Conversation) {
+        self.prepared_session = None;
+        self.detached_session = None;
+        self.focused = None;
+        self.scroll = ScrollState::Follow;
+        self.history = None;
+        self.files.clear();
+        self.checkpoint = None;
+        self.changed = None;
+        self.entries = entries_of(&conversation);
+        self.session_input_tokens = 0;
+        self.session_output_tokens = 0;
+        for run in conversation.turns.iter().flat_map(|turn| &turn.runs) {
+            let usage = run.usage();
+            self.session_input_tokens = self
+                .session_input_tokens
+                .saturating_add(usage.input_tokens)
+                .saturating_add(usage.cache_tokens);
+            self.session_output_tokens = self
+                .session_output_tokens
+                .saturating_add(usage.output_tokens);
+        }
+        self.active_provider = conversation.last_provider();
+        self.active_model = self
+            .active_provider
+            .and_then(|provider| conversation.native_model(provider))
+            .cloned();
+        self.reviewer_model = None;
+        self.activity = "Primary: idle".into();
+        self.conversation = conversation;
+        self.session_selection = self
+            .provider_sessions()
+            .iter()
+            .position(|session| Some(session.provider) == self.active_provider)
+            .unwrap_or_default();
     }
 
     /// Reloads one provider-native session after its CLI exits and appends only the
@@ -490,6 +488,68 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restoring_another_project_uses_its_directory_for_status_and_exports() {
+        let temporary = tempfile::tempdir().unwrap();
+        let original = temporary.path().join("original");
+        let restored = temporary.path().join("restored");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::create_dir_all(&restored).unwrap();
+        let store = crate::store::Store::open_at(temporary.path().join("store.db")).unwrap();
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temporary.path().join("usage.db"));
+        let mut conversation = Conversation::new(restored.clone());
+        conversation.record(Turn::new(
+            "restored prompt".into(),
+            vec![AgentRun::restored(
+                ProviderId::Claude,
+                "restored answer".into(),
+            )],
+        ));
+        for provider in [ProviderId::Codex, ProviderId::Claude] {
+            conversation.record(Turn::new(
+                "later".into(),
+                vec![AgentRun::restored(provider, "answer".into())],
+            ));
+        }
+        orchestrator.save_conversation(&conversation).unwrap();
+        let mut app = App::new(&orchestrator, original.clone());
+        // A message mark and scroll belong to the previous transcript.
+        app.focused = Some(100);
+        app.scroll = ScrollState::Manual {
+            lines_from_bottom: 100,
+        };
+        app.restore_conversation(&conversation.id).await;
+        let mut screen = super::super::screen::TestScreen::new(120, 40);
+        app.panel = Some(Panel::new(Tab::Status));
+        screen.render(&mut |frame| app.draw(frame)).unwrap();
+        let text = screen.text();
+        let selected = text
+            .lines()
+            .find(|line| line.contains("Provider chat"))
+            .unwrap();
+        assert!(
+            selected.contains("Claude"),
+            "the provider that answered last should be selected: {selected}"
+        );
+        assert!(
+            screen.text().contains(&restored.display().to_string()),
+            "{}",
+            screen.text()
+        );
+        assert_eq!(app.focused, None);
+        assert_eq!(app.scroll, ScrollState::Follow);
+        app.export_transcript(None);
+        assert!(std::fs::read_dir(&restored).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "txt")
+        }));
+        assert_eq!(std::fs::read_dir(&original).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_restorable_chat_shows_its_age_and_survives_a_narrow_terminal() {

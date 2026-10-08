@@ -1,5 +1,6 @@
 //! Slash commands: the registry, completion, and what each one does.
 
+use super::screen::Screen;
 use super::*;
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
@@ -78,7 +79,7 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("Ctrl+↑/↓", "Scroll the transcript one line"),
     ("PgUp/PgDn", "Scroll the transcript half a screen"),
     ("Esc", "Stop the running turn"),
-    ("Ctrl+C", "Clear the composer"),
+    ("Ctrl+C", "Clear the composer; twice in a row, exit Ducky"),
     ("Ctrl+D", "Exit Ducky, when the composer is empty"),
 ];
 #[derive(Clone)]
@@ -175,7 +176,7 @@ pub(super) fn provider_list(providers: &[ProviderId], empty: &str) -> String {
         .join(", ")
 }
 impl<'a> App<'a> {
-    pub(super) async fn command(&mut self, input: &str, terminal: &mut DefaultTerminal) {
+    pub(super) async fn command(&mut self, input: &str, screen: &mut dyn Screen) {
         let mut parts = input.split_whitespace();
         let command = parts.next().unwrap_or("");
         match command {
@@ -184,19 +185,9 @@ impl<'a> App<'a> {
                 // The conversation that was being had is already saved, and is
                 // still in `/resume`. This starts another one beside it, under
                 // the same settings, rather than throwing anything away.
-                self.conversation = self.conversation.successor();
-                self.entries.clear();
-                self.active_provider = None;
-                self.active_model = None;
-                self.reviewer_model = None;
-                self.activity = "Primary: idle  ·  Sub-agents: enabled".into();
+                self.replace_conversation(self.conversation.successor());
+                self.activity = format!("Primary: idle  ·  Sub-agents: {}", if self.conversation.subagents { "enabled" } else { "off" });
                 self.status = "new conversation".into();
-                self.session_input_tokens = 0;
-                self.session_output_tokens = 0;
-                self.prepared_session = None;
-                // A session detached from the previous conversation ends with it.
-                self.detached_session = None;
-                self.session_selection = 0;
             }
             "/status" => {
                 self.open_panel(Tab::Status);
@@ -291,7 +282,7 @@ impl<'a> App<'a> {
                     "Nothing to trust here",
                     format!(
                         "git tracks this directory and every provider already runs here normally, so an agent's edits stay recoverable.\n\n  {}",
-                        self.cwd.display()
+                        self.conversation.cwd.display()
                     ),
                 ),
             },
@@ -332,7 +323,7 @@ impl<'a> App<'a> {
                     },
                     None => None,
                 };
-                self.open_latest_session(requested, terminal).await;
+                self.open_latest_session(requested, screen).await;
             }
             "/resume" => match parts.next().map(str::parse::<ProviderId>) {
                 Some(Ok(provider)) => self.open_resume_picker(Some(provider)),
@@ -614,7 +605,7 @@ impl<'a> App<'a> {
         let Some(changes) = self.conversation.turns[turn].changes.clone() else {
             // Two different nothings, and the difference is the whole of what
             // the trust dialog has been warning about.
-            let (title, body) = if rewind::available(&self.cwd) {
+            let (title, body) = if rewind::available(&self.conversation.cwd) {
                 (
                     "That turn changed nothing",
                     "git saw no change to a tracked file in this turn, so there is \
@@ -629,7 +620,7 @@ impl<'a> App<'a> {
                          can be undone — which is what /trust warns about before a \
                          provider edits anything.\n\n  {}\n\nRun git init to get the \
                          safety net back.",
-                        self.cwd.display()
+                        self.conversation.cwd.display()
                     ),
                 )
             };
@@ -639,7 +630,7 @@ impl<'a> App<'a> {
 
         let reverted = self.conversation.turns[turn].reverted;
         // Reverting a standing turn, or reinstating a reverted one.
-        match rewind::apply(&self.cwd, &changes.patch, !reverted).await {
+        match rewind::apply(&self.conversation.cwd, &changes.patch, !reverted).await {
             Ok(()) => {
                 self.conversation.turns[turn].reverted = !reverted;
                 self.save_conversation();
@@ -733,12 +724,9 @@ impl<'a> App<'a> {
 
         // The original is already saved and stays in `/resume`; this writes the
         // branch down beside it rather than in place of it.
-        self.conversation = self.conversation.fork(turn);
-        self.entries = entries_of(&self.conversation);
+        self.replace_conversation(self.conversation.fork(turn));
         self.save_conversation();
         self.set_draft(text);
-        self.focused = None;
-        self.scroll = ScrollState::Follow;
         self.status = format!("forked at turn {}", turn + 1);
         self.status_card(
             "Forked",
@@ -1140,7 +1128,10 @@ impl<'a> App<'a> {
         }
         let path = match path {
             Some(path) => PathBuf::from(path),
-            None => self.cwd.join(export_name(self.conversation.title())),
+            None => self
+                .conversation
+                .cwd
+                .join(export_name(self.conversation.title())),
         };
         match std::fs::write(&path, format!("{text}\n")) {
             Ok(()) => {
@@ -1337,6 +1328,7 @@ fn choose_one_of<T: std::fmt::Display, const N: usize>(extra: &str, options: [T;
 
 #[cfg(test)]
 mod tests {
+    use super::super::restore::entries_of;
     use super::*;
     use crate::store::Store;
 
@@ -1709,6 +1701,40 @@ mod tests {
             ["first"]
         );
         assert_eq!(app.input, "the one that went wrong", "back in the composer");
+    }
+
+    #[test]
+    fn a_fork_shows_only_the_kept_turns_provider_and_token_totals() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        for (provider, tokens) in [(ProviderId::Claude, 7), (ProviderId::Codex, 100)] {
+            let mut run = AgentRun::restored(provider, "answer".into());
+            run.root.usage.input_tokens = tokens;
+            app.conversation
+                .record(Turn::new(format!("ask {provider}"), vec![run]));
+        }
+        app.entries = entries_of(&app.conversation);
+        app.active_provider = Some(ProviderId::Codex);
+        app.session_selection = 1;
+        app.session_input_tokens = 107;
+        app.fork_conversation();
+        app.panel = Some(Panel::new(Tab::Status));
+        let mut screen = super::super::screen::TestScreen::new(100, 40);
+        screen.render(&mut |frame| app.draw(frame)).unwrap();
+        let text = screen.text();
+        let selected = text
+            .lines()
+            .find(|line| line.contains("Provider chat"))
+            .unwrap();
+        assert!(selected.contains("Claude"), "{selected}");
+        let tokens = text
+            .lines()
+            .find(|line| line.contains("Session tokens"))
+            .unwrap();
+        assert!(
+            tokens.contains("7 in"),
+            "discarded turns must not be counted: {tokens}"
+        );
     }
 
     /// A repository with one commit, and a turn recorded against a real patch —

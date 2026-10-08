@@ -60,7 +60,7 @@ pub fn capture(output: &AgentOutput, model: Option<&str>) -> Result<UsageSample>
 /// Every counter takes the `max` rather than a sum, because these keys are
 /// searched for recursively and a provider restates its running totals as the
 /// turn goes: adding them up counts the same tokens once per event.
-fn sample(output: &AgentOutput) -> UsageSample {
+pub(crate) fn sample(output: &AgentOutput) -> UsageSample {
     let mut sample = UsageSample::default();
     for event in &output.events {
         let AgentEvent::Json(value) = event else {
@@ -109,8 +109,17 @@ fn sample(output: &AgentOutput) -> UsageSample {
     sample
 }
 
+/// Every provider's totals, from the ledger Ducky writes to on this machine.
 pub fn summaries() -> Result<Vec<UsageSummary>> {
-    let connection = open()?;
+    summaries_at(&open()?)
+}
+
+/// The same, from a given connection.
+///
+/// The seam. `summaries` reads the user's own ledger in their data directory,
+/// which a test must never do — see AGENTS.md. Anything that wants to show
+/// these figures takes a connection so a test can hand it a different one.
+pub fn summaries_at(connection: &Connection) -> Result<Vec<UsageSummary>> {
     let mut statement = connection.prepare("SELECT provider, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_tokens),0), COALESCE(SUM(cost_usd),0), MAX(captured_at), MAX(reset_at), MAX(limit_status) FROM usage_events GROUP BY provider ORDER BY provider")?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -204,11 +213,22 @@ pub fn format(provider: Option<ProviderId>) -> Result<String> {
 }
 
 fn record(provider: ProviderId, model: Option<&str>, sample: &UsageSample) -> Result<()> {
-    open()?.execute("INSERT INTO usage_events (provider,model,captured_at,input_tokens,output_tokens,cache_tokens,cost_usd,reset_at,limit_status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![provider.to_string(), model, Utc::now().to_rfc3339(), sample.input_tokens as i64, sample.output_tokens as i64, sample.cache_tokens as i64, sample.cost_usd, sample.reset_at, sample.limit_status])?;
+    record_at(&open()?, provider, model, sample)
+}
+
+/// Write one usage event to a given ledger — the seam, so that a test can seed
+/// figures for a panel to show without writing to the user's own history.
+pub fn record_at(
+    connection: &Connection,
+    provider: ProviderId,
+    model: Option<&str>,
+    sample: &UsageSample,
+) -> Result<()> {
+    connection.execute("INSERT INTO usage_events (provider,model,captured_at,input_tokens,output_tokens,cache_tokens,cost_usd,reset_at,limit_status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![provider.to_string(), model, Utc::now().to_rfc3339(), sample.input_tokens as i64, sample.output_tokens as i64, sample.cache_tokens as i64, sample.cost_usd, sample.reset_at, sample.limit_status])?;
     Ok(())
 }
 
-pub(super) fn open() -> Result<Connection> {
+pub fn open() -> Result<Connection> {
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ducky");
@@ -216,7 +236,7 @@ pub(super) fn open() -> Result<Connection> {
     open_at(&base.join("ducky.db"))
 }
 
-pub(super) fn open_at(path: &std::path::Path) -> Result<Connection> {
+pub fn open_at(path: &std::path::Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     connection.execute_batch("CREATE TABLE IF NOT EXISTS usage_events (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, captured_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, reset_at INTEGER, limit_status TEXT);")?;
     // `model` arrived after the table did. Rows written before it stay, and read

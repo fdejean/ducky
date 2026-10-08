@@ -172,8 +172,10 @@ impl<'a> App<'a> {
         self.status = "refreshing provider status".into();
         let statuses = self.orchestrator.spawn_statuses();
         let commands = self.orchestrator.provider_commands();
+        let cwd = self.conversation.cwd.clone();
         self.status_refresh = Some(tokio::spawn(async move {
-            let (statuses, quota) = tokio::join!(statuses, usage::native::probe_all(&commands));
+            let (statuses, quota) =
+                tokio::join!(statuses, usage::native::probe_all(&commands, &cwd));
             StatusRefresh {
                 statuses: statuses.unwrap_or_default(),
                 quota,
@@ -200,7 +202,17 @@ impl<'a> App<'a> {
         true
     }
     pub(super) fn reload_usage(&mut self) {
-        match usage::summaries() {
+        // One connection for both: they read the same ledger, and which ledger
+        // that is belongs to the orchestrator — so a test can be given its own
+        // rather than folding in whoever ran it. See AGENTS.md.
+        let ledger = match self.orchestrator.usage_database() {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                self.status = format!("usage unavailable: {error}");
+                return;
+            }
+        };
+        match usage::summaries_at(&ledger) {
             Ok(rows) => {
                 self.observed_usage = rows.into_iter().map(|row| (row.provider, row)).collect();
             }
@@ -208,7 +220,7 @@ impl<'a> App<'a> {
         }
         // Stats reads the same events sliced by day and model. A failure here is
         // reported but not fatal: an empty graph beats no panel.
-        match usage::activity::rows() {
+        match usage::activity::rows_at(&ledger) {
             Ok(rows) => self.usage_activity = usage::activity::fold(rows),
             Err(error) => self.status = format!("activity unavailable: {error}"),
         }

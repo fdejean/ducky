@@ -25,8 +25,8 @@ use crate::{
     provider::limits::{self, Exhaustion},
     provider::metadata::ModelIdentity,
     provider::{
-        AgentAdapter, AgentOutput, CommandAdapter, EventSink, InteractionReceiver, ProviderId,
-        ProviderStatus, RunRequest,
+        AgentAdapter, AgentOutput, CommandAdapter, InteractionReceiver, ProviderId, ProviderStatus,
+        RunRequest,
         doctor::{Doctor, DoctorReport},
     },
     routing::policy::{ProviderPolicy, QuotaSnapshot},
@@ -68,6 +68,8 @@ pub struct Orchestrator {
     routing: Mutex<RoutingState>,
     /// The directories the user has vouched for, and those they have refused.
     trust: Mutex<TrustStore>,
+    /// Where to read and record observed usage. `None` is this machine's own ledger.
+    usage_database: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +88,7 @@ pub struct ChatResult {
     pub primary_model: ResolvedModel,
     pub reviewer: Option<AgentOutput>,
     pub reviewer_model: Option<ResolvedModel>,
+    pub reviewer_error: Option<String>,
     /// Providers that ran out of quota mid-turn and were replaced. Empty for the
     /// ordinary turn; the UI says so when it is not.
     pub failovers: Vec<Failover>,
@@ -119,6 +122,7 @@ pub enum ChatProgress {
     },
     RunFinished {
         role: RunRole,
+        success: bool,
     },
     /// The lead ran out of quota and the turn is moving to another provider,
     /// which will be handed the conversation so far.
@@ -277,7 +281,42 @@ impl Orchestrator {
             catalog: ModelCatalog::default(),
             routing: Mutex::new(RoutingState::default()),
             trust: Mutex::new(TrustStore::default()),
+            usage_database: None,
         }
+    }
+
+    /// Read and record usage in `path` rather than in this machine's own ledger.
+    ///
+    /// The panels show observed usage, and `usage::open` finds that in the
+    /// user's data directory — so a test that opens `/usage` or `/stats` folds
+    /// the developer's real history into its assertions unless it says
+    /// otherwise. See AGENTS.md: every file Ducky owns has a seam, and this is
+    /// the one the interface was missing.
+    #[must_use]
+    pub fn with_usage_database(mut self, path: PathBuf) -> Self {
+        self.usage_database = Some(path);
+        self
+    }
+
+    /// A connection to whichever usage ledger this orchestrator reads and records.
+    pub fn usage_database(&self) -> Result<rusqlite::Connection> {
+        match &self.usage_database {
+            Some(path) => crate::usage::open_at(path),
+            None => crate::usage::open(),
+        }
+    }
+
+    /// Records a completed run in the same ledger the panels read. Keeping both
+    /// paths behind this seam prevents fixture turns from reaching the user's
+    /// database.
+    pub fn capture_usage(
+        &self,
+        output: &AgentOutput,
+        model: Option<&str>,
+    ) -> Result<crate::usage::UsageSample> {
+        let sample = crate::usage::sample(output);
+        crate::usage::record_at(&self.usage_database()?, output.provider, model, &sample)?;
+        Ok(sample)
     }
 
     /// The remembered trust answers this orchestrator honours and adds to.
@@ -473,15 +512,26 @@ impl Orchestrator {
                     continue;
                 }
             };
-            notify(
-                &progress,
-                ChatProgress::RunFinished {
-                    role: RunRole::Primary,
-                },
-            );
-            let (reviewer, reviewer_model) = self
-                .review(&decision, input, &cwd, trusted, &progress, &mut session)
-                .await?;
+            let (reviewer, reviewer_model, reviewer_error) = match self
+                .review(&decision, input, &cwd, trusted, &progress)
+                .await
+            {
+                Ok((output, model)) => {
+                    let error = output
+                        .as_ref()
+                        .filter(|output| !output.success)
+                        .map(|output| {
+                            format!(
+                                "{} exited with {:?}:\n\n{}",
+                                output.provider,
+                                output.exit_code,
+                                output.failure_text()
+                            )
+                        });
+                    (output, model, error)
+                }
+                Err(error) => (None, None, Some(format!("{error:#}"))),
+            };
             session.finish(SessionStatus::Complete)?;
             return Ok(ChatResult {
                 decision,
@@ -489,6 +539,7 @@ impl Orchestrator {
                 primary_model,
                 reviewer,
                 reviewer_model,
+                reviewer_error,
                 failovers,
             });
         }
@@ -564,6 +615,14 @@ impl Orchestrator {
             .catalog
             .resolve(&conversation.selection, decision.lead)?;
         let continuation = conversation.continue_with(decision.lead, input);
+        let adapter = self
+            .adapters
+            .get(&decision.lead)
+            .context("primary adapter missing")?;
+        let session_id = self
+            .store
+            .create_session(input, decision.lead, decision.reviewer)?;
+        let mut session = SessionLifecycle::new(&self.store, session_id);
         notify(
             progress,
             ChatProgress::RunStarting {
@@ -573,25 +632,18 @@ impl Orchestrator {
                 reviewer: decision.reviewer,
             },
         );
-        let adapter = self
-            .adapters
-            .get(&decision.lead)
-            .context("primary adapter missing")?;
-        let session_id = self
-            .store
-            .create_session(input, decision.lead, decision.reviewer)?;
-        let mut session = SessionLifecycle::new(&self.store, session_id);
-        let output = adapter
-            .execute(
-                RunRequest::new(&continuation.prompt, &conversation.cwd)
-                    .model(Some(&model.id))
-                    .resume(continuation.resume.as_deref())
-                    .trusted(trusted)
-                    .approval(conversation.approval)
-                    .interactions(interactions),
-                narrate(progress, RunRole::Primary),
-            )
-            .await;
+        let output = execute_narrated(
+            adapter.as_ref(),
+            RunRequest::new(&continuation.prompt, &conversation.cwd)
+                .model(Some(&model.id))
+                .resume(continuation.resume.as_deref())
+                .trusted(trusted)
+                .approval(conversation.approval)
+                .interactions(interactions),
+            progress,
+            RunRole::Primary,
+        )
+        .await;
         match output {
             Ok(output) if output.success => Ok(Attempt::Answered {
                 output,
@@ -684,7 +736,6 @@ impl Orchestrator {
         cwd: &Path,
         trusted: bool,
         progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
-        session: &mut SessionLifecycle<'_>,
     ) -> Result<(Option<AgentOutput>, Option<ResolvedModel>)> {
         // A reviewer is an enhancement, so one that cannot run here is dropped
         // rather than failing a primary run that is otherwise fine.
@@ -699,12 +750,14 @@ impl Orchestrator {
             provider,
             tier: ModelTier::Fast,
         };
-        let model = match self.catalog.resolve(&selection, provider) {
-            Ok(model) => model,
-            Err(error) => {
-                let _ = session.finish(SessionStatus::Failed);
-                return Err(error.into());
-            }
+        let model = self.catalog.resolve(&selection, provider)?;
+        let review_prompt = format!(
+            "Act as an independent reviewer. Do not modify files. Review the primary agent's work for: {input}\nReport only concrete correctness, security, and testing issues."
+        );
+        let Some(adapter) = self.adapters.get(&provider) else {
+            bail!(
+                "{provider} was routed to review this work, but it is not configured, so it cannot be run.\nRun `ducky doctor` to see what this machine has."
+            );
         };
         notify(
             progress,
@@ -715,40 +768,20 @@ impl Orchestrator {
                 reviewer: None,
             },
         );
-        let review_prompt = format!(
-            "Act as an independent reviewer. Do not modify files. Review the primary agent's work for: {input}\nReport only concrete correctness, security, and testing issues."
-        );
-        let Some(adapter) = self.adapters.get(&provider) else {
-            let _ = session.finish(SessionStatus::Failed);
-            bail!(
-                "{provider} was routed to review this work, but it is not configured, so it cannot be run.\nRun `ducky doctor` to see what this machine has."
-            );
-        };
         // The reviewer does not inherit the turn's approval mode. It was asked to
         // critique without touching anything, so autonomy it has no use for is
         // autonomy worth not granting — and plan mode is what it already does.
-        let output = adapter
-            .execute(
-                RunRequest::new(&review_prompt, cwd)
-                    .review(true)
-                    .model(Some(&model.id))
-                    .trusted(trusted),
-                narrate(progress, RunRole::Reviewer),
-            )
-            .await;
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => {
-                let _ = session.finish(SessionStatus::Failed);
-                return Err(error);
-            }
-        };
-        notify(
+        let output = execute_narrated(
+            adapter.as_ref(),
+            RunRequest::new(&review_prompt, cwd)
+                .review(true)
+                .model(Some(&model.id))
+                .trusted(trusted)
+                .approval(crate::provider::approval::ApprovalMode::Plan),
             progress,
-            ChatProgress::RunFinished {
-                role: RunRole::Reviewer,
-            },
-        );
+            RunRole::Reviewer,
+        )
+        .await?;
         Ok((Some(output), Some(model)))
     }
 
@@ -954,23 +987,34 @@ fn identity(model: &ResolvedModel) -> ModelIdentity {
     }
 }
 
-/// A sink that tags a provider's narration with the agent Ducky started it as,
-/// and relays it to the UI. Returns `None` when nobody is watching, which tells
-/// the adapter it can skip transcoding entirely.
-fn narrate(
+/// Relay every event before reporting completion or starting a successor run.
+/// Keeping the relay in this future also cancels it with the provider request.
+async fn execute_narrated(
+    adapter: &dyn AgentAdapter,
+    request: RunRequest<'_>,
     progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
     role: RunRole,
-) -> Option<EventSink> {
-    let progress = progress.clone()?;
-    let (sink, mut events) = mpsc::unbounded_channel::<RunEvent>();
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            if progress.send(ChatProgress::Event { role, event }).is_err() {
-                break;
+) -> Result<AgentOutput> {
+    let output = if let Some(progress) = progress {
+        let (sink, mut events) = mpsc::unbounded_channel::<RunEvent>();
+        let relay = async {
+            while let Some(event) = events.recv().await {
+                let _ = progress.send(ChatProgress::Event { role, event });
             }
-        }
-    });
-    Some(sink)
+        };
+        let (output, ()) = tokio::join!(adapter.execute(request, Some(sink)), relay);
+        output
+    } else {
+        adapter.execute(request, None).await
+    };
+    notify(
+        progress,
+        ChatProgress::RunFinished {
+            role,
+            success: output.as_ref().is_ok_and(|output| output.success),
+        },
+    );
+    output
 }
 
 async fn probe_statuses(
@@ -1015,7 +1059,7 @@ mod tests {
     use crate::{
         agent::event::RunEvent,
         agent::tree::AgentRun,
-        provider::{AgentEvent, QuotaKnowledge},
+        provider::{AgentEvent, EventSink, QuotaKnowledge},
         session::Turn,
     };
 
@@ -1079,9 +1123,15 @@ mod tests {
         async fn execute(
             &self,
             request: RunRequest<'_>,
-            _events: Option<EventSink>,
+            events: Option<EventSink>,
         ) -> Result<AgentOutput> {
             self.seen.lock().unwrap().push(request.prompt.to_owned());
+            if let Some(events) = events {
+                let _ = events.send(RunEvent::Started {
+                    session_id: None,
+                    model: None,
+                });
+            }
             Ok(AgentOutput {
                 provider: self.id,
                 events: vec![AgentEvent::Text(self.answer.clone())],
@@ -1089,6 +1139,37 @@ mod tests {
                 exit_code: Some(0),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn narration_is_drained_before_a_run_finishes() {
+        let provider = FakeProvider::new(ProviderId::Claude, "done");
+        let (progress, mut events) = mpsc::unbounded_channel();
+        execute_narrated(
+            provider.as_ref(),
+            RunRequest::new("hello", Path::new("/unused")),
+            &Some(progress),
+            RunRole::Primary,
+        )
+        .await
+        .unwrap();
+        let narration: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                narration.as_slice(),
+                [
+                    ChatProgress::Event {
+                        role: RunRole::Primary,
+                        event: RunEvent::Started { .. }
+                    },
+                    ChatProgress::RunFinished {
+                        role: RunRole::Primary,
+                        success: true
+                    },
+                ]
+            ),
+            "{narration:?}"
+        );
     }
 
     fn adapters(providers: Vec<Arc<FakeProvider>>) -> BTreeMap<ProviderId, Arc<dyn AgentAdapter>> {

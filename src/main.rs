@@ -20,7 +20,6 @@ struct Cli {
     yes: bool,
     #[arg(
         value_name = "PATH",
-        global = true,
         help = "Project directory for the interactive TUI"
     )]
     path: Option<PathBuf>,
@@ -138,4 +137,46 @@ async fn show_status(orchestrator: &Orchestrator, sessions: bool) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_definitions_are_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn run_help_is_displayed_without_panicking() {
+        let Err(error) = Cli::try_parse_from(["ducky", "run", "--help"]) else {
+            panic!("help should exit before running a task");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn run_accepts_a_multiword_task_and_its_own_directory() {
+        let cli = Cli::try_parse_from([
+            "ducky", "--yes", "run", "fix", "the", "parser", "--cwd", "/project",
+        ])
+        .unwrap();
+        assert!(cli.yes);
+        assert_eq!(cli.path, None);
+        let Some(Commands::Run { task, cwd, agent }) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(task, ["fix", "the", "parser"]);
+        assert_eq!(cwd, PathBuf::from("/project"));
+        assert_eq!(agent, None);
+    }
+
+    #[test]
+    fn interactive_directory_remains_a_positional_argument() {
+        let cli = Cli::try_parse_from(["ducky", "/project"]).unwrap();
+        assert_eq!(cli.path, Some(PathBuf::from("/project")));
+        assert!(cli.command.is_none());
+    }
 }

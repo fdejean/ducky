@@ -1,5 +1,6 @@
 //! One turn: sending it, watching it stream, and settling it when it ends.
 
+use super::screen::Screen;
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,22 +31,18 @@ pub(super) struct PendingPrompt {
     pub(super) input: String,
 }
 impl<'a> App<'a> {
-    pub(super) async fn submit(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    pub(super) async fn submit(&mut self, screen: &mut dyn Screen) -> Result<()> {
         let input = self.input.trim().to_owned();
         self.reset_draft();
         self.composer_focus = ComposerFocus::Input;
-        self.dispatch(input, terminal).await
+        self.dispatch(input, screen).await
     }
 
     /// Send one message, whoever composed it. Split from [`App::submit`] so a
     /// message queued during an earlier turn can be sent without disturbing the
     /// composer — the user may already be drafting the next one, and that draft
     /// is not this message.
-    pub(super) async fn dispatch(
-        &mut self,
-        input: String,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    pub(super) async fn dispatch(&mut self, input: String, screen: &mut dyn Screen) -> Result<()> {
         // A chip stands in for its paste only while the message is being
         // written. What goes to the provider — and into the transcript, which is
         // the record of what was asked — is the text itself. Done here rather
@@ -57,7 +54,7 @@ impl<'a> App<'a> {
             return Ok(());
         }
         if input.starts_with('/') {
-            self.command(&input, terminal).await;
+            self.command(&input, screen).await;
             return Ok(());
         }
         // A new Ducky task supersedes the idle native-session preview. This
@@ -74,7 +71,7 @@ impl<'a> App<'a> {
         // handed the conversation as text depends on which provider ends up
         // serving the turn, and that is not known until it is routed — nor
         // final, if the first one turns out to be out of quota.
-        self.send(PendingPrompt { input }, terminal).await
+        self.send(PendingPrompt { input }, screen).await
     }
 
     /// Send the next message queued while a turn was running, now that the
@@ -86,7 +83,7 @@ impl<'a> App<'a> {
     /// one turn at a time. A modal waiting on the user — a trust or approval
     /// question — comes first: its answer can decide whether anything is sent at
     /// all.
-    pub(super) async fn send_queued(&mut self, terminal: &mut DefaultTerminal) -> Result<bool> {
+    pub(super) async fn send_queued(&mut self, screen: &mut dyn Screen) -> Result<bool> {
         if self.queued.is_empty()
             || self.active_run.is_some()
             || self.trust_dialog.is_some()
@@ -102,7 +99,7 @@ impl<'a> App<'a> {
             return Ok(false);
         };
         let next = self.queued.remove(next);
-        self.dispatch(next.text, terminal).await?;
+        self.dispatch(next.text, screen).await?;
         Ok(true)
     }
 
@@ -114,7 +111,7 @@ impl<'a> App<'a> {
     pub(super) async fn send(
         &mut self,
         pending: PendingPrompt,
-        terminal: &mut DefaultTerminal,
+        screen: &mut dyn Screen,
     ) -> Result<()> {
         self.status = "routing request".into();
         self.activity =
@@ -126,8 +123,8 @@ impl<'a> App<'a> {
         // runs — a turn stopped by the trust question never reaches it, and a
         // checkpoint for a turn that never happened is a checkpoint that goes
         // stale waiting.
-        self.checkpoint = rewind::checkpoint(&self.cwd).await;
-        match self.wait_for_chat(pending.input.clone(), terminal).await? {
+        self.checkpoint = rewind::checkpoint(&self.conversation.cwd).await;
+        match self.wait_for_chat(pending.input.clone(), screen).await? {
             Some(Ok(result)) => {
                 self.capture_changes().await;
                 self.finish_chat(result, pending.input, first_entry);
@@ -138,7 +135,9 @@ impl<'a> App<'a> {
                 // question to answer, or they already answered it and this
                 // provider cannot work here — which is an outcome, not a crash.
                 Some(request) => {
-                    if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+                    if self.orchestrator.directory_trust(&self.conversation.cwd)
+                        == Some(Trust::Untrusted)
+                    {
                         self.status_card("Directory not trusted", request.declined());
                         self.activity = "Primary: idle".into();
                         self.status = "nothing was sent".into();
@@ -185,7 +184,7 @@ impl<'a> App<'a> {
         let Some((from, before)) = self.checkpoint.take() else {
             return; // no git here — see the trust dialog, which says so already
         };
-        self.changed = rewind::changes_since(&self.cwd, &from, &before)
+        self.changed = rewind::changes_since(&self.conversation.cwd, &from, &before)
             .await
             .ok()
             .filter(|changes| !changes.is_empty());
@@ -222,7 +221,10 @@ impl<'a> App<'a> {
         self.quota
             .insert(result.decision.lead, extract_quota(&result.primary));
         self.orchestrator.update_quota(&self.quota);
-        if let Ok(sample) = usage::capture(&result.primary, Some(&actual.display_name)) {
+        if let Ok(sample) = self
+            .orchestrator
+            .capture_usage(&result.primary, Some(&actual.display_name))
+        {
             self.session_input_tokens = self
                 .session_input_tokens
                 .saturating_add(sample.input_tokens)
@@ -250,7 +252,7 @@ impl<'a> App<'a> {
                 })
             });
             let named = model.as_ref().map(|model| model.display_name.clone());
-            if let Ok(sample) = usage::capture(&review, named.as_deref()) {
+            if let Ok(sample) = self.orchestrator.capture_usage(&review, named.as_deref()) {
                 self.session_input_tokens = self
                     .session_input_tokens
                     .saturating_add(sample.input_tokens)
@@ -279,6 +281,13 @@ impl<'a> App<'a> {
             self.reviewer_model = None;
             self.activity = format!(
                 "Primary: {} / {} · done  │  Reviewer: skipped by policy",
+                result.decision.lead, actual.display_name
+            );
+        }
+        if let Some(error) = result.reviewer_error {
+            self.status_card("Review failed", error);
+            self.activity = format!(
+                "Primary: {} / {} · done  │  Reviewer: failed",
                 result.decision.lead, actual.display_name
             );
         }
@@ -388,7 +397,7 @@ impl<'a> App<'a> {
     pub(super) async fn wait_for_chat(
         &mut self,
         input: String,
-        terminal: &mut DefaultTerminal,
+        screen: &mut dyn Screen,
     ) -> Result<Option<Result<ChatResult>>> {
         // The turn runs against the conversation as it stood when it was sent,
         // and the snapshot also frees `self` to be mutated by the narration
@@ -436,10 +445,10 @@ impl<'a> App<'a> {
                     while let Ok(progress) = progress_rx.try_recv() {
                         self.progress(progress);
                     }
-                    terminal.draw(|frame| self.draw(frame))?;
+                    screen.render(&mut |frame| self.draw(frame))?;
                 }
                 _ = ticker.tick() => {
-                    if self.running_cancel_requested()? {
+                    if self.running_cancel_requested(screen)? {
                         self.cancel_active_runs();
                         self.active_run = None;
                         self.interaction_dialog = None;
@@ -453,7 +462,7 @@ impl<'a> App<'a> {
                     // would be identical, and noise for anything reading it out.
                     ticks += 1;
                     if ticks.is_multiple_of(self.repaint_every()) {
-                        terminal.draw(|frame| self.draw(frame))?;
+                        screen.render(&mut |frame| self.draw(frame))?;
                     }
                 }
             }
@@ -523,14 +532,10 @@ impl<'a> App<'a> {
             // keeps that ending — including a failure, which this must never
             // overwrite with success.
             //
-            // It is a backstop rather than the mechanism: only the run's own
-            // `Finished` carries whether it succeeded, and only it arrives in
-            // order with the rest of the narration. Every transport still has to
-            // send one. This is here because all of them once forgot, and a
-            // transcript that spins forever over finished work is too costly a
-            // way to find that out again.
-            ChatProgress::RunFinished { role } => {
-                self.settle_run(role);
+            // Completion is sent after the provider's narration is drained and
+            // carries the execution outcome even when the stream ends early.
+            ChatProgress::RunFinished { role, success } => {
+                self.settle_run(role, success);
             }
             ChatProgress::FailingOver { failover } => {
                 // The abandoned run stays in the transcript exactly as it died.
@@ -564,13 +569,13 @@ impl<'a> App<'a> {
 
     /// Marks a run done if it never said so itself. A run that already reported
     /// its own outcome — success or failure — is left exactly as it reported it.
-    pub(super) fn settle_run(&mut self, role: RunRole) {
+    pub(super) fn settle_run(&mut self, role: RunRole, success: bool) {
         let entry = self.active_run.as_ref().and_then(|run| run.entry(role));
         if let Some(Entry::Run(run)) = entry.and_then(|entry| self.entries.get_mut(entry))
             && run.state == State::Running
         {
             run.apply(RunEvent::Finished {
-                success: true,
+                success,
                 exit_code: None,
             });
         }
@@ -598,10 +603,18 @@ impl<'a> App<'a> {
     /// and the moment it ends, so a dialog raised mid-turn has to be driven from
     /// here. `App::key` does not run again until the turn is over, and a turn
     /// blocked on an approval request never gets there on its own.
-    pub(super) fn running_cancel_requested(&mut self) -> Result<bool> {
-        while event::poll(Duration::ZERO)? {
-            match event::read()? {
+    ///
+    /// The keyboard comes through the [`Screen`] seam rather than from
+    /// crossterm directly, for the same reason the frames do: reading the real
+    /// event queue from a test means reading the test process's own stdin,
+    /// which fails with `Failed to initialize input reader` — but only when the
+    /// turn is slow enough to reach a tick, so the same test passed or failed
+    /// depending on the machine.
+    pub(super) fn running_cancel_requested(&mut self, screen: &mut dyn Screen) -> Result<bool> {
+        for event in screen.drain_events()? {
+            match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    self.keep_typing(key);
                     match running_key(
                         key,
                         self.interaction_dialog.is_some(),
@@ -612,11 +625,19 @@ impl<'a> App<'a> {
                             return Ok(true);
                         }
                         RunningKey::Cancel => return Ok(true),
+                        // Clears the draft, or leaves if it is the second in a
+                        // row — the same decision the idle reader makes, made in
+                        // the same place, so the two cannot drift apart.
+                        RunningKey::Interrupt => {
+                            if self.ctrl_c(key) {
+                                return Ok(true);
+                            }
+                        }
                         RunningKey::Dialog => self.interaction_key(key),
                         RunningKey::Edit => self.edit_composer(key),
                         RunningKey::Queued => self.queued_key(key),
                         RunningKey::Queue => self.queue_input(),
-                        RunningKey::CycleApproval => self.cycle_approval(),
+                        RunningKey::CycleApproval => self.raise_approval(),
                         RunningKey::Ignore => {}
                     }
                 }
@@ -670,6 +691,9 @@ enum RunningKey {
     Quit,
     Cancel,
     Dialog,
+    /// Ctrl+C, with nothing modal in front of it: clear the draft, or leave if
+    /// it is the second one in a row.
+    Interrupt,
     Edit,
     Queue,
     /// The queued strip has focus, or is being asked for it.
@@ -679,15 +703,27 @@ enum RunningKey {
     Ignore,
 }
 
-/// Split out from [`App::running_cancel_requested`] so the routing can be tested
-/// without a terminal: the reader around it owns a real crossterm event queue,
-/// which a test cannot feed.
+/// Split out from [`App::running_cancel_requested`] so the routing can be
+/// decided in one place, and read in one place, rather than inline in a `match`
+/// arm halfway down a run loop.
 fn running_key(key: KeyEvent, dialog_open: bool, queue_focused: bool) -> RunningKey {
     // Ctrl+D outranks the dialog, exactly as Ctrl+C used to: a modal must never
     // be able to trap the user. Ctrl+C clears the draft now, so stopping a turn
     // and abandoning Ducky are no longer neighbouring keys.
     if key.code == KeyCode::Char('d') && key.modifiers == KeyModifiers::CONTROL {
         return RunningKey::Quit;
+    }
+    // Shift+Tab outranks the dialog. The dialog is exactly where a user reaches
+    // for it — they are looking at "Approve tool call?" and decide they would
+    // rather stop being asked — and giving the key to the dialog instead spent it
+    // moving the highlight between Approve and Decline, which ←/→ already does.
+    // The mode never changed, so the next call asked again and the switch looked
+    // ignored. See [`App::raise_approval`], which also answers the question on
+    // screen when the new mode covers it.
+    if key.code == KeyCode::BackTab
+        || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
+    {
+        return RunningKey::CycleApproval;
     }
     if dialog_open {
         return RunningKey::Dialog;
@@ -702,13 +738,11 @@ fn running_key(key: KeyEvent, dialog_open: bool, queue_focused: bool) -> Running
     if key.code == KeyCode::Esc {
         return RunningKey::Cancel;
     }
-    // Match the idle composer: terminals report Shift+Tab either as BackTab or
-    // as Tab with the Shift modifier. Raised to auto-approve, the new mode also
-    // takes hold of the running turn (see [`App::auto_answer_interaction`]).
-    if key.code == KeyCode::BackTab
-        || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
-    {
-        return RunningKey::CycleApproval;
+    // Below the dialog and the strip, which both still own it: Ctrl+C clears the
+    // draft, and neither of those is one. A second press leaves — see
+    // [`App::ctrl_c`], which is where that is decided for both readers.
+    if super::is_ctrl_c(key) {
+        return RunningKey::Interrupt;
     }
     // Enter sends — but a turn is in flight, so the message is queued and goes
     // out the moment this turn ends rather than starting a second one on top of
@@ -785,15 +819,25 @@ mod tests {
     }
 
     /// Ctrl+C stops the turn's neighbour from being "throw the draft away and
-    /// leave": it edits the composer now, and must not still be an exit.
+    /// leave": one press clears the draft, and only a second one in a row is an
+    /// exit. What it must never be is a single-key exit sitting beside Esc.
     #[test]
-    fn ctrl_c_edits_rather_than_quits() {
+    fn ctrl_c_interrupts_rather_than_quitting_outright() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(running_key(ctrl_c, false, false), RunningKey::Edit);
+        assert_eq!(
+            running_key(ctrl_c, false, false),
+            RunningKey::Interrupt,
+            "one Ctrl+C clears the draft; App::ctrl_c decides what a second means"
+        );
         assert_eq!(
             running_key(ctrl_c, true, false),
             RunningKey::Dialog,
             "a dialog still owns the keyboard while it is open"
+        );
+        assert_eq!(
+            running_key(ctrl_c, false, true),
+            RunningKey::Queued,
+            "and so does the queued strip, once it has focus"
         );
     }
 

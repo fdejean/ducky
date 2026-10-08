@@ -118,9 +118,15 @@ pub fn fold(rows: impl IntoIterator<Item = UsageRow>) -> Activity {
     activity
 }
 
-/// Every usage event, oldest first.
+/// Every usage event, oldest first, from this machine's own ledger.
 pub fn rows() -> Result<Vec<UsageRow>> {
     read(&super::open()?)
+}
+
+/// The same, from a given connection — the seam a test reads through, so that
+/// opening the stats panel does not fold the developer's own history.
+pub fn rows_at(connection: &Connection) -> Result<Vec<UsageRow>> {
+    read(connection)
 }
 
 fn read(connection: &Connection) -> Result<Vec<UsageRow>> {

@@ -534,6 +534,7 @@ dependencies = [
  "clap",
  "crossterm",
  "dirs",
+ "ducky-cli",
  "nix 0.28.0",
  "portable-pty",
  "ratatui",

@@ -97,11 +97,16 @@ impl Turn {
         }
     }
 
-    /// The answer the user was given: the primary's. A reviewer's critique is
+    /// The answer the user was given: the last primary's, after any failover.
+    /// Earlier attempts remain visible but are not replayed as the answer.
+    /// A reviewer's critique is
     /// Ducky's own second opinion, and replaying it as if the assistant had said
     /// it would corrupt the context a provider is handed.
     pub fn answer(&self) -> Option<&AgentRun> {
-        self.runs.iter().find(|run| run.role == RunRole::Primary)
+        self.runs
+            .iter()
+            .rev()
+            .find(|run| run.role == RunRole::Primary)
     }
 }
 
@@ -195,30 +200,9 @@ impl Conversation {
     /// The native id is recorded against the runs, which is what lets the next
     /// message continue the provider's session rather than replaying to it.
     pub fn from_provider_chat(transcript: &ChatTranscript, cwd: PathBuf) -> Self {
-        let provider = transcript.summary.provider;
+        let cwd = transcript.summary.working_directory.clone().unwrap_or(cwd);
         let mut conversation = Self::new(cwd);
-        let mut pending: Option<String> = None;
-        for message in &transcript.messages {
-            match message.role {
-                ChatRole::User => {
-                    if let Some(prompt) = pending.replace(message.text.clone()) {
-                        // Two user messages in a row: the first was never
-                        // answered, and a turn with no answer is still a turn.
-                        conversation.turns.push(Turn::new(prompt, Vec::new()));
-                    }
-                }
-                ChatRole::Assistant => {
-                    let mut run = AgentRun::restored(provider, message.text.clone());
-                    run.session_id = Some(transcript.summary.native_id.clone());
-                    conversation
-                        .turns
-                        .push(Turn::new(pending.take().unwrap_or_default(), vec![run]));
-                }
-            }
-        }
-        if let Some(prompt) = pending {
-            conversation.turns.push(Turn::new(prompt, Vec::new()));
-        }
+        conversation.turns = native_turns(&transcript.summary, &transcript.messages);
         conversation.updated_at = transcript.summary.updated_at;
         conversation
     }
@@ -229,53 +213,44 @@ impl Conversation {
         let known = self
             .turns
             .iter()
-            .flat_map(|turn| {
-                let mut messages = vec![ChatMessage {
-                    role: ChatRole::User,
-                    text: turn.prompt.clone(),
-                }];
-                if let Some(answer) = turn.answer()
-                    && answer.provider == transcript.summary.provider
-                    && answer.session_id.as_deref() == Some(&transcript.summary.native_id)
-                {
-                    messages.push(ChatMessage {
+            .filter_map(|turn| {
+                turn.answer()
+                    .filter(|answer| {
+                        answer.provider == transcript.summary.provider
+                            && answer.session_id.as_deref() == Some(&transcript.summary.native_id)
+                    })
+                    .map(|answer| (turn, answer))
+            })
+            .flat_map(|(turn, answer)| {
+                [
+                    ChatMessage {
+                        role: ChatRole::User,
+                        text: turn.prompt.clone(),
+                    },
+                    ChatMessage {
                         role: ChatRole::Assistant,
                         text: answer.root.text(),
-                    });
-                }
-                messages
+                    },
+                ]
             })
             .collect::<Vec<_>>();
 
-        // The native store contains only this provider history, while Ducky can
-        // have failovers. Find the latest message both views share.
-        let start = transcript
-            .messages
-            .iter()
-            .enumerate()
+        // Match the longest ordered suffix of this session's known history,
+        // taking its first occurrence. A later "Done" is not evidence that its
+        // entire turn has already been imported. Suffixes also allow the native
+        // reader to return only a truncated tail of the history.
+        let start = (1..=known.len().min(transcript.messages.len()))
             .rev()
-            .find_map(|(index, message)| known.contains(message).then_some(index + 1))
+            .find_map(|length| {
+                let suffix = &known[known.len() - length..];
+                transcript
+                    .messages
+                    .windows(length)
+                    .position(|window| window == suffix)
+                    .map(|index| index + length)
+            })
             .unwrap_or_default();
-        let mut pending = None;
-        let mut added = Vec::new();
-        for message in &transcript.messages[start..] {
-            match message.role {
-                ChatRole::User => {
-                    if let Some(prompt) = pending.replace(message.text.clone()) {
-                        added.push(Turn::new(prompt, Vec::new()));
-                    }
-                }
-                ChatRole::Assistant => {
-                    let mut run =
-                        AgentRun::restored(transcript.summary.provider, message.text.clone());
-                    run.session_id = Some(transcript.summary.native_id.clone());
-                    added.push(Turn::new(pending.take().unwrap_or_default(), vec![run]));
-                }
-            }
-        }
-        if let Some(prompt) = pending {
-            added.push(Turn::new(prompt, Vec::new()));
-        }
+        let added = native_turns(&transcript.summary, &transcript.messages[start..]);
         for turn in &added {
             self.record(turn.clone());
         }
@@ -327,20 +302,22 @@ impl Conversation {
     /// one. A provider that never answered, or never told Ducky its session id,
     /// has nothing to resume.
     pub fn native_session(&self, provider: ProviderId) -> Option<&str> {
-        self.turns.iter().rev().find_map(|turn| {
-            turn.answer()
-                .filter(|run| run.provider == provider)
-                .and_then(|run| run.session_id.as_deref())
-        })
+        self.latest_answer(provider)
+            .and_then(|run| run.session_id.as_deref())
     }
 
     /// The model that provider last answered with here.
     pub fn native_model(&self, provider: ProviderId) -> Option<&ModelIdentity> {
-        self.turns.iter().rev().find_map(|turn| {
-            turn.answer()
-                .filter(|run| run.provider == provider)
-                .and_then(|run| run.root.model.as_ref())
-        })
+        self.latest_answer(provider)
+            .and_then(|run| run.root.model.as_ref())
+    }
+
+    fn latest_answer(&self, provider: ProviderId) -> Option<&AgentRun> {
+        self.turns
+            .iter()
+            .rev()
+            .filter_map(Turn::answer)
+            .find(|run| run.provider == provider)
     }
 
     /// Every provider that has served this conversation, oldest first. This is
@@ -484,6 +461,31 @@ impl Conversation {
     }
 }
 
+/// Rebuild provider prose into turns in one place, for both restore and sync.
+/// Consecutive user messages and a trailing unanswered prompt remain turns.
+fn native_turns(summary: &crate::history::ChatSummary, messages: &[ChatMessage]) -> Vec<Turn> {
+    let mut turns = Vec::new();
+    let mut pending = None;
+    for message in messages {
+        match message.role {
+            ChatRole::User => {
+                if let Some(prompt) = pending.replace(message.text.clone()) {
+                    turns.push(Turn::new(prompt, Vec::new()));
+                }
+            }
+            ChatRole::Assistant => {
+                let mut run = AgentRun::restored(summary.provider, message.text.clone());
+                run.session_id = Some(summary.native_id.clone());
+                turns.push(Turn::new(pending.take().unwrap_or_default(), vec![run]));
+            }
+        }
+    }
+    if let Some(prompt) = pending {
+        turns.push(Turn::new(prompt, Vec::new()));
+    }
+    turns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +513,125 @@ mod tests {
 
     fn conversation() -> Conversation {
         Conversation::new(PathBuf::from("/work/app"))
+    }
+
+    #[test]
+    fn a_failover_records_the_provider_that_actually_answered() {
+        let mut conversation = conversation();
+        let mut exhausted = AgentRun::restored(ProviderId::Codex, "partial work".into());
+        exhausted.session_id = Some("old-thread".into());
+        exhausted.apply(RunEvent::Finished {
+            success: false,
+            exit_code: Some(1),
+        });
+        let mut answer = AgentRun::restored(ProviderId::Claude, "finished work".into());
+        answer.session_id = Some("new-session".into());
+        let mut reviewer = AgentRun::restored(ProviderId::Codex, "review only".into());
+        reviewer.role = RunRole::Reviewer;
+        conversation.record(Turn::new(
+            "finish it".into(),
+            vec![exhausted, answer, reviewer],
+        ));
+
+        assert_eq!(
+            conversation.turns[0].answer().unwrap().root.text(),
+            "finished work"
+        );
+        assert_eq!(conversation.last_provider(), Some(ProviderId::Claude));
+        assert_eq!(
+            conversation
+                .continue_with(ProviderId::Claude, "next")
+                .resume
+                .as_deref(),
+            Some("new-session")
+        );
+        let replay = conversation.continue_with(ProviderId::Codex, "next");
+        assert!(replay.resume.is_none());
+        assert!(replay.prompt.contains("finished work"));
+        assert!(!replay.prompt.contains("partial work"));
+        assert!(!replay.prompt.contains("review only"));
+    }
+
+    #[test]
+    fn a_turn_without_a_session_id_never_resumes_an_older_session() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "first",
+            ProviderId::Claude,
+            "first answer",
+        );
+        conversation.record(Turn::new(
+            "second".into(),
+            vec![AgentRun::restored(
+                ProviderId::Claude,
+                "second answer".into(),
+            )],
+        ));
+        assert_eq!(conversation.native_session(ProviderId::Claude), None);
+        assert_eq!(conversation.native_model(ProviderId::Claude), None);
+        let next = conversation.continue_with(ProviderId::Claude, "third");
+        assert!(next.resume.is_none());
+        assert!(next.prompt.contains("first answer"));
+        assert!(next.prompt.contains("second answer"));
+    }
+
+    #[test]
+    fn native_restore_and_sync_preserve_incomplete_turns_and_recorded_directories() {
+        let mut transcript = ChatTranscript {
+            summary: ChatSummary {
+                provider: ProviderId::Codex,
+                native_id: "native-session".into(),
+                title: "chat".into(),
+                working_directory: Some(PathBuf::from("/recorded")),
+                updated_at: Utc::now(),
+                source: PathBuf::new(),
+            },
+            messages: [
+                (ChatRole::Assistant, "intro"),
+                (ChatRole::User, "unanswered"),
+                (ChatRole::User, "answered"),
+                (ChatRole::Assistant, "reply"),
+                (ChatRole::User, "pending"),
+            ]
+            .into_iter()
+            .map(|(role, text)| ChatMessage {
+                role,
+                text: text.into(),
+            })
+            .collect(),
+            truncated: true,
+        };
+        let restored = Conversation::from_provider_chat(&transcript, PathBuf::from("/fallback"));
+        assert_eq!(restored.cwd, PathBuf::from("/recorded"));
+        let mut synced = conversation();
+        synced.append_native_messages(&transcript);
+        for turns in [&restored.turns, &synced.turns] {
+            let messages = turns
+                .iter()
+                .map(|turn| {
+                    (
+                        turn.prompt.as_str(),
+                        turn.answer().map(|run| run.root.text()),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                messages,
+                [
+                    ("", Some("intro".into())),
+                    ("unanswered", None),
+                    ("answered", Some("reply".into())),
+                    ("pending", None)
+                ]
+            );
+            assert!(turns.iter().all(|turn| turn.at.is_none()));
+        }
+        transcript.summary.working_directory = None;
+        assert_eq!(
+            Conversation::from_provider_chat(&transcript, PathBuf::from("/fallback")).cwd,
+            PathBuf::from("/fallback")
+        );
     }
 
     /// The title is the first prompt until somebody says otherwise, and the
@@ -848,6 +969,84 @@ mod tests {
             conversation.turns[1].answer().unwrap().root.text(),
             "native answer"
         );
+        assert!(conversation.append_native_messages(&transcript).is_empty());
+    }
+
+    #[test]
+    fn native_sync_keeps_repeated_answers_and_even_identical_turns() {
+        for next_prompt in ["second request", "first request"] {
+            let mut conversation = conversation();
+            answered(
+                &mut conversation,
+                "first request",
+                ProviderId::Codex,
+                "Done",
+            );
+            let transcript = ChatTranscript {
+                summary: ChatSummary {
+                    provider: ProviderId::Codex,
+                    native_id: "codex-session".into(),
+                    title: "first request".into(),
+                    working_directory: None,
+                    updated_at: Utc::now(),
+                    source: PathBuf::new(),
+                },
+                messages: [
+                    (ChatRole::User, "first request"),
+                    (ChatRole::Assistant, "Done"),
+                    (ChatRole::User, next_prompt),
+                    (ChatRole::Assistant, "Done"),
+                ]
+                .into_iter()
+                .map(|(role, text)| ChatMessage {
+                    role,
+                    text: text.into(),
+                })
+                .collect(),
+                truncated: false,
+            };
+            let added = conversation.append_native_messages(&transcript);
+            assert_eq!(
+                added.len(),
+                1,
+                "repeated text must not swallow an unseen turn"
+            );
+            assert_eq!(added[0].prompt, next_prompt);
+            assert_eq!(added[0].answer().unwrap().root.text(), "Done");
+            assert!(conversation.append_native_messages(&transcript).is_empty());
+        }
+    }
+
+    #[test]
+    fn native_sync_matches_a_truncated_history_before_a_repeated_reply() {
+        let mut conversation = conversation();
+        answered(&mut conversation, "first", ProviderId::Codex, "Done");
+        answered(&mut conversation, "second", ProviderId::Codex, "Done");
+        let transcript = ChatTranscript {
+            summary: ChatSummary {
+                provider: ProviderId::Codex,
+                native_id: "codex-session".into(),
+                title: "first".into(),
+                working_directory: None,
+                updated_at: Utc::now(),
+                source: PathBuf::new(),
+            },
+            messages: [
+                (ChatRole::Assistant, "Done"),
+                (ChatRole::User, "third"),
+                (ChatRole::Assistant, "Done"),
+            ]
+            .into_iter()
+            .map(|(role, text)| ChatMessage {
+                role,
+                text: text.into(),
+            })
+            .collect(),
+            truncated: true,
+        };
+        let added = conversation.append_native_messages(&transcript);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].prompt, "third");
         assert!(conversation.append_native_messages(&transcript).is_empty());
     }
 

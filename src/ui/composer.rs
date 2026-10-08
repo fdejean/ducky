@@ -1,5 +1,6 @@
 //! The prompt line the user types into, and the status rows beneath it.
 
+use super::screen::Screen;
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,7 +831,7 @@ impl<'a> App<'a> {
     ///
     /// Only offered while nothing is running: this gives the terminal away, and
     /// the run loop is holding it for the whole of a turn.
-    pub(super) fn open_editor(&mut self, terminal: &mut DefaultTerminal) {
+    pub(super) fn open_editor(&mut self, screen: &mut dyn Screen) {
         let Some(editor) = editor::configured() else {
             self.status_card(
                 "No editor configured",
@@ -839,7 +840,7 @@ impl<'a> App<'a> {
             return;
         };
         // Give the screen back before another full-screen program takes stdin.
-        ratatui::restore();
+        screen.suspend();
         match editor::edit(&editor, &self.input) {
             Ok(draft) => {
                 self.status = format!("edited in {editor}");
@@ -853,7 +854,7 @@ impl<'a> App<'a> {
         }
         // Repaints from the state above, so the frame that comes back is already
         // the new draft rather than the one that went out.
-        self.resume_ducky_screen(terminal);
+        self.resume_ducky_screen(screen);
     }
 
     /// The prompts already sent, oldest first.

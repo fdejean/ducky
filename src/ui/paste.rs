@@ -23,6 +23,7 @@
 
 use super::*;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::execute;
 
 /// A paste held aside while a chip stands in for it in the draft.
 pub(super) struct Pasted {

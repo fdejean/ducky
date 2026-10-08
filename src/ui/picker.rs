@@ -192,21 +192,11 @@ impl ResumePicker {
     /// prose-only record of part of it.
     pub fn visible(&self) -> Vec<Restorable> {
         let needle = self.filter.to_lowercase();
-        let ducky = self
-            .conversations
+        self.conversations
             .iter()
             .cloned()
             .map(Restorable::Ducky)
-            .collect::<Vec<_>>();
-        let provider = self
-            .chats
-            .iter()
-            .cloned()
-            .map(Restorable::Provider)
-            .collect::<Vec<_>>();
-        ducky
-            .into_iter()
-            .chain(provider)
+            .chain(self.chats.iter().cloned().map(Restorable::Provider))
             .filter(|item| {
                 self.provider
                     .is_none_or(|provider| item.providers().contains(&provider))

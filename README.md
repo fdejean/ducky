@@ -138,11 +138,17 @@ composer, and `Ctrl-D` cancels and exits.
 
 An agent that delegates to a sub-agent shows it nested where it was spawned, with the task it was given and the model running it. The sub-agent stays open and streaming while it works, then folds down to one summary line—its tool count, tokens, and duration—so a long run stays readable. `/details` reveals the reasoning behind an answer. Ducky's own reviewer is drawn the same way, because it is the same thing: an agent Ducky started.
 
+Reviewers run in read-only Plan mode. If a review fails, Ducky reports the failure
+and still saves the primary agent's successful answer.
+
 ## Restoring a chat
 
 `/resume` restores a past conversation into Ducky, from any provider, whether or not Ducky started it. Every supported CLI keeps its own conversations on disk, so the picker reads those stores directly instead of a separate Ducky copy: a chat you had in plain `claude`, `codex`, or `vibe` is restorable here, and a chat you restore stays the same conversation for the provider.
 
 The picker opens over the transcript and lists the chats recorded for the current directory, newest first. Type to filter by title, provider, directory, or ID; `Ctrl-A` widens the search to every directory; `↑/↓` selects; `Enter` restores; `Esc` closes. `/resume <provider>` lists one provider's chats.
+
+Restoring a conversation from another project switches Ducky to its recorded working
+directory. Turns, trust checks, file mentions, exports, and rewind all use that directory.
 
 Restoring replaces the transcript with the stored conversation and pins the next prompt to that chat, which the provider then continues with its own context — Ducky does not replay the transcript as text. The restored chat also joins the session strip, so `Enter` on it opens the same conversation in the provider's interactive CLI.
 
@@ -154,7 +160,7 @@ Continuing a restored chat from the composer works with Claude Code, Codex, and 
 
 After Ducky receives an answer, it captures that CLI's native session/thread ID and adds the actual conversation as a dot beneath the composer. Press Down at the bottom of the transcript to focus the strip, Left/Right to choose a completed chat, and Enter to resume that exact conversation in the provider's interactive CLI. This does not discard a draft: typing returns to the composer and keeps the same keystroke. `/session <provider>` resumes the latest matching chat and `Ctrl-O` resumes the latest chat overall. Ducky stops rendering while the native CLI owns input, but keeps its screen visible until the provider's first render. When you return — by detaching or exiting — Ducky reloads that exact provider session and appends its new messages to the transcript before repainting. On exit, Ducky paints its complete frame over the provider inside a synchronized terminal update without exposing the shell or a blank clear.
 
-`Ctrl-B` returns to Ducky **without ending the session**. Quitting the provider CLI itself (its own `Ctrl-C` twice, `/exit`, and so on) closes the agent as usual; the detach key instead steps back to Ducky and leaves the provider process running. `Ctrl-C` is passed straight through so it still interrupts the provider's own work. A detached session reads as `detached` in the session strip, survives sending further Ducky messages, and re-attaches with Enter — replaying whatever it printed while you were away. Switching conversations (`/new`, `/resume`) ends a detached session, as it belongs to the chat you left.
+`Ctrl-B` returns to Ducky **without ending the session**. Quitting the provider CLI itself (its own `Ctrl-C` twice, `/exit`, and so on) closes the agent as usual; the detach key instead steps back to Ducky and leaves the provider process running. `Ctrl-C` is passed straight through so it still interrupts the provider's own work. A detached session reads as `detached` in the session strip, survives sending further Ducky messages, and re-attaches with Enter — replaying whatever it printed while you were away. Switching conversations (`/new`, `/resume`, `/fork`) ends a detached session, as it belongs to the chat you left.
 
 Exact-ID handoff is supported for Claude Code, Codex, and Mistral Vibe.
 
@@ -235,6 +241,9 @@ ducky providers doctor
 ```
 
 `ducky run` retains isolated Git worktrees, adaptive review, and central integration approval.
+Integration includes new non-ignored files and changes the provider committed, measured
+against the worktree's starting commit. Conflicting patches are refused without changing
+the primary checkout or its index; the provider's work remains in the reported worktree.
 
 ## Taking a turn back
 

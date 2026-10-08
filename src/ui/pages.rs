@@ -26,7 +26,7 @@ impl<'a> App<'a> {
             ),
             row(
                 "Working dir",
-                self.cwd.display().to_string(),
+                self.conversation.cwd.display().to_string(),
                 theme().text_muted,
             ),
             row(
@@ -40,8 +40,8 @@ impl<'a> App<'a> {
             // one it does not trust, so say so here rather than letting the user
             // meet it as a failed request.
             match (
-                is_version_controlled(&self.cwd),
-                self.orchestrator.directory_trust(&self.cwd),
+                is_version_controlled(&self.conversation.cwd),
+                self.orchestrator.directory_trust(&self.conversation.cwd),
             ) {
                 (true, _) => row("Version control", "git".to_owned(), theme().text_muted),
                 (false, Some(Trust::Trusted)) => row(

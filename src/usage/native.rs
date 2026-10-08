@@ -26,10 +26,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 /// must be the *configured* binary, not the default name, or a user who points
 /// Ducky at a wrapper script gets a status panel that silently probes the wrong
 /// thing.
+/// `cwd` is the directory the conversation is being had in. Only the Vibe
+/// collector needs it — its metric is the context of a session, and a session
+/// belongs to a directory — but it must be the directory Ducky is actually
+/// working in, or the gauge reports a conversation the user is not having.
 pub async fn probe_all(
     commands: &BTreeMap<ProviderId, String>,
+    cwd: &std::path::Path,
 ) -> BTreeMap<ProviderId, ProviderMetadata> {
     let codex_command = commands.get(&ProviderId::Codex).cloned();
+    let cwd = cwd.to_path_buf();
     let mut tasks = JoinSet::new();
     tasks.spawn(async { (ProviderId::Claude, timeout(PROBE_TIMEOUT, claude()).await) });
     tasks.spawn(async move {
@@ -38,7 +44,12 @@ pub async fn probe_all(
             timeout(PROBE_TIMEOUT, codex(codex_command)).await,
         )
     });
-    tasks.spawn(async { (ProviderId::Mistral, timeout(PROBE_TIMEOUT, mistral()).await) });
+    tasks.spawn(async move {
+        (
+            ProviderId::Mistral,
+            timeout(PROBE_TIMEOUT, mistral(cwd)).await,
+        )
+    });
     let mut result = BTreeMap::new();
     while let Some(Ok((provider, probe))) = tasks.join_next().await {
         if let Ok(Ok(metadata)) = probe {
@@ -151,16 +162,42 @@ async fn codex(command: Option<String>) -> Result<ProviderMetadata> {
     Ok(crate::usage::quota::extract(&output))
 }
 
-async fn mistral() -> Result<ProviderMetadata> {
+/// Vibe's context usage for the directory Ducky is working in.
+///
+/// `cwd` is what makes this the *user's* number. Vibe keeps every session it has
+/// ever had in one flat directory, so taking the newest of them took whichever
+/// session anywhere on the machine had been touched last — another project's,
+/// another terminal's, or one from last week. The gauge then showed a percentage
+/// that belonged to a conversation the user was not having and that never moved
+/// as the one they *were* having grew, which reads exactly like a hard-coded
+/// number. Vibe records the directory each session ran in, so the sessions for
+/// this one are the only candidates.
+async fn mistral(cwd: PathBuf) -> Result<ProviderMetadata> {
     let sessions = home(".vibe/logs/session");
     let latest = std::fs::read_dir(&sessions)
         .with_context(|| format!("reading {}", sessions.display()))?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
-        .context("Vibe has no saved sessions")?;
-    let meta = read_json(latest.path().join("meta.json"))?;
-    mistral_metadata(&meta)
+        .filter_map(|entry| {
+            let meta = read_json(entry.path().join("meta.json")).ok()?;
+            in_directory(&meta, &cwd).then_some((entry, meta))
+        })
+        .max_by_key(|(entry, _)| entry.metadata().and_then(|meta| meta.modified()).ok())
+        .context("Vibe has no saved session for this directory")?;
+    mistral_metadata(&latest.1)
+}
+
+/// Whether a Vibe session was had in `cwd`.
+///
+/// Split out for the same reason as [`mistral_metadata`]: which sessions are
+/// candidates is a decision, and it is the one that went wrong. A session that
+/// does not say where it ran is not a match — the alternative is treating an
+/// unknown directory as "probably this one", which is how an unrelated
+/// conversation's number reached the gauge in the first place.
+fn in_directory(meta: &Value, cwd: &std::path::Path) -> bool {
+    meta.pointer("/environment/working_directory")
+        .and_then(Value::as_str)
+        .is_some_and(|directory| std::path::Path::new(directory) == cwd)
 }
 
 /// What one Vibe session's `meta.json` says about its context.

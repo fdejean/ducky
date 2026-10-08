@@ -229,7 +229,7 @@ impl<'a> App<'a> {
     /// once per mention and would not be at once per keystroke, which is the
     /// reason the index exists at all rather than the search going to disk.
     pub(super) fn index_files(&mut self) {
-        self.files = index(&self.cwd);
+        self.files = index(&self.conversation.cwd);
     }
 
     /// The files matching the mention being typed, as completions.
@@ -241,7 +241,7 @@ impl<'a> App<'a> {
             items: matches(&self.files, query)
                 .into_iter()
                 .map(|path| Suggestion {
-                    description: description(&self.cwd, &path),
+                    description: description(&self.conversation.cwd, &path),
                     value: format!("@{path}"),
                 })
                 .collect(),
@@ -259,8 +259,9 @@ impl<'a> App<'a> {
     /// The user can already see the answer. A mention that resolves is drawn as
     /// one, so the style says what Enter is about to do.
     pub(super) fn mention_completed(&self) -> bool {
-        mention_at(&self.input, self.cursor)
-            .is_some_and(|(_, query)| !query.is_empty() && self.cwd.join(&query).exists())
+        mention_at(&self.input, self.cursor).is_some_and(|(_, query)| {
+            !query.is_empty() && self.conversation.cwd.join(&query).exists()
+        })
     }
 
     /// The `@`-mentions in `text` that name a file that is really there.
@@ -287,7 +288,7 @@ impl<'a> App<'a> {
                 .position(|character| character.is_whitespace())
                 .map_or(characters.len(), |offset| index + offset);
             let path = characters[index + 1..end].iter().collect::<String>();
-            if !path.is_empty() && self.cwd.join(&path).exists() {
+            if !path.is_empty() && self.conversation.cwd.join(&path).exists() {
                 ranges.push((index, end));
             }
             index = end.max(index + 1);
