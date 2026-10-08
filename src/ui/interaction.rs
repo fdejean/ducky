@@ -42,6 +42,12 @@ impl InteractionDialog {
         }
     }
 
+    /// The question on screen, and which run is waiting on it. Read when a mode
+    /// raised mid-turn turns out to answer it — see [`App::raise_approval`].
+    pub(super) fn pending(&self) -> (RunRole, &InteractionRequest) {
+        (self.role, &self.request)
+    }
+
     fn current_question(&self) -> Option<&crate::agent::interaction::Question> {
         match &self.request.kind {
             InteractionKind::Questions { questions } => questions.get(self.question),
@@ -475,6 +481,31 @@ impl<'a> App<'a> {
             let _ = sender.send(response);
         }
         true
+    }
+
+    /// Cycle the approval mode, and let the new one answer the question already
+    /// on screen if it covers it.
+    ///
+    /// Raising the mode while a provider is stopped waiting is the whole point of
+    /// the key being live mid-turn: the user is looking at the request they no
+    /// longer want to be asked about. Cycling alone would leave that one still
+    /// sitting there needing a separate keypress, so auto-approve takes it too —
+    /// through the same [`auto_response`] every later request goes through, so
+    /// the dialog and the mode can never disagree about what a mode approves.
+    pub(super) fn raise_approval(&mut self) {
+        self.cycle_approval();
+        let Some((role, request)) = self
+            .interaction_dialog
+            .as_ref()
+            .map(|dialog| dialog.pending())
+            .map(|(role, request)| (role, request.clone()))
+        else {
+            return;
+        };
+        if auto_response(self.conversation.approval, &request).is_some() {
+            self.interaction_dialog = None;
+            self.auto_answer_interaction(role, &request);
+        }
     }
 
     pub(super) fn open_interaction_dialog(&mut self, role: RunRole, request: InteractionRequest) {

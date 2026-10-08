@@ -24,7 +24,9 @@
 
 use crate::{
     agent::event::{AgentPath, RunEvent, ToolOutcome},
+    provider::metadata::ModelIdentity,
     transcode::Transcoder,
+    usage::UsageSample,
 };
 use serde_json::Value;
 
@@ -36,6 +38,25 @@ impl Transcoder for Acp {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        // A reply rather than a notification. Two of them say things no
+        // `session/update` ever does: the session's own reply names the session
+        // and the model serving it, and the reply that ends the turn is the only
+        // report of what the turn spent.
+        if let Some(result) = value.get("result") {
+            if let Some(session_id) = result.get("sessionId").and_then(Value::as_str) {
+                out.push(RunEvent::Started {
+                    session_id: Some(session_id.to_owned()),
+                    model: model(result),
+                });
+            }
+            if let Some(sample) = usage(result.get("usage")) {
+                out.push(RunEvent::Usage {
+                    path: AgentPath::root(),
+                    sample,
+                });
+            }
+            return;
+        }
         if value.get("method").and_then(Value::as_str) != Some("session/update") {
             return;
         }
@@ -96,6 +117,44 @@ impl Transcoder for Acp {
     }
 }
 
+/// The model the session is serving, from the config the agent publishes with it.
+///
+/// ACP has no field for "the model", so this reads the `model` entry of the
+/// `configOptions` an agent offers — which is where Vibe puts it, and which is
+/// the same list the user would pick from in its own UI. An agent that publishes
+/// no such option says nothing about its model, and nothing is what is reported.
+fn model(result: &Value) -> Option<ModelIdentity> {
+    let id = result
+        .get("configOptions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))?
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    Some(ModelIdentity {
+        id: id.to_owned(),
+        display_name: id.to_owned(),
+    })
+}
+
+/// What the finished turn reports it spent.
+///
+/// Vibe's counters cover the current agent process. Its ACP `load_session`
+/// restores messages into a fresh agent loop without restoring token counters.
+/// Ducky starts a fresh process for each turn, so the reply counts that turn,
+/// including its tool iterations, rather than earlier turns in the restored chat.
+fn usage(usage: Option<&Value>) -> Option<UsageSample> {
+    let usage = usage?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (input, output) = (count("inputTokens"), count("outputTokens"));
+    (input > 0 || output > 0).then(|| UsageSample {
+        input_tokens: input,
+        output_tokens: output,
+        ..UsageSample::default()
+    })
+}
+
 fn call_id(update: &Value) -> Option<String> {
     update
         .get("toolCallId")
@@ -154,6 +213,50 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn session_reply_reports_the_native_id_and_actual_model() {
+        let out = events(&[json!({"jsonrpc": "2.0", "id": 2, "result": {
+            "sessionId": "native-chat",
+            "configOptions": [{"id": "model", "currentValue": "devstral"}]
+        }})]);
+        assert!(
+            matches!(out.as_slice(), [RunEvent::Started { session_id: Some(id), model: Some(model) }]
+            if id == "native-chat" && model.id == "devstral")
+        );
+    }
+
+    #[test]
+    fn final_reply_reports_usage_without_inventing_missing_fields() {
+        let out = events(&[json!({"jsonrpc": "2.0", "id": 4, "result": {
+            "stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 17}
+        }})]);
+        assert!(matches!(out.as_slice(), [RunEvent::Usage { path, sample }]
+            if path.is_root() && sample.input_tokens == 120 && sample.output_tokens == 17
+                && sample.cache_tokens == 0 && sample.cost_usd == 0.0));
+        for usage in [
+            Value::Null,
+            json!({}),
+            json!({"inputTokens": -1, "outputTokens": "17"}),
+        ] {
+            assert!(events(&[json!({"result": {"usage": usage}})]).is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_model_is_not_guessed() {
+        for options in [
+            Value::Null,
+            json!([]),
+            json!([{"id": "model", "currentValue": ""}]),
+        ] {
+            let out = events(&[json!({"result": {"sessionId": "s", "configOptions": options}})]);
+            assert!(matches!(
+                out.as_slice(),
+                [RunEvent::Started { model: None, .. }]
+            ));
+        }
     }
 
     /// The id ties the two halves together, which is what lets the transcript

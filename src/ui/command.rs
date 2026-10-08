@@ -1,5 +1,6 @@
 //! Slash commands: the registry, completion, and what each one does.
 
+use super::screen::Screen;
 use super::*;
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
@@ -78,7 +79,7 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("Ctrl+↑/↓", "Scroll the transcript one line"),
     ("PgUp/PgDn", "Scroll the transcript half a screen"),
     ("Esc", "Stop the running turn"),
-    ("Ctrl+C", "Clear the composer"),
+    ("Ctrl+C", "Clear the composer; twice in a row, exit Ducky"),
     ("Ctrl+D", "Exit Ducky, when the composer is empty"),
 ];
 #[derive(Clone)]
@@ -175,7 +176,7 @@ pub(super) fn provider_list(providers: &[ProviderId], empty: &str) -> String {
         .join(", ")
 }
 impl<'a> App<'a> {
-    pub(super) async fn command(&mut self, input: &str, terminal: &mut DefaultTerminal) {
+    pub(super) async fn command(&mut self, input: &str, screen: &mut dyn Screen) {
         let mut parts = input.split_whitespace();
         let command = parts.next().unwrap_or("");
         match command {
@@ -215,7 +216,10 @@ impl<'a> App<'a> {
                     let provider = value.parse().ok();
                     self.status_card(
                         "Observed usage",
-                        usage::format(provider).unwrap_or_else(|e| format!("Unavailable: {e}")),
+                        self.orchestrator
+                            .usage_database()
+                            .and_then(|ledger| usage::format_at(&ledger, provider))
+                            .unwrap_or_else(|e| format!("Unavailable: {e}")),
                     );
                 }
                 None => {
@@ -332,7 +336,7 @@ impl<'a> App<'a> {
                     },
                     None => None,
                 };
-                self.open_latest_session(requested, terminal).await;
+                self.open_latest_session(requested, screen).await;
             }
             "/resume" => match parts.next().map(str::parse::<ProviderId>) {
                 Some(Ok(provider)) => self.open_resume_picker(Some(provider)),

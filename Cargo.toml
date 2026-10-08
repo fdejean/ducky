@@ -47,6 +47,13 @@ manual_let_else = "warn"
 # Rejecting a lint is cheaper than carrying an `#[allow]` that outlives its
 # reason.
 
+# `harness` exposes `ui::screen::TestScreen` and `ui::harness::Harness` — the
+# seam the end-to-end tests drive the interface through. It is off for the
+# binary, and turned on for the test build by the self dev-dependency below, so
+# `cargo test` gets it without anyone having to remember a flag.
+[features]
+harness = ["dep:tempfile"]
+
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
@@ -63,9 +70,13 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+# Only for the `harness` feature: the end-to-end tests give the interface its
+# own store in its own directory, so they never touch the user's history.
+tempfile = { version = "3.24", optional = true }
 tokio = { version = "1.49", features = ["macros", "process", "rt-multi-thread", "io-util", "signal", "sync", "time"] }
 toml = "0.9"
 uuid = { version = "1.20", features = ["v4", "serde"] }
 
 [dev-dependencies]
 tempfile = "3.24"
+ducky-cli = { path = ".", features = ["harness"] }

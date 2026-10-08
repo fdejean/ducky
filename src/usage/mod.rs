@@ -45,8 +45,17 @@ pub struct UsageSummary {
 /// the one that was asked for and is never in the usage numbers themselves. It
 /// is passed in because only the caller, holding the finished run, knows it.
 pub fn capture(output: &AgentOutput, model: Option<&str>) -> Result<UsageSample> {
+    capture_at(&open()?, output, model)
+}
+
+/// Capture a completed run in the supplied ledger.
+pub fn capture_at(
+    connection: &Connection,
+    output: &AgentOutput,
+    model: Option<&str>,
+) -> Result<UsageSample> {
     let sample = sample(output);
-    record(output.provider, model, &sample)?;
+    record_at(connection, output.provider, model, &sample)?;
     Ok(sample)
 }
 
@@ -109,8 +118,17 @@ fn sample(output: &AgentOutput) -> UsageSample {
     sample
 }
 
+/// Every provider's totals, from the ledger Ducky writes to on this machine.
 pub fn summaries() -> Result<Vec<UsageSummary>> {
-    let connection = open()?;
+    summaries_at(&open()?)
+}
+
+/// The same, from a given connection.
+///
+/// The seam. `summaries` reads the user's own ledger in their data directory,
+/// which a test must never do — see AGENTS.md. Anything that wants to show
+/// these figures takes a connection so a test can hand it a different one.
+pub fn summaries_at(connection: &Connection) -> Result<Vec<UsageSummary>> {
     let mut statement = connection.prepare("SELECT provider, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_tokens),0), COALESCE(SUM(cost_usd),0), MAX(captured_at), MAX(reset_at), MAX(limit_status) FROM usage_events GROUP BY provider ORDER BY provider")?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -149,7 +167,12 @@ pub fn summaries() -> Result<Vec<UsageSummary>> {
 }
 
 pub fn format(provider: Option<ProviderId>) -> Result<String> {
-    let rows = summaries()?
+    format_at(&open()?, provider)
+}
+
+/// Format observed usage from the supplied ledger.
+pub fn format_at(connection: &Connection, provider: Option<ProviderId>) -> Result<String> {
+    let rows = summaries_at(connection)?
         .into_iter()
         .filter(|row| provider.is_none_or(|id| row.provider == id))
         .collect::<Vec<_>>();
@@ -203,12 +226,19 @@ pub fn format(provider: Option<ProviderId>) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn record(provider: ProviderId, model: Option<&str>, sample: &UsageSample) -> Result<()> {
-    open()?.execute("INSERT INTO usage_events (provider,model,captured_at,input_tokens,output_tokens,cache_tokens,cost_usd,reset_at,limit_status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![provider.to_string(), model, Utc::now().to_rfc3339(), sample.input_tokens as i64, sample.output_tokens as i64, sample.cache_tokens as i64, sample.cost_usd, sample.reset_at, sample.limit_status])?;
+/// Write one usage event to a given ledger — the seam, so that a test can seed
+/// figures for a panel to show without writing to the user's own history.
+pub fn record_at(
+    connection: &Connection,
+    provider: ProviderId,
+    model: Option<&str>,
+    sample: &UsageSample,
+) -> Result<()> {
+    connection.execute("INSERT INTO usage_events (provider,model,captured_at,input_tokens,output_tokens,cache_tokens,cost_usd,reset_at,limit_status) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![provider.to_string(), model, Utc::now().to_rfc3339(), sample.input_tokens as i64, sample.output_tokens as i64, sample.cache_tokens as i64, sample.cost_usd, sample.reset_at, sample.limit_status])?;
     Ok(())
 }
 
-pub(super) fn open() -> Result<Connection> {
+pub fn open() -> Result<Connection> {
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ducky");
@@ -216,7 +246,7 @@ pub(super) fn open() -> Result<Connection> {
     open_at(&base.join("ducky.db"))
 }
 
-pub(super) fn open_at(path: &std::path::Path) -> Result<Connection> {
+pub fn open_at(path: &std::path::Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
     connection.execute_batch("CREATE TABLE IF NOT EXISTS usage_events (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, captured_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cache_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, reset_at INTEGER, limit_status TEXT);")?;
     // `model` arrived after the table did. Rows written before it stay, and read

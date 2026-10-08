@@ -10,6 +10,8 @@ mod diff;
 mod editor;
 pub mod format;
 pub mod gauge;
+#[cfg(any(test, feature = "harness"))]
+pub mod harness;
 pub mod interaction;
 mod markdown;
 mod mention;
@@ -18,6 +20,7 @@ pub mod pages;
 pub mod panel;
 mod paste;
 mod restore;
+pub mod screen;
 pub mod session;
 pub mod stats;
 pub mod theme;
@@ -36,6 +39,7 @@ use mention::*;
 use panel::*;
 use paste::*;
 use restore::*;
+use screen::Screen;
 use stats::*;
 use theme::*;
 use toast::*;
@@ -69,13 +73,9 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
-    DefaultTerminal, Frame,
+    Frame,
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
@@ -378,6 +378,17 @@ impl<'a> App<'a> {
     }
 }
 
+/// How long a first Ctrl+C keeps counting, so that a second one means "leave".
+///
+/// Long enough to be a deliberate answer to the hint, short enough that a
+/// Ctrl+C minutes later is not still half of an exit nobody remembers starting.
+const DOUBLE_CTRL_C_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Ctrl+C, which both keyboard readers have to recognise before dispatching.
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL
+}
+
 struct App<'a> {
     orchestrator: &'a Orchestrator,
     catalog: ModelCatalog,
@@ -496,6 +507,20 @@ struct App<'a> {
     /// it. Captured in `send`, because it has to be read off disk before the
     /// next turn touches anything, and `record_turn` cannot await.
     changed: Option<Changes>,
+    /// When the first Ctrl+C of a possible double-press was seen, if it is still
+    /// recent enough for a second one to mean "leave".
+    ///
+    /// One field rather than a flag beside a time: "armed" *is* "there is a
+    /// recent enough press", and two fields can disagree about it.
+    ///
+    /// Ctrl+C used to be the way out. It stopped being one so that a half-typed
+    /// prompt could be thrown away without also throwing away the session —
+    /// but that left the exit on Ctrl+D alone, which only works from an empty
+    /// composer, so a user with a draft they no longer wanted had no key that
+    /// left. Double-press gives the exit back without giving back the accident:
+    /// the first press still only clears, and says on screen what a second one
+    /// would do.
+    ctrl_c_armed: Option<Instant>,
 }
 
 /// What the draw measured of the transcript, for the keys that need a geometry
@@ -540,6 +565,7 @@ pub async fn run(orchestrator: &Orchestrator, cwd: PathBuf) -> Result<()> {
     // Borrow the window's name for as long as Ducky has the window.
     notify::push_title();
     let result = App::new(orchestrator, cwd).run(&mut terminal).await;
+    // `run` takes `&mut dyn Screen`; `DefaultTerminal` is the production one.
     notify::pop_title();
     disable_bracketed_paste();
     ratatui::restore();
@@ -604,23 +630,73 @@ impl<'a> App<'a> {
             title: String::new(),
             checkpoint: None,
             changed: None,
+            ctrl_c_armed: None,
         }
     }
-    async fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+
+    /// Ctrl+C, in both readers: clear the composer, or leave if this is the
+    /// second press in a row. Answers whether Ducky is leaving.
+    ///
+    /// The clearing is `composer_key`'s, not a second copy of it here: Ctrl+C is
+    /// already an editing key (see `composer.rs`), and the only thing this adds
+    /// is what a *repeated* one means.
+    pub(super) fn ctrl_c(&mut self, key: KeyEvent) -> bool {
+        if self
+            .ctrl_c_armed
+            .is_some_and(|first| first.elapsed() < DOUBLE_CTRL_C_TIMEOUT)
+        {
+            self.quit = true;
+            return true;
+        }
+        self.toast(ToastLevel::Info, "Press Ctrl+C again to quit".to_string());
+        self.ctrl_c_armed = Some(Instant::now());
+        self.composer_key(key);
+        false
+    }
+
+    /// Any key that is not Ctrl+C takes back a half-pressed exit.
+    ///
+    /// Without this, a user who pressed Ctrl+C, carried on typing, and pressed
+    /// it again to clear *that* draft would leave instead — losing the very
+    /// text they were trying to clear. The second press only means "leave" when
+    /// nothing happened in between, which is what makes it a double-press
+    /// rather than two unrelated presses that happened to be close together.
+    fn keep_typing(&mut self, key: KeyEvent) {
+        if !is_ctrl_c(key) {
+            self.ctrl_c_armed = None;
+        }
+    }
+
+    /// Forget a first Ctrl+C that was never followed up, and say whether
+    /// anything changed — the hint it put on screen has to come down with it.
+    fn disarm_ctrl_c(&mut self) -> bool {
+        let expired = self
+            .ctrl_c_armed
+            .is_some_and(|first| first.elapsed() >= DOUBLE_CTRL_C_TIMEOUT);
+        if expired {
+            self.ctrl_c_armed = None;
+        }
+        expired
+    }
+
+    async fn run(mut self, screen: &mut dyn Screen) -> Result<()> {
         self.refresh_status();
-        terminal.draw(|frame| self.draw(frame))?;
+        screen.render(&mut |frame| self.draw(frame))?;
         while !self.quit {
             let mut redraw = self.finish_status_refresh().await;
             redraw |= self.finish_history_scan().await;
             // A toast going out is a change to the screen that nobody pressed a
             // key for, and this loop only paints when something has happened.
             redraw |= self.expire_toasts();
+            // A first Ctrl+C that was never followed up stops counting, and the
+            // hint it raised has to come down with it.
+            redraw |= self.disarm_ctrl_c();
             // Drain every pending event. A resize must repaint on its own, so it
             // cannot wait for the next keypress to reach `draw`.
             while event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     Event::Key(key) => {
-                        self.key(key, terminal).await?;
+                        self.key(key, screen).await?;
                         redraw = true;
                     }
                     // Text, arriving all at once because the terminal was asked
@@ -643,14 +719,14 @@ impl<'a> App<'a> {
             // A message the user sent mid-turn waits here until the provider is
             // free, then goes out on its own.
             if !self.quit {
-                redraw |= self.send_queued(terminal).await?;
+                redraw |= self.send_queued(screen).await?;
             }
             if redraw {
                 // Beside the draw rather than inside it: this is the frame the
                 // window is showing, and the title is what the window is called.
                 // It only writes when the answer changes.
                 self.refresh_title();
-                terminal.draw(|frame| self.draw(frame))?;
+                screen.render(&mut |frame| self.draw(frame))?;
             }
         }
         Ok(())
@@ -671,10 +747,11 @@ impl<'a> App<'a> {
         }
     }
 
-    async fn key(&mut self, key: KeyEvent, terminal: &mut DefaultTerminal) -> Result<()> {
+    async fn key(&mut self, key: KeyEvent, screen: &mut dyn Screen) -> Result<()> {
         if key.kind != KeyEventKind::Press {
             return Ok(());
         }
+        self.keep_typing(key);
         // Ctrl+D is the way out, and it is checked before every modal because a
         // dialog must never be able to trap the user. It took this job from
         // Ctrl+C, which now clears the composer.
@@ -696,7 +773,7 @@ impl<'a> App<'a> {
             return Ok(());
         }
         if self.trust_dialog.is_some() {
-            self.trust_key(key, terminal).await?;
+            self.trust_key(key, screen).await?;
             return Ok(());
         }
         // The picker is modal: it owns every key, including the characters that
@@ -709,8 +786,16 @@ impl<'a> App<'a> {
             self.panel_key(key);
             return Ok(());
         }
+        // Below every modal, and deliberately: unlike Ctrl+D, Ctrl+C is not the
+        // key that must never be trapped. It clears the composer, and there is
+        // no composer to clear while a dialog, the picker or the panel has the
+        // screen — so those keep it, and it means "leave" only out here.
+        if is_ctrl_c(key) {
+            self.ctrl_c(key);
+            return Ok(());
+        }
         if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL {
-            self.open_latest_session(None, terminal).await;
+            self.open_latest_session(None, screen).await;
             return Ok(());
         }
         if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
@@ -721,7 +806,7 @@ impl<'a> App<'a> {
         // another program. Readline spells this Ctrl+X Ctrl+E, and Ducky has no
         // chords to spell it with.
         if key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL {
-            self.open_editor(terminal);
+            self.open_editor(screen);
             return Ok(());
         }
         // Ctrl+Q reaches the queued strip, and the strip owns the keyboard once
@@ -743,7 +828,7 @@ impl<'a> App<'a> {
                         .min(self.provider_sessions().len().saturating_sub(1));
                 }
                 KeyCode::Enter => {
-                    self.open_session_at(self.session_selection, terminal).await;
+                    self.open_session_at(self.session_selection, screen).await;
                 }
                 // The session strip is a shortcut, not a modal control. Keep
                 // the draft available: a printable or editing key returns to
@@ -799,7 +884,7 @@ impl<'a> App<'a> {
                 if self.enter_completes(&completions) {
                     self.apply_completion(&completions)
                 } else {
-                    self.submit(terminal).await?
+                    self.submit(screen).await?
                 }
             }
             (KeyCode::Up, _) if !completions.is_empty() => {
@@ -839,7 +924,11 @@ impl<'a> App<'a> {
             (KeyCode::Down, _) if self.browsing_history() => self.history_next(),
             (KeyCode::Up, _) if self.is_multiline() => self.move_line_up(),
             (KeyCode::Down, _) if self.is_multiline() => self.move_line_down(),
-            (KeyCode::Up, _) if self.input.is_empty() && self.has_history() => {
+            (KeyCode::Up, _)
+                if self.input.is_empty()
+                    && self.has_history()
+                    && matches!(self.scroll, ScrollState::Follow) =>
+            {
                 self.history_previous()
             }
             (KeyCode::Up, _) => self.scroll_by_hand(self.scroll.up(2)),

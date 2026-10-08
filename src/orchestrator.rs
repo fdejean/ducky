@@ -68,6 +68,9 @@ pub struct Orchestrator {
     routing: Mutex<RoutingState>,
     /// The directories the user has vouched for, and those they have refused.
     trust: Mutex<TrustStore>,
+    /// Where to read observed usage from. `None` is this machine's own ledger.
+    usage_database: Option<PathBuf>,
+    native_usage_enabled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -277,7 +280,41 @@ impl Orchestrator {
             catalog: ModelCatalog::default(),
             routing: Mutex::new(RoutingState::default()),
             trust: Mutex::new(TrustStore::default()),
+            usage_database: None,
+            native_usage_enabled: true,
         }
+    }
+
+    /// Read the usage ledger from `path` rather than from this machine's own.
+    ///
+    /// The panels show observed usage, and `usage::open` finds that in the
+    /// user's data directory — so a test that opens `/usage` or `/stats` folds
+    /// the developer's real history into its assertions unless it says
+    /// otherwise. See AGENTS.md: every file Ducky owns has a seam, and this is
+    /// the one the interface was missing.
+    #[must_use]
+    pub fn with_usage_database(mut self, path: PathBuf) -> Self {
+        self.usage_database = Some(path);
+        self
+    }
+
+    /// A connection to whichever usage ledger this orchestrator reads.
+    pub fn usage_database(&self) -> Result<rusqlite::Connection> {
+        match &self.usage_database {
+            Some(path) => crate::usage::open_at(path),
+            None => crate::usage::open(),
+        }
+    }
+
+    /// Disable account and provider-session probes for an isolated fixture.
+    #[must_use]
+    pub fn without_native_usage(mut self) -> Self {
+        self.native_usage_enabled = false;
+        self
+    }
+
+    pub(crate) fn native_usage_enabled(&self) -> bool {
+        self.native_usage_enabled
     }
 
     /// The remembered trust answers this orchestrator honours and adds to.

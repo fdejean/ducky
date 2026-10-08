@@ -37,12 +37,77 @@ and a test that skips one is reading or writing the developer's own: `Store::ope
 `usage::open_at`. `usage::sample`, `native::claude_windows` and
 `native::mistral_metadata` are pure and need no seam at all — prefer those.
 
+A seam that exists is not a seam that is *used*. `usage::open_at` was on that list
+while every caller in the interface went through `usage::open`, which finds the ledger
+in the user's data directory — so opening `/stats` in a test folded the developer's own
+history into the panel, and the test passed either way. The figures on screen came from
+whoever ran it. Reading is as much of a violation as writing, and it is the quieter one:
+a test that writes somewhere it should not eventually corrupts something and gets found,
+while a test that reads just quietly asserts against the wrong machine. `usage` now has
+`summaries_at`, `activity::rows_at`, `record_at`, `capture_at` and `format_at` beside the real-path versions, and
+`Orchestrator::with_usage_database` is what the interface reads through. **When adding a
+seam, grep for the unseamed call and change it too**, or the seam is decoration.
+
 `Orchestrator::with_adapters` supplies the providers. It is the seam that makes the
 turn itself testable — routing, failover, and the reviewer — without an executable on
 disk, and `orchestrator.rs`'s `FakeProvider` is the stand-in to copy. Note the split
 in what proves what: the shell scripts in `tests/failover_integration.rs` are there
 because *that* file is proving Ducky drives a real child process; a unit test about
 which provider Ducky picks gains nothing from a subprocess but a way to fail.
+
+### The interface has a seam too, and the keyboard is behind it
+
+`ui/screen.rs` puts the terminal behind a `Screen` trait — `render`, `suspend`,
+`resume`, `drain_events` — so `App::key` can be driven without one. `ui/harness.rs` is what
+a test drives it with: a `Fixture` owning a temporary store and directory, and a
+`Harness` that presses real `KeyEvent`s into the same `App::key` the event loop calls
+and paints into an in-memory buffer. Both are behind the `harness` feature, which the
+self dev-dependency in `Cargo.toml` turns on for the test build, so `cargo test` gets
+them and the shipped binary does not.
+
+The `tests/e2e_*.rs` files use it. They exist because of a specific failure: **every
+piece of the interface was unit-tested and the arbitration between them was not.**
+`App::key` resolves Up into five different things in order, and `src/ui/mod.rs` — the
+file that does it — had no tests at all, because `key` took a `DefaultTerminal`. That
+is how Up shipped meaning both "walk the prompt history" and "scroll the transcript",
+with the history winning every time, so the transcript could not be scrolled at all.
+
+So: **assert on the frame, not on the field.** `app.scroll` was correct throughout that
+bug; the key never reached it. `Harness::text` is the honest question. Reserve
+`Harness::composer` for saying what was typed.
+
+| File | Proves |
+|---|---|
+| `tests/e2e_keys.rs` | The overloaded keys resolve to one thing each |
+| `tests/e2e_modals.rs` | Exactly one surface owns the keyboard at a time |
+| `tests/e2e_composer.rs` | The editing keys, and `@` mentions |
+| `tests/e2e_commands.rs` | A slash command typed and sent reaches its command |
+| `tests/e2e_panels.rs` | The panels show the figures the store really holds |
+| `tests/e2e_exit.rs` | Ducky can be left, and not by accident |
+| `tests/e2e_turn.rs` | A prompt typed and sent comes back answered and recorded |
+| `tests/e2e_running.rs` | The keys that only exist while a provider is working |
+
+Fixtures replace the CLI adapters, disable native account/session probes with
+`Orchestrator::without_native_usage`, and use their own usage ledger for both reads
+and completed-turn writes. A panel refresh must never probe real credentials or
+provider sessions from a test.
+
+`Fixture::store`, `Fixture::seed_usage` and `Fixture::working_directory` are how a test
+gives the interface something to show. All three have to be used **before**
+`Fixture::harness`: the panels read their figures once, when the interface is built.
+
+**Ducky reads the keyboard from two places, and they have to agree.** `App::key` reads it
+when nothing is happening; a running turn reads it itself, on a 100ms tick, because
+`App::key` does not return until the turn it started has finished. That second reader is
+why `Ctrl+C` once disarmed an exit when idle and armed one mid-turn. A test reaches it
+with `Harness::queue_key` — pressed keys go to the idle reader, queued ones to the turn —
+and needs `Fixture::answering_slowly`, because a turn that answers instantly never reaches
+a tick. Use `queue_key_after(1, ..)` for anything about the turn itself: the ticker's first
+tick fires before the provider has been asked anything.
+
+A new test here is worth writing when a key means two things, or when a surface claims
+the keyboard. A test that presses one key and asserts one field belongs in `src/ui/`
+beside the code, where the other 557 are.
 
 For a manual UI smoke test:
 

@@ -1,5 +1,6 @@
 //! The dialog that asks whether a provider may work in this directory.
 
+use super::screen::Screen;
 use super::*;
 
 /// The "do you trust this directory?" question, waiting on an answer.
@@ -98,22 +99,18 @@ impl<'a> App<'a> {
     ///
     /// Enter answers with the focused button, which starts on "No": a safety
     /// question must not be answerable by a reflex Enter.
-    pub(super) async fn trust_key(
-        &mut self,
-        key: KeyEvent,
-        terminal: &mut DefaultTerminal,
-    ) -> Result<()> {
+    pub(super) async fn trust_key(&mut self, key: KeyEvent, screen: &mut dyn Screen) -> Result<()> {
         let Some(dialog) = self.trust_dialog.as_mut() else {
             return Ok(());
         };
         if press(dialog, key) {
-            self.answer_trust(terminal).await?;
+            self.answer_trust(screen).await?;
         }
         Ok(())
     }
 
     /// Records the answer, then resends the prompt the question interrupted.
-    pub(super) async fn answer_trust(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+    pub(super) async fn answer_trust(&mut self, screen: &mut dyn Screen) -> Result<()> {
         let Some(dialog) = self.trust_dialog.take() else {
             return Ok(());
         };
@@ -141,7 +138,7 @@ impl<'a> App<'a> {
         };
         // The user said yes to the question the prompt raised, so send it.
         match dialog.pending {
-            Some(pending) => self.send(pending, terminal).await,
+            Some(pending) => self.send(pending, screen).await,
             None => Ok(()),
         }
     }

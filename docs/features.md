@@ -141,7 +141,7 @@ features: `/exit` and `/q` for `/quit`; `/clear` for `/new`; `/keys` and `/?` fo
 | `Ctrl+↑/↓` | Scroll the transcript one line |
 | `PgUp/PgDn` | Scroll the transcript half a screen |
 | `Esc` | Stop the running turn |
-| `Ctrl+C` | Clear the composer |
+| `Ctrl+C` | Clear the composer; twice in a row, exit Ducky |
 | `Ctrl+D` | Exit Ducky, when the composer is empty |
 
 **Also bound, and not in the table** because they belong to one surface rather than to

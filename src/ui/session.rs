@@ -1,5 +1,6 @@
 //! The provider-native session strip, and handing the terminal to a provider CLI.
 
+use super::screen::Screen;
 use super::*;
 
 #[derive(Clone)]
@@ -16,7 +17,7 @@ impl<'a> App<'a> {
     pub(super) async fn open_latest_session(
         &mut self,
         requested: Option<ProviderId>,
-        terminal: &mut DefaultTerminal,
+        screen: &mut dyn Screen,
     ) {
         let index = self
             .provider_sessions()
@@ -33,10 +34,10 @@ impl<'a> App<'a> {
             return;
         };
         self.session_selection = index;
-        self.open_session_at(index, terminal).await;
+        self.open_session_at(index, screen).await;
     }
 
-    pub(super) async fn open_session_at(&mut self, index: usize, terminal: &mut DefaultTerminal) {
+    pub(super) async fn open_session_at(&mut self, index: usize, screen: &mut dyn Screen) {
         let Some(session) = self.provider_sessions().get(index).cloned() else {
             return;
         };
@@ -83,7 +84,7 @@ impl<'a> App<'a> {
         // Keep Ducky's alternate screen visible during the provider's cold start.
         // The native CLI inherits the same TTY and replaces this screen with its
         // first render, avoiding a flash of the underlying shell in between.
-        let _ = terminal.draw(|frame| self.draw(frame));
+        let _ = screen.render(&mut |frame| self.draw(frame));
 
         // Prefer a live session the user detached from, then a prewarm, then a
         // cold launch. A detach outcome always parks the session in the dedicated
@@ -170,7 +171,7 @@ impl<'a> App<'a> {
                 );
                 // The live session is parked in its own slot; the prewarm slot is
                 // untouched, so there is nothing to re-warm here.
-                self.resume_ducky_screen(terminal);
+                self.resume_ducky_screen(screen);
                 return;
             }
             Ok(SessionOutcome::Exited(status)) if status.success() => {
@@ -208,22 +209,13 @@ impl<'a> App<'a> {
         if session.provider == ProviderId::Claude {
             self.prewarm_session(index);
         }
-        self.resume_ducky_screen(terminal);
+        self.resume_ducky_screen(screen);
     }
 
-    pub(super) fn resume_ducky_screen(&mut self, terminal: &mut DefaultTerminal) {
-        // Never leave the alternate screen here: doing so exposes the shell for
-        // a frame. Hold terminal rendering while Ducky reasserts raw/alternate
-        // mode and paints its complete replacement frame.
-        let mut stdout = std::io::stdout();
-        let _ = execute!(stdout, BeginSynchronizedUpdate);
-        *terminal = ratatui::init();
-        // The program that had this terminal in between left it however it
-        // liked, and `ratatui::init` does not ask for bracketed paste.
-        enable_bracketed_paste();
-        // It will have named the window after itself, too. Forget what Ducky
-        // last set so the next frame says it again rather than deciding the
-        // title is already right.
+    pub(super) fn resume_ducky_screen(&mut self, screen: &mut dyn Screen) {
+        // The program that had the screen will have named the window after
+        // itself. Forget what Ducky last set so the next frame says it again
+        // rather than deciding the title is already right.
         self.title.clear();
         for _ in 0..8 {
             if !event::poll(Duration::ZERO).unwrap_or(false) {
@@ -231,8 +223,9 @@ impl<'a> App<'a> {
             }
             let _ = event::read();
         }
-        let _ = terminal.draw(|frame| self.draw(frame));
-        let _ = execute!(stdout, EndSynchronizedUpdate);
+        // Reasserting raw mode and painting the replacement frame is one atomic
+        // step, and it belongs to the screen: see `Screen::resume`.
+        screen.resume(&mut |frame| self.draw(frame));
     }
 
     pub(super) fn prewarm_session(&mut self, index: usize) {
