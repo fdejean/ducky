@@ -44,7 +44,7 @@ Alt+↑/↓             Jump to the previous / next message
 Ctrl+↑/↓            Scroll the transcript one line
 PgUp/PgDn           Scroll the transcript half a screen
 Esc                 Stop the running turn
-Ctrl+C              Clear the composer
+Ctrl+C              Clear the composer; twice in a row, exit Ducky
 Ctrl+D              Exit
 ```
 
@@ -134,7 +134,8 @@ Ducky redraws on every terminal resize rather than waiting for the next keystrok
 The conversation uses a transcript-first layout with a single bordered composer. Its empty state gets a small ASCII Ducky welcome; it scrolls away with the conversation rather than becoming a persistent header. Compact lines beneath the composer show the active provider/model, effort tier, session input/output tokens, and the selected provider's remaining quota. Vibe is labeled as context remaining because its available percentage is a session-context metric, not subscription quota.
 
 An answer is written into the transcript as the agent produces it, not after the provider exits. While a request is running, Ducky animates routing inside the answer area, and each agent then narrates itself: its prose as it arrives, its tool calls as they start and finish, and its elapsed time and tokens when it is done. Press `Esc` to cancel the active provider process — and only that: `Ctrl-C` clears the
-composer, and `Ctrl-D` cancels and exits.
+composer, a second consecutive `Ctrl-C` within two seconds cancels and exits,
+and `Ctrl-D` cancels and exits. Typing another key disarms the double-press exit.
 
 An agent that delegates to a sub-agent shows it nested where it was spawned, with the task it was given and the model running it. The sub-agent stays open and streaming while it works, then folds down to one summary line—its tool count, tokens, and duration—so a long run stays readable. `/details` reveals the reasoning behind an answer. Ducky's own reviewer is drawn the same way, because it is the same thing: an agent Ducky started.
 

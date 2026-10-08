@@ -206,7 +206,10 @@ impl<'a> App<'a> {
                     let provider = value.parse().ok();
                     self.status_card(
                         "Observed usage",
-                        usage::format(provider).unwrap_or_else(|e| format!("Unavailable: {e}")),
+                        self.orchestrator
+                            .usage_database()
+                            .and_then(|ledger| usage::format_at(&ledger, provider))
+                            .unwrap_or_else(|e| format!("Unavailable: {e}")),
                     );
                 }
                 None => {

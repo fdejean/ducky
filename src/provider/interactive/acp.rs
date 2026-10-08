@@ -19,9 +19,10 @@ use crate::{
     },
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
+        approval::{ApprovalMode, vibe_agent},
         interactive::{InteractiveTransport, ask, emit, finish},
     },
-    transcode,
+    transcode::{self, Transcoder},
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -98,6 +99,55 @@ fn session_call(resume: Option<&str>, loads_sessions: bool) -> SessionCall<'_> {
         Some(session_id) if loads_sessions => SessionCall::Load(session_id),
         Some(_) => SessionCall::Unsupported,
         None => SessionCall::New,
+    }
+}
+
+/// Which session mode the turn should run under, given what the agent offers.
+///
+/// ACP lets an agent publish the modes it has (`availableModes`), and Vibe's are
+/// its approval agents under their own names — the very names
+/// [`vibe_agent`] already spells for the command line.
+///
+/// The three answers are kept apart because they are three different situations.
+/// An agent that publishes no modes at all cannot be steered, and refusing every
+/// such agent would leave this transport able to talk only to Vibe; that one is
+/// let through. An agent that publishes modes but not *this* one is a different
+/// matter: the turn would run under some other autonomy while the composer went
+/// on showing the mode the user chose, and a badge that lies about what a turn
+/// may do is worse than no badge at all.
+#[derive(Debug, PartialEq, Eq)]
+enum ModeCall<'a> {
+    /// Ask the agent to switch to this mode before prompting it.
+    Set(&'a str),
+    /// The agent publishes no modes; there is nothing to set.
+    Unsupported,
+    /// The agent publishes modes and this is not one of them.
+    Missing(&'a str),
+}
+
+/// The ids an agent said it has, in the answer to `session/new` or `session/load`.
+fn available_modes(session: &Value) -> Vec<&str> {
+    session
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        .map(|modes| {
+            modes
+                .iter()
+                .filter_map(|mode| mode.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn mode_call(mode: ApprovalMode, available: &[&str]) -> ModeCall<'static> {
+    let wanted = vibe_agent(mode);
+    if available.is_empty() {
+        return ModeCall::Unsupported;
+    }
+    if available.contains(&wanted) {
+        ModeCall::Set(wanted)
+    } else {
+        ModeCall::Missing(wanted)
     }
 }
 
@@ -194,12 +244,12 @@ pub async fn run_turn(
         )
         .await?;
 
-    let session_id = match session_call(request.resume, loads_sessions(&handshake)) {
+    let (session_id, mut opened) = match session_call(request.resume, loads_sessions(&handshake)) {
         SessionCall::Load(session_id) => {
             // The agent replays the conversation as notifications before it
             // answers this call. They are the history Ducky already has on
             // screen, and `call` drops anything that is not the reply.
-            session
+            let loaded = session
                 .call(
                     "session/load",
                     json!({
@@ -209,7 +259,7 @@ pub async fn run_turn(
                     }),
                 )
                 .await?;
-            session_id.to_owned()
+            (session_id.to_owned(), loaded)
         }
         SessionCall::New => {
             let new_session = session
@@ -218,16 +268,62 @@ pub async fn run_turn(
                     json!({"cwd": request.cwd.to_string_lossy(), "mcpServers": []}),
                 )
                 .await?;
-            new_session
+            let id = new_session
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .context("the ACP agent started no session")?
-                .to_owned()
+                .to_owned();
+            (id, new_session)
         }
         SessionCall::Unsupported => {
             bail!("{provider} cannot continue this conversation: it does not load sessions")
         }
     };
+
+    // `session/load` answers with the session's modes and model but not with its
+    // id — the client just supplied it — so Ducky puts back the one it asked for.
+    // With it the two paths hand the transcoder the same shape, and a resumed
+    // turn names its session in the transcript exactly as a fresh one does.
+    if let Some(result) = opened.as_object_mut() {
+        result
+            .entry("sessionId")
+            .or_insert_with(|| Value::String(session_id.clone()));
+    }
+    let modes = available_modes(&opened);
+
+    // The turn's autonomy. Until this was sent, the mode the user cycled with
+    // Shift+Tab reached every provider *except* this one: the command-line
+    // `--agent` that carries it is built for the one-shot path, and an ACP agent
+    // is spawned with no arguments at all. Vibe fell back to its own
+    // `default_agent` for every turn, so "auto approve" on the composer sat over
+    // a turn that still stopped to ask, and "ask each time" over one that might
+    // not have.
+    match mode_call(request.approval, &modes) {
+        ModeCall::Set(mode_id) => {
+            session
+                .call(
+                    "session/set_mode",
+                    json!({"sessionId": session_id, "modeId": mode_id}),
+                )
+                .await?;
+        }
+        ModeCall::Unsupported => {}
+        ModeCall::Missing(mode_id) => bail!(
+            "{provider} has no “{mode_id}” mode, so this turn cannot run under {}. \
+             Choose another mode with Shift+Tab.",
+            request.approval.label()
+        ),
+    }
+
+    // The session's own reply is the only place its id and its model are said, so
+    // it goes through the transcoder like any other line: that is what names the
+    // run in the transcript and gives the session strip something to resume.
+    let mut transcoder = transcode::acp();
+    emit(
+        transcoder.as_mut(),
+        &json!({"jsonrpc": "2.0", "result": opened}).to_string(),
+        &events,
+    );
 
     let prompt = request.full_prompt();
 
@@ -247,6 +343,7 @@ pub async fn run_turn(
 
     pump(
         &mut session,
+        transcoder.as_mut(),
         provider,
         turn,
         &session_id,
@@ -260,13 +357,13 @@ pub async fn run_turn(
 /// returns.
 async fn pump(
     session: &mut Session,
+    transcoder: &mut dyn Transcoder,
     provider: ProviderId,
     turn: i64,
     session_id: &str,
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
-    let mut transcoder = transcode::acp();
     let mut log = Vec::new();
     let mut success = true;
 
@@ -287,11 +384,17 @@ async fn pump(
                 success = false;
                 log.push(AgentEvent::Stderr(error.to_string()));
             }
+            // What the turn cost is in this reply and nowhere else — ACP sends no
+            // usage notification while it works — so the reply that ends the turn
+            // is transcoded before it is put away. Without this the run settled
+            // with a footer reading "0 in · 0 out" over a turn that plainly spent
+            // something.
+            emit(transcoder, &line, &events);
             log.push(AgentEvent::Json(value));
             break;
         }
 
-        emit(transcoder.as_mut(), &line, &events);
+        emit(transcoder, &line, &events);
         log.push(AgentEvent::Json(value));
     }
 
@@ -306,7 +409,7 @@ async fn pump(
     );
 
     Ok(finish(
-        transcoder.as_mut(),
+        transcoder,
         &events,
         AgentOutput {
             provider,
@@ -479,6 +582,28 @@ mod tests {
     fn vibe_ships_acp_as_its_own_binary() {
         assert_eq!(acp_command("vibe"), "vibe-acp");
         assert_eq!(acp_command("/opt/x/vibe"), "/opt/x/vibe-acp");
+    }
+
+    #[test]
+    fn approval_modes_use_the_agents_advertised_ids() {
+        let opened = json!({"modes": {"availableModes": [
+            {"id": "default"}, {"id": "plan"}, {"id": "accept-edits"},
+            {"id": "auto-approve"}, {"name": "no id"}
+        ]}});
+        let modes = available_modes(&opened);
+        for (mode, id) in [
+            (ApprovalMode::Ask, "default"),
+            (ApprovalMode::Plan, "plan"),
+            (ApprovalMode::AcceptEdits, "accept-edits"),
+            (ApprovalMode::AutoApprove, "auto-approve"),
+        ] {
+            assert_eq!(mode_call(mode, &modes), ModeCall::Set(id));
+        }
+        assert_eq!(
+            mode_call(ApprovalMode::Plan, &["default"]),
+            ModeCall::Missing("plan")
+        );
+        assert_eq!(mode_call(ApprovalMode::Ask, &[]), ModeCall::Unsupported);
     }
 
     /// Ducky sends only the new message when it expects a resume, so a transport

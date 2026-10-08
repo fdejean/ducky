@@ -332,6 +332,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vibe_context_is_scoped_to_the_recorded_working_directory() {
+        let cwd = std::path::Path::new("/projects/ducky");
+        assert!(in_directory(
+            &json!({"environment": {"working_directory": "/projects/ducky"}}),
+            cwd
+        ));
+        for meta in [
+            json!({}),
+            json!({"environment": {"working_directory": "/projects/other"}}),
+            json!({"environment": {"working_directory": null}}),
+        ] {
+            assert!(!in_directory(&meta, cwd));
+        }
+    }
+
+    #[test]
     fn parses_provider_reset_times_and_percentages() {
         assert_eq!(
             parse_time(Some("2026-07-14T00:06:59Z")),

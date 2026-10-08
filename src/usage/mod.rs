@@ -45,8 +45,17 @@ pub struct UsageSummary {
 /// the one that was asked for and is never in the usage numbers themselves. It
 /// is passed in because only the caller, holding the finished run, knows it.
 pub fn capture(output: &AgentOutput, model: Option<&str>) -> Result<UsageSample> {
+    capture_at(&open()?, output, model)
+}
+
+/// Capture a completed run in the supplied ledger.
+pub fn capture_at(
+    connection: &Connection,
+    output: &AgentOutput,
+    model: Option<&str>,
+) -> Result<UsageSample> {
     let sample = sample(output);
-    record(output.provider, model, &sample)?;
+    record_at(connection, output.provider, model, &sample)?;
     Ok(sample)
 }
 
@@ -60,7 +69,7 @@ pub fn capture(output: &AgentOutput, model: Option<&str>) -> Result<UsageSample>
 /// Every counter takes the `max` rather than a sum, because these keys are
 /// searched for recursively and a provider restates its running totals as the
 /// turn goes: adding them up counts the same tokens once per event.
-pub(crate) fn sample(output: &AgentOutput) -> UsageSample {
+fn sample(output: &AgentOutput) -> UsageSample {
     let mut sample = UsageSample::default();
     for event in &output.events {
         let AgentEvent::Json(value) = event else {
@@ -158,7 +167,12 @@ pub fn summaries_at(connection: &Connection) -> Result<Vec<UsageSummary>> {
 }
 
 pub fn format(provider: Option<ProviderId>) -> Result<String> {
-    let rows = summaries()?
+    format_at(&open()?, provider)
+}
+
+/// Format observed usage from the supplied ledger.
+pub fn format_at(connection: &Connection, provider: Option<ProviderId>) -> Result<String> {
+    let rows = summaries_at(connection)?
         .into_iter()
         .filter(|row| provider.is_none_or(|id| row.provider == id))
         .collect::<Vec<_>>();
@@ -210,10 +224,6 @@ pub fn format(provider: Option<ProviderId>) -> Result<String> {
     lines.push(String::new());
     lines.push("Observed locally from Ducky CLI events; exact subscription capacity is not exposed consistently by providers.".into());
     Ok(lines.join("\n"))
-}
-
-fn record(provider: ProviderId, model: Option<&str>, sample: &UsageSample) -> Result<()> {
-    record_at(&open()?, provider, model, sample)
 }
 
 /// Write one usage event to a given ledger — the seam, so that a test can seed

@@ -44,7 +44,7 @@ history into the panel, and the test passed either way. The figures on screen ca
 whoever ran it. Reading is as much of a violation as writing, and it is the quieter one:
 a test that writes somewhere it should not eventually corrupts something and gets found,
 while a test that reads just quietly asserts against the wrong machine. `usage` now has
-`summaries_at`, `activity::rows_at` and `record_at` beside the real-path versions, and
+`summaries_at`, `activity::rows_at`, `record_at`, `capture_at` and `format_at` beside the real-path versions, and
 `Orchestrator::with_usage_database` is what the interface reads and records through;
 `Orchestrator::capture_usage` records both the primary and reviewer in that ledger.
 **When adding a seam, grep for the unseamed call and change it too**, or the seam
@@ -89,6 +89,11 @@ bug; the key never reached it. `Harness::text` is the honest question. Reserve
 | `tests/e2e_turn.rs` | A prompt typed and sent comes back answered and recorded |
 | `tests/e2e_running.rs` | The keys that only exist while a provider is working |
 | `tests/e2e_failures.rs` | Failed runs settle; reviewer failures preserve the primary answer |
+
+Fixtures replace the CLI adapters, disable native account/session probes with
+`Orchestrator::without_native_usage`, and use their own usage ledger for both reads
+and completed-turn writes. A panel refresh must never probe real credentials or
+provider sessions from a test.
 
 `Fixture::store`, `Fixture::seed_usage` and `Fixture::working_directory` are how a test
 gives the interface something to show. All three have to be used **before**

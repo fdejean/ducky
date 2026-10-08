@@ -211,11 +211,27 @@ impl<'a> App<'a> {
     /// to resume it.
     pub(super) fn finish_chat(&mut self, result: ChatResult, input: String, first_entry: usize) {
         let requested = &result.primary_model.id;
-        let metadata = extract_model_metadata(&result.primary, Some(requested));
-        let actual = metadata.primary.clone().unwrap_or(ModelIdentity {
-            id: requested.clone(),
-            display_name: result.primary_model.display_name.clone(),
+        let streamed = self.entries[first_entry..].iter().rev().find_map(|entry| {
+            if let Entry::Run(run) = entry
+                && run.role == RunRole::Primary
+            {
+                Some((run.root.model.clone(), run.session_id.clone()))
+            } else {
+                None
+            }
         });
+        let metadata = extract_model_metadata(&result.primary, Some(requested));
+        // A streamed model that differs from the routing suggestion is the
+        // provider's answer. The raw log may not include the opening ACP reply.
+        let actual = streamed
+            .as_ref()
+            .and_then(|(model, _)| model.clone())
+            .filter(|model| model.id != *requested)
+            .or(metadata.primary)
+            .unwrap_or(ModelIdentity {
+                id: requested.clone(),
+                display_name: result.primary_model.display_name.clone(),
+            });
         self.active_provider = Some(result.decision.lead);
         self.active_model = Some(actual.clone());
         self.quota
@@ -234,7 +250,9 @@ impl<'a> App<'a> {
                 .saturating_add(sample.output_tokens);
         }
         self.reload_usage();
-        let native_id = extract_session_id(&result.primary);
+        let native_id = streamed
+            .and_then(|(_, session_id)| session_id)
+            .or_else(|| extract_session_id(&result.primary));
         // The provider names the model it really used only once it is running,
         // and a sub-agent may have been given a different one. Correct the run
         // now that the whole stream has been seen.

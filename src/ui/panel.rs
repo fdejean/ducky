@@ -173,9 +173,16 @@ impl<'a> App<'a> {
         let statuses = self.orchestrator.spawn_statuses();
         let commands = self.orchestrator.provider_commands();
         let cwd = self.conversation.cwd.clone();
+        let native_usage_enabled = self.orchestrator.native_usage_enabled();
         self.status_refresh = Some(tokio::spawn(async move {
-            let (statuses, quota) =
-                tokio::join!(statuses, usage::native::probe_all(&commands, &cwd));
+            let native_usage = async {
+                if native_usage_enabled {
+                    usage::native::probe_all(&commands, &cwd).await
+                } else {
+                    BTreeMap::new()
+                }
+            };
+            let (statuses, quota) = tokio::join!(statuses, native_usage);
             StatusRefresh {
                 statuses: statuses.unwrap_or_default(),
                 quota,

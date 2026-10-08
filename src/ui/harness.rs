@@ -82,7 +82,9 @@ impl Fixture {
         let ledger = directory.path().join("usage.db");
         Self {
             orchestrator: Orchestrator::with_store(config, true, store)
-                .with_usage_database(ledger.clone()),
+                .with_usage_database(ledger.clone())
+                .with_adapters(std::collections::BTreeMap::new())
+                .without_native_usage(),
             _directory: directory,
             working_directory,
             database,
@@ -223,6 +225,7 @@ pub struct ScriptedProvider {
     /// How long the turn takes. Zero unless a test needs the turn to still be
     /// running when it presses a key.
     takes: std::time::Duration,
+    narration: std::sync::Mutex<Vec<crate::agent::event::RunEvent>>,
 }
 
 impl ScriptedProvider {
@@ -248,6 +251,7 @@ impl ScriptedProvider {
             answer: answer.into(),
             seen: std::sync::Mutex::new(Vec::new()),
             takes,
+            narration: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -259,6 +263,14 @@ impl ScriptedProvider {
     #[must_use]
     pub fn prompts(&self) -> Vec<String> {
         self.seen.lock().expect("scripted provider lock").clone()
+    }
+
+    /// Additional provider events to stream before each answer.
+    pub fn narrate(&self, events: impl IntoIterator<Item = crate::agent::event::RunEvent>) {
+        self.narration
+            .lock()
+            .expect("scripted narration lock")
+            .extend(events);
     }
 }
 
@@ -298,6 +310,14 @@ impl crate::provider::AgentAdapter for ScriptedProvider {
         // `ducky run` prints. A stand-in that only filled in the return value
         // answered a turn that drew as empty.
         if let Some(events) = events {
+            for event in self
+                .narration
+                .lock()
+                .expect("scripted narration lock")
+                .iter()
+            {
+                let _ = events.send(event.clone());
+            }
             let path = crate::agent::event::AgentPath::root();
             let _ = events.send(crate::agent::event::RunEvent::Text {
                 path,

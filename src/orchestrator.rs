@@ -70,6 +70,7 @@ pub struct Orchestrator {
     trust: Mutex<TrustStore>,
     /// Where to read and record observed usage. `None` is this machine's own ledger.
     usage_database: Option<PathBuf>,
+    native_usage_enabled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -282,6 +283,7 @@ impl Orchestrator {
             routing: Mutex::new(RoutingState::default()),
             trust: Mutex::new(TrustStore::default()),
             usage_database: None,
+            native_usage_enabled: true,
         }
     }
 
@@ -314,9 +316,18 @@ impl Orchestrator {
         output: &AgentOutput,
         model: Option<&str>,
     ) -> Result<crate::usage::UsageSample> {
-        let sample = crate::usage::sample(output);
-        crate::usage::record_at(&self.usage_database()?, output.provider, model, &sample)?;
-        Ok(sample)
+        crate::usage::capture_at(&self.usage_database()?, output, model)
+    }
+
+    /// Disable account and provider-session probes for an isolated fixture.
+    #[must_use]
+    pub fn without_native_usage(mut self) -> Self {
+        self.native_usage_enabled = false;
+        self
+    }
+
+    pub(crate) fn native_usage_enabled(&self) -> bool {
+        self.native_usage_enabled
     }
 
     /// The remembered trust answers this orchestrator honours and adds to.

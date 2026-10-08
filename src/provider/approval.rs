@@ -75,6 +75,23 @@ impl ApprovalMode {
     }
 }
 
+/// Vibe's own name for `mode`.
+///
+/// Vibe names its whole approval policy as an agent, and its builtins are very
+/// nearly Ducky's own modes. The same four names reach Vibe two different ways —
+/// as `--agent` on the command line, and as an ACP session mode id
+/// ([`crate::provider::interactive::acp`]) — so they are written once here. The
+/// two paths disagreeing would mean a turn running under an autonomy the
+/// composer is not showing, which is the failure [`apply`] exists to prevent.
+pub(crate) fn vibe_agent(mode: ApprovalMode) -> &'static str {
+    match mode {
+        ApprovalMode::Ask => "default",
+        ApprovalMode::Plan => "plan",
+        ApprovalMode::AcceptEdits => "accept-edits",
+        ApprovalMode::AutoApprove => "auto-approve",
+    }
+}
+
 /// Rewrite a provider's command line to run the turn under `mode`.
 ///
 /// Each CLI spells this its own way, and Codex spells it in a flag that is
@@ -91,16 +108,7 @@ pub(super) fn apply(provider: ProviderId, mode: ApprovalMode, args: &mut Vec<Str
         // Ducky's composer would then show "ask each time" — no badge — over a
         // turn approving everything, and a mode that lies about autonomy is
         // worse than no mode at all.
-        (Mistral, mode) => args.extend([
-            "--agent".to_owned(),
-            match mode {
-                Ask => "default",
-                Plan => "plan",
-                AcceptEdits => "accept-edits",
-                AutoApprove => "auto-approve",
-            }
-            .to_owned(),
-        ]),
+        (Mistral, mode) => args.extend(["--agent".to_owned(), vibe_agent(mode).to_owned()]),
         (_, Ask) => {}
         (Claude, mode) => args.extend([
             "--permission-mode".to_owned(),

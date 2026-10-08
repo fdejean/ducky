@@ -62,6 +62,46 @@ async fn reviewed_turn_records_both_providers_in_the_configured_ledger() {
 }
 
 #[tokio::test]
+async fn completed_turn_records_usage_in_the_fixtures_ledger() {
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "done");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("a small task").await;
+    ducky.press(KeyCode::Enter).await;
+    let usage = ducky_cli::usage::summaries_at(&fixture.usage_database()).unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].provider, ProviderId::Claude);
+    assert_eq!(usage[0].requests, 1);
+    ducky.type_text("/usage claude").await;
+    ducky.press(KeyCode::Enter).await;
+    let screen = ducky.text();
+    assert!(screen.contains("observed total  1 requests"), "{screen}");
+}
+
+#[tokio::test]
+async fn streamed_model_survives_completion_when_the_raw_log_does_not_name_it() {
+    use ducky_cli::agent::event::RunEvent;
+    use ducky_cli::provider::metadata::ModelIdentity;
+    let (fixture, provider) = Fixture::new().answering(ProviderId::Codex, "done");
+    provider.narrate([RunEvent::Started {
+        session_id: Some("native-session".into()),
+        model: Some(ModelIdentity {
+            id: "actual-provider-model".into(),
+            display_name: "Actual model".into(),
+        }),
+    }]);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("a small task").await;
+    ducky.press(KeyCode::Enter).await;
+    let screen = ducky.text();
+    assert!(screen.contains("Actual model"), "{screen}");
+    let ledger = fixture.usage_database();
+    let model: String = ledger
+        .query_row("SELECT model FROM usage_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(model, "Actual model");
+}
+
+#[tokio::test]
 async fn a_prompt_typed_and_sent_comes_back_answered() {
     let (fixture, claude) = Fixture::new().answering(ProviderId::Claude, "the parser is fixed");
     let mut ducky = fixture.harness_sized(100, 40);
