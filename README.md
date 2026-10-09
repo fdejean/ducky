@@ -93,9 +93,10 @@ test harness. The providers are scripted, so no model was called and no quota wa
 making it; the ducks are drawn. [assets/demo](assets/demo) has the recorder, the scene, and
 the commands that rebuild it.
 
-There is a duckling for each CLI Ducky drives today. Cursor and the others are still eggs:
-a provider is an adapter, a transcoder for its wire format, and a config entry, and
-[AGENTS.md](AGENTS.md) describes that boundary.
+Each duckling is dressed as the CLI it stands for: Claude's clay and spark, Codex's white
+and prompt, Mistral's bands. Ducky drives those three today. The fourth, Cursor, wears a
+*soon* tag because it has no adapter yet: a provider is an adapter, a transcoder for its
+wire format, and a config entry, and [AGENTS.md](AGENTS.md) describes that boundary.
 
 ---
 

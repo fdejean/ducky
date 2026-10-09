@@ -49,30 +49,81 @@ const MAMA = [
   "......SSSSSSSSSSS.........",
 ];
 
-const DUCKLING = [
-  ".....HBBB....",
-  "....HBBBBB...",
-  "....BBBBKBOO.",
-  "....BBBBBBOD.",
-  ".....BBBBB...",
-  "H...BBBBBB...",
-  "BB.BBBBBBBB..",
-  "BBBBBSSSBBB..",
-  ".BBBBSSSBBB..",
-  "..BBBBBBBB...",
-  "...SSSSSS....",
+// One duckling, dressed four ways. Each wears its provider's colours and carries
+// its mark on the wing, so the label under it is confirming a guess rather than
+// supplying one.
+
+// Claude: clay, with the spark.
+const CLAUDE = [
+  ".......HBBB....",
+  "......HBBBBB...",
+  "......BBBBKBOO.",
+  "......BBBBBBOD.",
+  ".......BBBBB...",
+  "H....BBBBBBB...",
+  "BB..WBWBWBBBB..",
+  "BBBBBWWWBBBBB..",
+  ".BBBWWWWWBBBB..",
+  ".BBBBWWWBBBBB..",
+  "..BBWBWBWBBB...",
+  "...BBBBBBBB....",
+  "....SSSSSS.....",
 ];
 
-const EGG = [
-  "..HWW..",
-  ".HWWWW.",
-  ".WWWWW.",
-  "HWWPWWW",
-  "WWWWWWS",
-  "WWPWWWS",
-  ".WWWWS.",
-  "..SSS..",
+// Codex: white, with a prompt.
+const CODEX = [
+  ".......HBBB....",
+  "......HBBBBB...",
+  "......BBBBKBOO.",
+  "......BBBBBBOD.",
+  ".......BBBBB...",
+  "H....BBBBBBB...",
+  "BB..BBBBBBBBB..",
+  "BBBBMBBBBBBBB..",
+  ".BBBBMBBBBBBB..",
+  ".BBBMBMMMBBBB..",
+  "..BBBBBBBBBB...",
+  "...BBBBBBBB....",
+  "....SSSSSS.....",
 ];
+
+// Vibe: Mistral's bands, yellow down to red, and its blocky M.
+const VIBE = [
+  ".......H111....",
+  "......H11111...",
+  "......1111K1OO.",
+  "......222222OD.",
+  ".......22222...",
+  "3....3333333...",
+  "33..333333333..",
+  "3333M333M3333..",
+  ".444MM4MM4444..",
+  ".444M4M4M4444..",
+  "..5555555555...",
+  "...55555555....",
+  "....SSSSSS.....",
+];
+
+// Cursor: graphite, with the faceted cube.
+const CURSOR = [
+  ".......HBBB....",
+  "......HBBBBB...",
+  "......BBBBKBOO.",
+  "......BBBBBBOD.",
+  ".......BBBBB...",
+  "H....BBBBBBB...",
+  "BB..BBWBBBBBB..",
+  "BBBBBWWGBBBBB..",
+  ".BBBWWGGGBBBB..",
+  ".BBBBWGGBBBBB..",
+  "..BBBBGBBBBB...",
+  "...BBBBBBBB....",
+  "....SSSSSS.....",
+];
+
+// Where every duckling keeps its eye and the middle of its head.
+const EYE = { col: 10, row: 2 };
+const CROWN = 8.5;
 
 const CHECK = [
   "......#",
@@ -101,22 +152,47 @@ const ZED = [
   "#####",
 ];
 
+// `soon` marks a duckling Ducky cannot drive yet. It swims with the family and
+// is never called on.
 const DUCKS = [
-  { id: "mama", label: "ducky", sprite: MAMA, pal: { B: "#fab283", S: "#e0905a", H: "#ffd6b3", O: "#ff8f3f", D: "#d9661a" } },
-  { id: "claude", label: "claude", sprite: DUCKLING, pal: { B: "#9d7cd8", S: "#7b5cb6", H: "#c0a6ee", O: "#f5a742", D: "#d9661a" } },
-  { id: "codex", label: "codex", sprite: DUCKLING, pal: { B: "#7fd88f", S: "#57b269", H: "#b0ecba", O: "#f5a742", D: "#d9661a" } },
-  { id: "vibe", label: "vibe", sprite: DUCKLING, pal: { B: "#e5c07b", S: "#c49b52", H: "#f5dca6", O: "#ff8f3f", D: "#d9661a" } },
-  { id: "egg", label: "", sprite: EGG, pal: { W: "#efe6d2", H: "#fbf6ea", S: "#cdbf9f", P: "#d9cba9" } },
+  { id: "mama", label: "ducky", ink: "#fab283", sprite: MAMA, pal: { B: "#fab283", S: "#e0905a", H: "#ffd6b3", O: "#ff8f3f", D: "#d9661a" } },
+  { id: "claude", label: "claude", ink: "#e58e70", sprite: CLAUDE, pal: { B: "#d97757", S: "#b25538", H: "#eca088", W: "#fbeadb", O: "#f6c96b", D: "#d9a13b" } },
+  { id: "codex", label: "codex", ink: "#ededea", sprite: CODEX, pal: { B: "#f1f1ee", S: "#b8bdc6", H: "#ffffff", M: "#1b1b1d", O: "#ff9f2e", D: "#d9781a" } },
+  {
+    id: "vibe",
+    label: "vibe",
+    ink: "#ff9a2e",
+    sprite: VIBE,
+    pal: { 1: "#ffd800", 2: "#ffaf00", 3: "#ff8205", 4: "#fa500f", 5: "#e10500", H: "#ffec80", S: "#a80400", M: "#1b1206", O: "#e10500", D: "#a80400" },
+  },
+  {
+    id: "cursor",
+    label: "cursor",
+    ink: "#b4b5bd",
+    soon: true,
+    sprite: CURSOR,
+    pal: { B: "#52535b", S: "#34353b", H: "#7b7c85", W: "#f4f4f4", G: "#a3a4ab", K: "#f4f4f4", O: "#e6e6e8", D: "#a9aab0" },
+  },
 ];
-const ASLEEP = { B: "#5d5d5d", S: "#474747", H: "#737373", O: "#7a6a55", D: "#5e5142" };
+
+// The same palette with the colour let out of it: a provider that has run out.
+function dull(pal) {
+  const out = {};
+  for (const [key, hex] of Object.entries(pal)) {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16));
+    const grey = 0.3 * r + 0.59 * g + 0.11 * b;
+    out[key] = `#${[r, g, b].map((c) => Math.round((c * 0.3 + grey * 0.7) * 0.6).toString(16).padStart(2, "0")).join("")}`;
+  }
+  return out;
+}
 
 // Left edge and pixel size of each duck: on the pond, then in the band above
 // the terminal. Mama leads, facing right.
-const POND = { water: 628, scale: 8, x: { egg: 224, vibe: 324, codex: 472, claude: 620, mama: 768 } };
-const BAND = { water: 124, scale: 5, depth: 40, x: { egg: 40, vibe: 97, codex: 184, claude: 271, mama: 358 } };
+const POND = { water: 628, scale: 8, x: { cursor: 184, vibe: 340, codex: 496, claude: 652, mama: 808 } };
+const BAND = { water: 124, scale: 5, depth: 40, x: { cursor: 28, vibe: 119, codex: 210, claude: 301, mama: 392 } };
 
 // The card GitHub shows when the repository is shared: the pond, still.
-const CARD = { water: 452, scale: 7, x: { egg: 308, vibe: 397, codex: 528, claude: 659, mama: 790 } };
+const CARD = { water: 452, scale: 7, x: { cursor: 271, vibe: 410, codex: 549, claude: 688, mama: 827 } };
 
 // Where the family is: `k` runs from the pond (0) to the band (1).
 function between(k) {
@@ -211,7 +287,7 @@ function stamp(rows, pal) {
     const paint = tile.getContext("2d");
     rows.forEach((row, j) => {
       Array.from(row).forEach((pixel, i) => {
-        const colour = PIXEL[pixel] || pal[pixel];
+        const colour = pal[pixel] || PIXEL[pixel];
         if (!colour) return;
         paint.fillStyle = colour;
         paint.fillRect(i, j, 1, 1);
@@ -427,7 +503,7 @@ function drawFamily(t, where) {
     const x = where.x(duck.id) - (1 - arrive) * 1100 + leaving;
     const state = mood(duck.id, t);
     const rows = duck.sprite.length;
-    const sunk = duck.id === "egg" ? 1.4 : duck.id === "mama" ? 2 : 1.3;
+    const sunk = duck.id === "mama" ? 2 : 1.3;
 
     // Bobbing, a whole pixel at a time, each on its own beat.
     let lift = Math.sin((t / 2000) * Math.PI * 2 + order * 1.7) > 0.25 ? 1 : 0;
@@ -440,13 +516,14 @@ function drawFamily(t, where) {
     const y = water - (rows - sunk) * scale - lift * scale;
     const asleep = state.kind === "asleep";
     const fade = asleep ? lerp(1, 0.75, span(t, state.since, state.since + 500)) : 1;
-    sprite(duck.sprite, asleep ? ASLEEP : duck.pal, x, y, scale, fade);
+    const pal = asleep ? dull(duck.pal) : duck.pal;
+    sprite(duck.sprite, pal, x, y, scale, fade);
     if (asleep) {
       // A closed eye.
-      ctx.fillStyle = ASLEEP.B;
-      ctx.fillRect(Math.round(x + 8 * scale), Math.round(y + 2 * scale), Math.ceil(scale), Math.ceil(scale));
-      ctx.fillStyle = "#262626";
-      ctx.fillRect(Math.round(x + 7 * scale), Math.round(y + 2.6 * scale), Math.ceil(scale * 2), Math.ceil(scale * 0.4));
+      ctx.fillStyle = pal.B;
+      ctx.fillRect(Math.round(x + EYE.col * scale), Math.round(y + EYE.row * scale), Math.ceil(scale), Math.ceil(scale));
+      ctx.fillStyle = "#1c1c1c";
+      ctx.fillRect(Math.round(x + (EYE.col - 1) * scale), Math.round(y + (EYE.row + 0.6) * scale), Math.ceil(scale * 2), Math.ceil(scale * 0.4));
     }
 
     // The water closes over whatever sits below the line.
@@ -464,16 +541,33 @@ function drawFamily(t, where) {
     if (duck.label) {
       mono(where.tag, 700);
       ctx.textAlign = "center";
-      ctx.fillStyle = asleep ? "#6a6a6a" : duck.pal.B;
-      ctx.globalAlpha = back ? span(t, T.return + SWIM - 300 + order * 90, T.return + SWIM + 60 + order * 90) : 1;
+      ctx.fillStyle = asleep ? "#6a6a6a" : duck.ink;
+      const shown = back ? span(t, T.return + SWIM - 300 + order * 90, T.return + SWIM + 60 + order * 90) : 1;
+      ctx.globalAlpha = shown;
       const tag = asleep ? "no quota" : duck.label;
-      ctx.fillText(tag, x + wide / 2 - (duck.id === "mama" ? scale * 2 : 0), water + where.drop);
+      ctx.fillText(tag, x + wide / 2 - scale * (duck.id === "mama" ? 2 : 1), water + where.drop);
+      if (duck.soon) {
+        // Not hatched into an adapter yet, and the picture says so.
+        const size = Math.round(scale * 2.3);
+        mono(size, 700);
+        const width = Math.round(ctx.measureText("soon").width) + size;
+        const left = Math.round(x + CROWN * scale - width / 2);
+        const top = Math.round(y - size * 2.1);
+        roundRect(left + 0.5, top + 0.5, width, size + 7, (size + 7) / 2);
+        ctx.fillStyle = "#15161a";
+        ctx.fill();
+        ctx.strokeStyle = "#5c5d66";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#c9cad2";
+        ctx.fillText("soon", left + width / 2, top + size + 1.5);
+      }
       ctx.globalAlpha = 1;
       ctx.textAlign = "left";
     }
 
     // What it is up to, above its head.
-    const head = { x: x + 6.5 * scale, y: y - 5 * scale };
+    const head = { x: x + CROWN * scale, y: y - 5 * scale };
     if (state.kind === "working" && t - state.since > 520) {
       const beat = Math.floor((t - state.since) / 180) % 4;
       for (let dot = 0; dot < 3; dot++) {
@@ -503,7 +597,7 @@ function drawFamily(t, where) {
     mono(16, 800);
     const label = `${who}!`;
     const width = Math.round(ctx.measureText(label).width) + 26;
-    const bx = BAND.x.mama + 60 - width;
+    const bx = BAND.x.mama + 62 - width;
     const by = 6 - (1 - pop) * 4;
     ctx.globalAlpha = pop;
     ctx.fillStyle = C.text;
@@ -530,7 +624,7 @@ function drawCaption(t) {
     const inK = easeOut(span(t, from, from + 260));
     const outK = span(t, until - 160, until);
     ctx.globalAlpha = inK * (1 - outK);
-    const x = 532 + (1 - inK) * 14;
+    const x = 558 + (1 - inK) * 14;
     mono(27, 800);
     ctx.fillStyle = C.text;
     ctx.fillText(head, x, 70);
