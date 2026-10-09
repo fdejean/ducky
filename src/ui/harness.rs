@@ -254,6 +254,7 @@ impl Fixture {
             std::time::Instant::now() - std::time::Duration::from_secs(2);
         harness.app.clipboard_writes = false;
         harness.app.clipboard_reads = false;
+        harness.app.native_cli_enabled = false;
         harness.app.quota = self.quota.clone();
         harness.app.native_history = self.history.clone();
         // The geometry the scroll and jump keys read is measured during a draw,
@@ -473,6 +474,12 @@ pub struct Harness<'a> {
 }
 
 impl Harness<'_> {
+    /// Exercise the production startup question against isolated fixture trust.
+    pub fn require_workspace_trust(&mut self) {
+        self.app.workspace_trust_required = true;
+        self.app.check_workspace_trust();
+        self.draw();
+    }
     /// Simulate focus leaving while the terminal hides its caret independently.
     pub fn lose_window_focus(&mut self) {
         self.screen.hide_cursor_externally();
@@ -500,6 +507,18 @@ impl Harness<'_> {
     /// Native CLI offers recorded without launching a provider or touching a TTY.
     pub fn native_handoffs(&self) -> &[(crate::ProviderId, String)] {
         &self.screen.native_handoffs
+    }
+
+    /// Simulate a native return while exercising production sync/render handling.
+    pub fn queue_native_outcome(
+        &mut self,
+        outcome: anyhow::Result<crate::provider::handoff::SessionOutcome>,
+    ) {
+        self.screen.native_outcomes.push_back(outcome);
+    }
+
+    pub fn native_returns(&self) -> usize {
+        self.screen.resumes
     }
 
     /// Clipboard requests recorded by this isolated interface; never the desktop clipboard.

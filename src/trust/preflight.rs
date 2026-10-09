@@ -7,6 +7,8 @@ use std::{fmt, path::Path};
 /// What a provider does in a directory the user has not vouched for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustNeed {
+    /// Ducky asks before opening a workspace or handing it to a native CLI.
+    Workspace,
     /// It will not run at all. Codex refuses a directory git does not track,
     /// because its `workspace-write` edits could not be undone there.
     Refuses,
@@ -31,7 +33,14 @@ pub struct TrustRequest {
 impl TrustRequest {
     /// What the user is agreeing to, and what happens if they decline.
     pub fn body(&self) -> String {
+        if self.need == TrustNeed::Workspace {
+            return format!(
+                "Trust files, project instructions, settings, hooks and tools here?\n\n  {}\n\nDucky will confirm the native CLI's workspace trust prompt. The provider may remember consent for this folder or its Git repository, including other worktrees, even with Ducky's checkbox off.\n\nTool permissions and sandbox settings do not change. Only trust code and authors you trust; Git only restores tracked files.",
+                self.directory,
+            );
+        }
         let consequence = match self.need {
+            TrustNeed::Workspace => "Ducky and your provider CLIs may read this workspace's files and load its project instructions, settings, hooks and tools. Only trust a workspace whose contents and authors you trust.".to_owned(),
             TrustNeed::Refuses => format!(
                 "{} will not edit files here at all, because git does not track this \
                  directory and nothing it changed could be undone.",
@@ -54,6 +63,10 @@ impl TrustRequest {
     /// What happens now that the user has declined.
     pub fn declined(&self) -> String {
         match self.need {
+            TrustNeed::Workspace => format!(
+                "No provider request or native CLI will start here until you trust this workspace.\n\n  {}\n\nUse /trust to change your answer.",
+                self.directory
+            ),
             TrustNeed::Refuses => format!(
                 "{} will not run in this directory.\n\n  {}\n\nSend this task to another \
                  provider with /use claude, run git init to get the safety net back, or \
@@ -68,6 +81,15 @@ impl TrustRequest {
                 self.directory
             ),
         }
+    }
+}
+
+/// A startup question independent of any provider's Git or account state.
+pub fn workspace_request(cwd: &Path) -> TrustRequest {
+    TrustRequest {
+        provider: ProviderId::Claude,
+        need: TrustNeed::Workspace,
+        directory: cwd.display().to_string(),
     }
 }
 

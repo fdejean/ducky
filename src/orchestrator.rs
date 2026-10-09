@@ -217,6 +217,21 @@ pub struct NativeSessionSpec {
     pub command: String,
     pub args: Vec<String>,
     pub environment: Vec<(String, String)>,
+    pub workspace_consent: Option<crate::trust::WorkspaceConsent>,
+}
+
+impl NativeSessionSpec {
+    pub fn with_workspace_consent(
+        mut self,
+        consent: Option<crate::trust::WorkspaceConsent>,
+    ) -> Self {
+        if let Some(consent) = &consent {
+            self.args
+                .extend(crate::trust::native::args(self.provider, consent));
+        }
+        self.workspace_consent = consent;
+        self
+    }
 }
 struct SessionLifecycle<'a> {
     store: &'a Store,
@@ -348,6 +363,14 @@ impl Orchestrator {
     /// The user's answer for `cwd`, if they have given one.
     pub fn directory_trust(&self, cwd: &Path) -> Option<Trust> {
         self.trust_store().decision(cwd)
+    }
+
+    pub fn workspace_consent(&self, cwd: &Path) -> Option<crate::trust::WorkspaceConsent> {
+        self.trust_store().workspace_consent(cwd)
+    }
+
+    pub fn answer_workspace_trust(&self, cwd: &Path, trust: Trust, remember: bool) -> Result<()> {
+        self.trust_store().record_workspace(cwd, trust, remember)
     }
 
     /// Records the user's answer. `remember` is the "don't ask again" checkbox;
@@ -926,6 +949,7 @@ impl Orchestrator {
             command: config.command.clone(),
             args,
             environment: Vec::new(),
+            workspace_consent: None,
         })
     }
 

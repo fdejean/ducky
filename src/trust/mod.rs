@@ -3,6 +3,7 @@
 //! [`TrustStore`] remembers the answer; [`preflight`] works out whether the
 //! question needs asking at all, and for which provider.
 
+pub mod native;
 pub mod preflight;
 
 use crate::Config;
@@ -22,12 +23,32 @@ pub enum Trust {
     Untrusted,
 }
 
+/// Explicit Ducky workspace consent, restricted to one canonical directory.
+/// This grants no tool permissions and authorizes no other workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceConsent {
+    directory: PathBuf,
+}
+
+impl WorkspaceConsent {
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn matches(&self, directory: &Path) -> bool {
+        directory.canonicalize().ok().as_deref() == Some(self.directory.as_path())
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Remembered {
     #[serde(default)]
     trusted: BTreeSet<PathBuf>,
     #[serde(default)]
     untrusted: BTreeSet<PathBuf>,
+    /// Consent including the native provider's own workspace prompt/persistence.
+    #[serde(default)]
+    native_workspaces: BTreeSet<PathBuf>,
 }
 
 /// The answers to "do you trust this directory?", remembered across sessions
@@ -41,6 +62,7 @@ struct Remembered {
 pub struct TrustStore {
     remembered: Remembered,
     session: BTreeMap<PathBuf, Trust>,
+    native_workspaces: BTreeSet<PathBuf>,
     /// Where remembered answers live. `None` keeps them in memory, which is what
     /// a test wants and what a machine with no config directory falls back to.
     path: Option<PathBuf>,
@@ -62,6 +84,7 @@ impl TrustStore {
         Self {
             remembered,
             session: BTreeMap::new(),
+            native_workspaces: BTreeSet::new(),
             path,
         }
     }
@@ -80,6 +103,35 @@ impl TrustStore {
             return Some(Trust::Untrusted);
         }
         None
+    }
+
+    /// Only an explicit trusted answer can authorize native workspace consent.
+    pub fn workspace_consent(&self, cwd: &Path) -> Option<WorkspaceConsent> {
+        let directory = cwd.canonicalize().ok()?;
+        (self.decision(cwd) == Some(Trust::Trusted)
+            && (self.native_workspaces.contains(&directory)
+                || self.remembered.native_workspaces.contains(&directory)))
+        .then_some(WorkspaceConsent { directory })
+    }
+
+    /// Record consent to the disclosed native workspace prompt as well as Ducky.
+    /// Older trusted entries alone do not include that broader disclosure.
+    pub fn record_workspace(&mut self, cwd: &Path, trust: Trust, remember: bool) -> Result<()> {
+        let directory = cwd
+            .canonicalize()
+            .with_context(|| format!("resolving workspace {}", cwd.display()))?;
+        if trust == Trust::Trusted {
+            self.native_workspaces.insert(directory.clone());
+            if remember {
+                self.remembered.native_workspaces.insert(directory);
+            }
+        } else {
+            self.native_workspaces.remove(&directory);
+            if remember {
+                self.remembered.native_workspaces.remove(&directory);
+            }
+        }
+        self.record(cwd, trust, remember)
     }
 
     /// Records the user's answer. `remember` is the "don't ask again" checkbox:
@@ -163,6 +215,32 @@ mod tests {
             None,
             "the next session inherited an answer that was never meant to outlive this one"
         );
+    }
+
+    #[test]
+    fn native_workspace_consent_is_remembered_only_by_the_checkbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("trust.toml");
+        let mut store = TrustStore::at(Some(file.clone()));
+        store
+            .record_workspace(temp.path(), Trust::Trusted, false)
+            .unwrap();
+        assert!(store.workspace_consent(temp.path()).is_some());
+        assert!(!file.exists());
+        assert!(
+            TrustStore::at(Some(file.clone()))
+                .workspace_consent(temp.path())
+                .is_none()
+        );
+        store
+            .record_workspace(temp.path(), Trust::Trusted, true)
+            .unwrap();
+        let restored = TrustStore::at(Some(file));
+        assert!(restored.workspace_consent(temp.path()).is_some());
+        store
+            .record_workspace(temp.path(), Trust::Untrusted, false)
+            .unwrap();
+        assert!(store.workspace_consent(temp.path()).is_none());
     }
 
     /// "Don't ask again" has to survive the process, which is the whole point of

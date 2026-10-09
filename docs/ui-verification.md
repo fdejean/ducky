@@ -1,7 +1,31 @@
-# Image paste, cursor and spacing verification
+# Manual UI verification
 
 Use the updated Ducky binary in a local desktop terminal. These checks are manual;
 the automated suite uses isolated clipboard and provider fixtures.
+
+## Workspace consent and native CLI navigation
+
+- [ ] Start Ducky in a workspace without saved consent, including at **80×24**.
+      The question names the selected workspace. **No** is focused and **Don't ask
+      again** is unchecked; Enter declines without starting a provider.
+- [ ] Read the full consent text and buttons at 80×24, including in a long path.
+      The disclosure says a native provider may remember trust for the folder or
+      its Git repository and other worktrees even when Ducky's checkbox is off.
+- [ ] Use **/trust**, choose **Yes**, then open an existing chat in its native CLI.
+      Its recognized workspace question is handled using that consent. A changed
+      or unrecognized native question remains available for you to answer.
+- [ ] Restore a conversation in a different directory or choose its other checkout.
+      Ducky asks about the selected location before opening or prewarming its CLI.
+- [ ] Verify that workspace consent does not change the selected approval mode or
+      sandbox. A native tool permission question still waits for your decision.
+- [ ] Enter a native CLI, return with **Ctrl+B**, re-enter, then exit it normally.
+      The transcript gains no routine opening, detached or closed status cards;
+      actual launch, exit or refresh errors remain visible.
+- [ ] During a provider turn, use **Ctrl+O** to take over in its native CLI, then
+      return with **Ctrl+B**. The draft is preserved and no opening card is added.
+- [ ] During a slow native startup, Ducky remains visible until provider content
+      arrives. **Ctrl+B** still returns; a blank screen with only the return hint
+      does not replace the chat.
 
 ## Images
 
@@ -9,8 +33,8 @@ the automated suite uses isolated clipboard and provider fixtures.
       **Ctrl+V**. An image attachment appears in the draft without sending it.
 - [ ] Add a question about the image and send it. The provider describes something
       visible in the image, rather than merely acknowledging a filename.
-- [ ] Paste an image, undo with **Ctrl+Z**, then send ordinary text. The removed
-      image is not included. **Ctrl+Y** restores the attachment before sending.
+- [ ] Paste an image and undo with **Ctrl+Z**. **Ctrl+Y** restores its chip.
+      Undo again, then send ordinary text; the removed image is not included.
 - [ ] Copy ordinary text, then press **Ctrl+V**. It pastes as text. A multiline
       paste stays one edit and does not submit its first line.
 - [ ] During a running turn, paste an image into the next draft. The current turn

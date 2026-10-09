@@ -323,8 +323,9 @@ vouched for, and what happens if it isn't:
 - **Degrades** — Vibe runs, but ignores `AGENTS.md` in a folder it does not trust, so the
   agent silently loses the project's instructions.
 
-The answer is the user's to give. "Don't ask again" persists it; without that, it holds
-for this session only.
+The TUI asks at startup for the selected workspace, before any provider request or native prewarm. Declining blocks both until `/trust` changes the answer. Consent is exact to the directory, so restoring another location asks again. The default is No, with "Don't ask again" off.
+
+After consent Ducky confirms the native provider's workspace guard, using Vibe's `--trust`, a scoped Codex config override, or the recognized Claude startup dialog. This does not change tool approval or sandbox settings. Ducky persists consent only when the checkbox is ticked; a native provider may remember its own consent for the folder or whole Git repository independently. The dialog discloses that before asking. Old trust records without this disclosure ask once again.
 
 `trust/preflight.rs` (`TrustNeed`, `TrustRequest`) · `trust/mod.rs` (`TrustStore`) · `ui/trust.rs` · Command: `/trust`
 

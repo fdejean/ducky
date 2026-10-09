@@ -294,6 +294,7 @@ impl<'a> App<'a> {
                 "off"
             }
         );
+        self.check_workspace_trust();
         self.prewarm_session(self.session_selection);
     }
 
@@ -412,6 +413,7 @@ impl<'a> App<'a> {
                 "off"
             }
         );
+        self.check_workspace_trust();
         if chat.provider == ProviderId::Claude {
             self.prewarm_session(self.session_selection);
         }

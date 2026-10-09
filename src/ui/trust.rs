@@ -16,6 +16,7 @@ pub(super) struct TrustDialog {
     /// directory by accident.
     pub(super) trust: bool,
     pub(super) pending: Option<PendingPrompt>,
+    native_session: Option<usize>,
 }
 
 /// Applies `key` to the dialog, and says whether it answers the question.
@@ -73,6 +74,9 @@ impl<'a> App<'a> {
     /// Codex speaks first because it refuses outright, where Vibe only loses
     /// AGENTS.md — the harder consequence is the one worth stating.
     pub(super) fn trust_question(&self) -> Option<TrustRequest> {
+        if self.workspace_trust_required {
+            return Some(preflight::workspace_request(&self.cwd));
+        }
         ProviderId::ALL
             .into_iter()
             .find_map(|provider| preflight::request(provider, &self.cwd))
@@ -92,7 +96,44 @@ impl<'a> App<'a> {
             remember: false,
             trust: false,
             pending,
+            native_session: None,
         });
+    }
+
+    /// Ask once for the selected directory before any native prewarm.
+    pub(super) fn check_workspace_trust(&mut self) {
+        if self.workspace_trust_required
+            && self.workspace_dialog.is_none()
+            && self.orchestrator.workspace_consent(&self.cwd).is_none()
+            && self.orchestrator.directory_trust(&self.cwd) != Some(Trust::Untrusted)
+        {
+            self.open_trust_dialog(preflight::workspace_request(&self.cwd), None);
+        }
+    }
+
+    pub(super) fn native_workspace_allowed(&mut self, index: usize) -> bool {
+        if !self.workspace_trust_required {
+            return true;
+        }
+        match self.orchestrator.directory_trust(&self.cwd) {
+            Some(Trust::Trusted) if self.orchestrator.workspace_consent(&self.cwd).is_some() => {
+                true
+            }
+            Some(Trust::Untrusted) => {
+                self.status_card(
+                    "Workspace not trusted",
+                    preflight::workspace_request(&self.cwd).declined(),
+                );
+                false
+            }
+            None | Some(Trust::Trusted) => {
+                self.open_trust_dialog(preflight::workspace_request(&self.cwd), None);
+                if let Some(dialog) = self.trust_dialog.as_mut() {
+                    dialog.native_session = Some(index);
+                }
+                false
+            }
+        }
     }
 
     /// The trust dialog owns every key while it is open.
@@ -119,10 +160,14 @@ impl<'a> App<'a> {
         } else {
             Trust::Untrusted
         };
-        if let Err(error) =
+        let answer = if dialog.request.need == preflight::TrustNeed::Workspace {
+            self.orchestrator
+                .answer_workspace_trust(&self.cwd, trust, dialog.remember)
+        } else {
             self.orchestrator
                 .answer_directory_trust(&self.cwd, trust, dialog.remember)
-        {
+        };
+        if let Err(error) = answer {
             self.status_card("Could not save your answer", format!("{error:#}"));
         }
         if !dialog.trust {
@@ -137,9 +182,16 @@ impl<'a> App<'a> {
             "directory trusted for this session".into()
         };
         // The user said yes to the question the prompt raised, so send it.
+        if let Some(index) = dialog.native_session {
+            self.open_session_at(index, screen).await;
+            return Ok(());
+        }
         match dialog.pending {
             Some(pending) => self.send(pending, screen).await,
-            None => Ok(()),
+            None => {
+                self.prewarm_session(self.session_selection);
+                Ok(())
+            }
         }
     }
     pub(super) fn draw_trust_dialog(&self, frame: &mut Frame, dialog: &TrustDialog, area: Rect) {

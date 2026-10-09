@@ -164,6 +164,19 @@ impl<'a> App<'a> {
         pending: PendingPrompt,
         screen: &mut dyn Screen,
     ) -> Result<()> {
+        if self.workspace_trust_required && self.orchestrator.workspace_consent(&self.cwd).is_none()
+        {
+            if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+                self.set_draft(pending.draft);
+                self.status_card(
+                    "Workspace not trusted",
+                    preflight::workspace_request(&self.cwd).declined(),
+                );
+            } else {
+                self.open_trust_dialog(preflight::workspace_request(&self.cwd), Some(pending));
+            }
+            return Ok(());
+        }
         // Native CLIs own a writer lease on their thread. Reap them before
         // resuming that same conversation through Ducky's transport.
         self.prepared_session = None;
@@ -233,7 +246,6 @@ impl<'a> App<'a> {
                 self.capture_changes().await;
                 self.record_turn(pending.input, &pending.images, first_entry);
                 self.activity = "Native CLI takeover · streaming request stopped".into();
-                self.status_card("Opening provider CLI", "Stopped the streaming request and saved its progress. Continue the task in the provider CLI; Ctrl-B returns to Ducky.");
                 if let Some(index) = self.provider_sessions().iter().position(|session| {
                     session.provider == target.provider && session.native_id == target.native_id
                 }) {

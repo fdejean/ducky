@@ -15,6 +15,7 @@ impl App<'_> {
         }
         self.workspace_ready = true;
         if !self.worktrees {
+            self.check_workspace_trust();
             return;
         }
         match crate::worktree::prepare_session(&self.cwd, &self.conversation.id).await {
@@ -47,6 +48,7 @@ impl App<'_> {
                 format!("Working in {} instead.\n{error:#}", self.cwd.display()),
             ),
         }
+        self.check_workspace_trust();
     }
 
     pub(super) async fn workspace_key(&mut self, key: KeyEvent) {

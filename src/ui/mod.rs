@@ -388,6 +388,8 @@ struct App<'a> {
     catalog: ModelCatalog,
     cwd: PathBuf,
     trust_dialog: Option<TrustDialog>,
+    /// Production startup policy; fixtures opt in without reading host trust.
+    workspace_trust_required: bool,
     interaction_dialog: Option<InteractionDialog>,
     interaction_responses: Option<mpsc::UnboundedSender<InteractionResponse>>,
     /// The conversation being had: every turn, the settings it is being had
@@ -496,6 +498,7 @@ struct App<'a> {
     image_pastes: Vec<paste::ImagePaste>,
     clipboard_paste: Option<clipboard::Paste>,
     clipboard_reads: bool,
+    native_cli_enabled: bool,
     /// The working directory's files, relative to it, for completing an
     /// `@`-mention. Rebuilt each time an `@` is typed and never otherwise: it
     /// answers "what could be completed", which is a question nobody is asking
@@ -637,6 +640,7 @@ pub async fn run_with_options(
     }
     set_appearance(orchestrator.config().interface.appearance);
     let mut app = App::new(orchestrator, cwd);
+    app.workspace_trust_required = true;
     app.worktrees = options.worktrees;
     if let Some(id) = options.resume {
         app.restore_conversation(&id).await;
@@ -645,6 +649,7 @@ pub async fn run_with_options(
         app.prepare_workspace().await;
     }
     let mut terminal = ratatui::init();
+    app.check_workspace_trust();
     let mouse_capture = mouse::Capture::new();
     enable_bracketed_paste();
     notify::push_title();
@@ -706,6 +711,7 @@ impl<'a> App<'a> {
             worktrees: false,
             workspace_ready: true,
             trust_dialog: None,
+            workspace_trust_required: false,
             interaction_dialog: None,
             interaction_responses: None,
             history_scan: None,
@@ -726,6 +732,7 @@ impl<'a> App<'a> {
             image_pastes: Vec::new(),
             clipboard_paste: None,
             clipboard_reads: !cfg!(test),
+            native_cli_enabled: !cfg!(test),
             files: Vec::new(),
             measured: RefCell::default(),
             focused: None,

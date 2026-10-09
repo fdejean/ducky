@@ -62,6 +62,17 @@ pub(crate) trait Screen {
         false
     }
 
+    /// Optional simulated outcome, exercising the same return handling as a PTY.
+    fn native_handoff_outcome(
+        &mut self,
+    ) -> Option<anyhow::Result<crate::provider::handoff::SessionOutcome>> {
+        None
+    }
+
+    /// Discard terminal events left by a native program before painting Ducky.
+    /// In-memory screens have no foreign terminal events to consume.
+    fn discard_native_events(&mut self) {}
+
     /// Every input event waiting right now, without blocking.
     ///
     /// The keyboard is part of the terminal, and it needs a seam for the same
@@ -92,6 +103,15 @@ impl Screen for DefaultTerminal {
     fn suspend(&mut self) {
         super::mouse::disable();
         ratatui::restore();
+    }
+
+    fn discard_native_events(&mut self) {
+        for _ in 0..8 {
+            if !crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+                break;
+            }
+            let _ = crossterm::event::read();
+        }
     }
 
     fn drain_events(&mut self) -> std::io::Result<Vec<Event>> {
@@ -132,6 +152,8 @@ pub struct TestScreen {
     pub resumes: usize,
     pub focus_restores: usize,
     pub native_handoffs: Vec<(crate::ProviderId, String)>,
+    pub native_outcomes:
+        std::collections::VecDeque<anyhow::Result<crate::provider::handoff::SessionOutcome>>,
     /// Painted frames, including those produced inside a running turn.
     pub frames: Vec<String>,
     /// Input a test has queued for a turn in flight to pick up, each with the
@@ -149,6 +171,7 @@ impl TestScreen {
             resumes: 0,
             focus_restores: 0,
             native_handoffs: Vec::new(),
+            native_outcomes: std::collections::VecDeque::new(),
             frames: Vec::new(),
             pending: Vec::new(),
         }
@@ -227,6 +250,11 @@ impl Screen for TestScreen {
     fn capture_native_handoff(&mut self, provider: crate::ProviderId, native_id: &str) -> bool {
         self.native_handoffs.push((provider, native_id.to_owned()));
         true
+    }
+    fn native_handoff_outcome(
+        &mut self,
+    ) -> Option<anyhow::Result<crate::provider::handoff::SessionOutcome>> {
+        self.native_outcomes.pop_front()
     }
     fn render(&mut self, draw: &mut dyn FnMut(&mut Frame)) -> std::io::Result<()> {
         // `TestBackend`'s error type is `Infallible`: painting into memory

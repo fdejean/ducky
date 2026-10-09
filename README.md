@@ -204,33 +204,13 @@ Status shows the version, working directory, config path, version control, curre
 
 ## Trusting a directory
 
-Some providers will not work properly in a directory nobody has vouched for. Codex refuses to edit one that git does not track at all, because nothing it changed there could be undone. Vibe runs, but ignores the project's `AGENTS.md`, so the agent silently works without your instructions. Claude has no such requirement.
+Ducky asks whether you trust the selected workspace when it opens, before a provider request or native CLI starts. “No” is focused and **Don't ask again** is off. A declined workspace stays blocked until you change the answer with `/trust`. Restoring another directory or creating a new session worktree requires consent for that exact location too.
 
-Rather than letting either surface as a failed request, Ducky asks — before it spends anything:
+Trust includes reading files and loading the workspace's instructions, settings, hooks and tools. Once you approve, Ducky also forwards that consent when opening the provider CLI: Vibe receives its invocation-only `--trust` flag, Codex receives a scoped project trust override, and Claude's recognized workspace guard is confirmed automatically. Tool approval and sandbox modes remain unchanged; unrelated provider questions remain yours to answer.
 
-```text
-┌─ Trust this directory? ───────────────────────────────────────┐
-│ Codex will not edit files here at all, because git does not   │
-│ track this directory and nothing it changed could be undone.  │
-│                                                               │
-│   /home/you/project                                           │
-│                                                               │
-│ Trusting lets providers work here normally. Their edits still │
-│ cannot be undone by git, so trust a directory you would not   │
-│ mind an agent changing.                                       │
-│                                                               │
-│ [ ] Don't ask again for this directory                        │
-│                                                               │
-│  Yes, trust it    No                                          │
-│ ←/→ choose · Space toggles · Enter confirms · y/n · Esc       │
-└───────────────────────────────────────────────────────────────┘
-```
+Ducky remembers the answer in `~/.config/ducky/trust.toml` only when you tick **Don't ask again**. A native provider may independently remember its own consent for the folder or its Git repository, including other worktrees, even when Ducky's checkbox is off. The startup dialog explains that scope before you choose. Ducky never writes directly to a provider's trust file. Older Ducky trust entries ask once again before enabling this native consent forwarding.
 
-Answering sends the prompt the question interrupted; you never retype it. "No" starts focused, so a reflex Enter cannot trust a directory by accident.
-
-An answer applies for the session. It is written to `~/.config/ducky/trust.toml` only if you tick **Don't ask again** — "yes, just this once" never quietly becomes "yes, forever". This is the same split Vibe draws between its own `trusted_folders.toml` and its `--trust` flag. `/trust` asks the question again whenever you want to give or revise an answer, and Status always shows where the working directory stands.
-
-Trust is Ducky's, and it is only ever passed on: a trusted directory sends `--skip-git-repo-check` to Codex and `--trust` to Vibe, each for that invocation only. Ducky never writes to a provider's own trust file.
+Provider-specific preflight still describes missing protection: Codex refuses an untracked directory without consent, and Vibe may otherwise ignore project instructions. Git can only restore files it already tracks.
 
 ## Resizing
 
