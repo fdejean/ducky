@@ -107,21 +107,22 @@ const VIBE = [
   "....SSSSSS.....",
 ];
 
-// Cursor: graphite, with the white facet of its cube.
+// Cursor: its cube, unfolded over a duckling. The logo's own greys, the white
+// face that tapers to a point, and the lighter fold running down from it.
 const CURSOR = [
-  ".......HBBB....",
-  "......HBBBBB...",
-  "......BBBBKBOO.",
-  "......BBBBBBOD.",
-  ".......BBBBB...",
-  "H....BBBBBBB...",
-  "BB..WWWWWBBBB..",
-  "BBBBBWWWGBBBB..",
-  ".BBBBBWWGBBBB..",
-  ".BBBBBBWGBBBB..",
-  "..BBBBBBGBBB...",
-  "...BBBBBBBB....",
-  "....SSSSSS.....",
+  ".......WWWW....",
+  "......GGGGGG...",
+  "......GGGGKGWW.",
+  "......GGGGGGL..",
+  ".......DDDDD...",
+  "G....GGDDDDD...",
+  "GG..WWWWWWWWW..",
+  "DDDDDWWWWWLLD..",
+  ".DDDDDDWLLLDD..",
+  ".DDGGGGLLLDDD..",
+  "..GGGGGLLGGG...",
+  "...GGGGLGGG....",
+  "....GGGLGG.....",
 ];
 
 const CHECK = [
@@ -199,10 +200,9 @@ const DUCKS = [
   {
     id: "cursor",
     label: "cursor",
-    ink: "#b4b5bd",
-    soon: true,
+    ink: "#c4c4c4",
     sprite: CURSOR,
-    pal: { B: "#52535b", S: "#34353b", H: "#7b7c85", W: "#f4f4f4", G: "#a3a4ab", K: "#f4f4f4", O: "#e6e6e8", D: "#a9aab0" },
+    pal: { W: "#ffffff", L: "#e3e3e3", G: "#939393", D: "#444444", K: "#000000", H: "#e3e3e3" },
     ...SIDE,
   },
 ];

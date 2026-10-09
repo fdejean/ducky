@@ -78,12 +78,13 @@ moment, for checking a change without rendering all of it.
   identical.
 - **A duckling says which providers work.** Each is drawn after its CLI — the
   Claude Code mascot with a bill, Codex's blue cloud and prompt, Mistral's bands
-  and blocky M — so these are the provider's own colours, not the ones
-  `src/ui/theme.rs` gives it in the interface. Draw a new one from the
-  provider's published mark rather than from memory: the first Claude duckling
-  wore a spark nobody recognised. One that Ducky cannot drive yet carries
-  `soon: true` in `DUCKS`, which draws the tag over its head; today that is
-  Cursor. Take the tag off when the adapter exists, not before.
+  and blocky M, Cursor's cube unfolded in its own greys — so these are the
+  provider's own colours, not the ones `src/ui/theme.rs` gives it in the
+  interface. Draw a new one from the provider's published mark rather than from
+  memory: the first Claude duckling wore a spark nobody recognised. A duckling
+  for a provider Ducky cannot drive yet carries `soon: true` in `DUCKS`, which
+  draws a tag over its head; Cursor wore one until its adapter landed. OpenCode
+  has an adapter and no duckling yet.
 - **Captions say what the code did.** "This one is analysis, so it goes to
   Claude" is `TaskKind::classify` and the default `strengths`; if routing
   changes, the caption changes with it.

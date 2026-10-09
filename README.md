@@ -93,7 +93,7 @@ test harness. The providers are scripted, so no model was called and no quota wa
 making it; the ducks are drawn. [assets/demo](assets/demo) has the recorder, the scene, and
 the commands that rebuild it.
 
-The demo shows Claude Code, Codex and Mistral Vibe. The current build also supports OpenCode and Cursor CLI. [AGENTS.md](AGENTS.md) describes the provider boundary.
+The demo follows Claude Code and Codex through a turn, with Mistral Vibe and Cursor swimming behind; each duckling is drawn after its own CLI. The current build also supports OpenCode, which has no duckling yet. [AGENTS.md](AGENTS.md) describes the provider boundary.
 
 ---
 
