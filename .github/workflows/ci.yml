@@ -17,6 +17,12 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Keep backtrace locations without retaining full debug data and incremental
+    # caches for both the workspace and the separately built package sources.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -35,6 +41,7 @@ jobs:
       # Explicitly enable it when checking the extracted distributable.
       - name: Test packaged sources and fixtures
         run: |
+          df -h .
           ducky_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           cargo test --locked --all-features --manifest-path "target/package/ducky-cli-${ducky_version}/Cargo.toml"
 
