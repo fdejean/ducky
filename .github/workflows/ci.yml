@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches-ignore: [coverage]
   pull_request:
   workflow_dispatch:
 
@@ -31,7 +30,6 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
-      - run: python3 -m unittest discover -s .github/scripts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -59,51 +57,41 @@ jobs:
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
         with:
           tool: cargo-llvm-cov@0.9.1
-      - name: Run tests with line coverage
-        run: |
-          mkdir -p coverage
-          cargo llvm-cov --locked --all-features --json --summary-only --output-path coverage/summary.json
-          cargo llvm-cov report --html --output-dir coverage
-          python3 .github/scripts/coverage_badge.py coverage/summary.json coverage/coverage.svg
+      - name: Measure line coverage
+        run: cargo llvm-cov --locked --all-features --lcov --output-path coverage/lcov.info
+      - name: Check the report uses crate-relative paths
+        run: grep -q '^SF:src/' coverage/lcov.info
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: coverage-report
-          path: coverage/
+          name: lcov
+          path: coverage/lcov.info
           if-no-files-found: error
 
-  publish-coverage:
+  # After check, so a failing fmt, Clippy, or test run does not publish coverage.
+  # Automatic Analysis on the SonarQube Cloud project must stay off: that analysis
+  # has no LCOV report and would replace this one.
+  sonar:
     needs: [check, coverage]
-    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 15
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: coverage-report
+          name: lcov
           path: coverage
-      - name: Publish measured coverage badge
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        with:
-          script: |
-            const fs = require('node:fs');
-            const repo = context.repo;
-            const branch = 'coverage';
-            try {
-              await github.rest.git.getRef({...repo, ref: `heads/${branch}`});
-            } catch (error) {
-              if (error.status !== 404) throw error;
-              await github.rest.git.createRef({...repo, ref: `refs/heads/${branch}`, sha: context.sha});
-            }
-            let sha;
-            try {
-              const result = await github.rest.repos.getContent({...repo, path: 'coverage.svg', ref: branch});
-              sha = result.data.sha;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-            await github.rest.repos.createOrUpdateFileContents({
-              ...repo, branch, path: 'coverage.svg', sha,
-              message: `Update line coverage for ${context.sha}`,
-              content: fs.readFileSync('coverage/coverage.svg').toString('base64'),
-            });
+      - name: Require the SonarQube Cloud token
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -z "$SONAR_TOKEN" ]; then
+            echo "Add the SONAR_TOKEN repository secret from SonarQube Cloud. The project key and organization live in sonar-project.properties."
+            exit 1
+          fi
+      - name: Analyze on SonarQube Cloud
+        uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8.3.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

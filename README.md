@@ -10,7 +10,8 @@ Claude Code, Codex, Mistral Vibe, OpenCode and Cursor are the ducklings.<br>
 Ducky is who they follow: one terminal, one conversation, and the subscriptions you already pay for.
 
 [![CI](https://github.com/fdejean/ducky/actions/workflows/ci.yml/badge.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
-[![Line coverage](https://github.com/fdejean/ducky/raw/refs/heads/coverage/coverage.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
+<!-- A private SonarQube Cloud project needs &token= from Project Information → Badges on the image URL below. -->
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=fdejean_ducky&metric=coverage)](https://sonarcloud.io/summary/overall?id=fdejean_ducky)
 [![License: MIT](https://img.shields.io/badge/license-MIT-fab283)](LICENSE)
 ![Built with Rust](https://img.shields.io/badge/built_with-Rust-fab283)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-808080)
@@ -81,10 +82,9 @@ If Ducky saves you one context paste, a ⭐ helps the next person find it.
 ## Tests and coverage
 
 CI uses Rust 1.99.0 to check formatting and Clippy, runs the offline tests, and verifies the packaged
-crate. It also measures line coverage with `cargo-llvm-cov`; live provider tests
-remain ignored because they require authentication and spend quota. The coverage
-badge updates after a successful CI run on `master`. Download that run's
-`coverage-report` artifact to browse the HTML report.
+crate. Line coverage is measured with `cargo-llvm-cov` and published to
+[SonarQube Cloud](https://sonarcloud.io/summary/overall?id=fdejean_ducky), which is where the badge
+reads it. Live provider tests remain ignored because they require authentication and spend quota.
 
 ## About the demo
 
