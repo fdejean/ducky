@@ -36,7 +36,7 @@ pub struct InterfaceConfig {
     pub notify: bool,
     /// Whether anything moves on its own.
     ///
-    /// Off, the spinner holds still and a running turn repaints once a second
+    /// Off, the startup duck and spinner hold still and a running turn repaints once a second
     /// rather than ten times. Two people want this and neither is being fussy:
     /// a slow terminal — or a slow link — is repainting a whole transcript at
     /// 10Hz to move one braille dot, and a screen reader announces every one of
@@ -149,12 +149,42 @@ impl Config {
         }
         let input =
             fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let config: Self =
-            toml::from_str(&input).with_context(|| format!("parsing {}", path.display()))?;
+        let (config, notices) =
+            Self::parse_saved(&input).with_context(|| format!("parsing {}", path.display()))?;
+        for notice in notices {
+            eprintln!("Ducky config: {notice} ({} is unchanged)", path.display());
+        }
         config
             .validate()
             .with_context(|| format!("in {}", path.display()))?;
         Ok(config)
+    }
+
+    /// Migrate only defaults shipped by older Ducky releases. Unknown provider
+    /// names and other invalid strengths still fail with their normal errors.
+    fn parse_saved(input: &str) -> Result<(Self, Vec<&'static str>)> {
+        let mut value: toml::Value = toml::from_str(input)?;
+        let mut notices = Vec::new();
+        if let Some(providers) = value
+            .get_mut("providers")
+            .and_then(toml::Value::as_table_mut)
+        {
+            if providers.remove("gemini").is_some() {
+                notices.push("ignoring retired provider `gemini`");
+            }
+            if let Some(strengths) = providers
+                .get_mut("mistral")
+                .and_then(|provider| provider.get_mut("strengths"))
+                .and_then(toml::Value::as_array_mut)
+                && strengths
+                    .iter()
+                    .any(|strength| strength.as_str() == Some("fast"))
+            {
+                strengths.retain(|strength| strength.as_str() != Some("fast"));
+                notices.push("removing the obsolete Mistral `fast` strength; choose speed with the Fast tier");
+            }
+        }
+        Ok((value.try_into()?, notices))
     }
 
     /// Checks what parses cleanly but cannot work.
@@ -303,6 +333,25 @@ mod tests {
             error.contains("implementation") && error.contains("large-context"),
             "the user is told what the accepted words are: {error}"
         );
+    }
+
+    #[test]
+    fn saved_legacy_defaults_migrate_without_accepting_typos() {
+        let (config, notices) = Config::parse_saved(
+            "[providers.gemini]\ncommand = 'gemini'\n[providers.mistral]\ncommand = 'vibe'\nstrengths = ['implementation', 'fast']\n"
+        ).unwrap();
+        config.validate().unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(
+            config.providers[&ProviderId::Mistral].strengths,
+            ["implementation"]
+        );
+        assert!(!toml::to_string(&config).unwrap().contains("gemini"));
+        assert!(Config::parse_saved("[providers.claudd]\ncommand = 'claude'").is_err());
+        let (config, _) =
+            Config::parse_saved("[providers.mistral]\ncommand = 'vibe'\nstrengths = ['fats']")
+                .unwrap();
+        assert!(config.validate().is_err());
     }
 
     /// `General`'s strength word is `analysis`, not `general` — the one task

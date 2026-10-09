@@ -26,6 +26,18 @@ pub(super) struct ActiveRun {
     pub(super) reviewer: Option<usize>,
 }
 
+enum RunningInput {
+    Continue,
+    Cancel,
+    Restart,
+}
+
+enum ChatWait {
+    Finished(Box<Result<ChatResult>>),
+    Cancelled,
+    Restart,
+}
+
 /// The message a trust question interrupted, ready to be resent once answered.
 pub(super) struct PendingPrompt {
     pub(super) input: String,
@@ -56,6 +68,21 @@ impl<'a> App<'a> {
         if input.starts_with('/') {
             self.command(&input, screen).await;
             return Ok(());
+        }
+        self.prepare_workspace().await;
+        if let Some(origin) = &self.conversation.native_origin {
+            match self
+                .conversation
+                .selection_for_provider_restore(origin.provider)
+            {
+                Ok(selection) => self.conversation.selection = selection,
+                Err(reason) => {
+                    self.input = input;
+                    self.cursor = self.input.len();
+                    self.status_card("Provider selection conflict", reason);
+                    return Ok(());
+                }
+            }
         }
         // A new Ducky task supersedes the idle native-session preview. This
         // keeps background work bounded to a single useful process.
@@ -89,6 +116,7 @@ impl<'a> App<'a> {
             || self.trust_dialog.is_some()
             || self.interaction_dialog.is_some()
             || self.resume_picker.is_some()
+            || self.workspace_dialog.is_some()
         {
             return Ok(false);
         }
@@ -113,6 +141,10 @@ impl<'a> App<'a> {
         pending: PendingPrompt,
         screen: &mut dyn Screen,
     ) -> Result<()> {
+        // Native CLIs own a writer lease on their thread. Reap them before
+        // resuming that same conversation through Ducky's transport.
+        self.prepared_session = None;
+        self.detached_session = None;
         self.status = "routing request".into();
         self.activity =
             "Primary: selecting provider/model  ·  Sub-agent: pending task classification".into();
@@ -156,7 +188,8 @@ impl<'a> App<'a> {
                             self.other_provider()
                         ),
                     );
-                    self.activity = "Primary: failed  ·  Sub-agents: not started".into();
+                    self.activity =
+                        "Request failed · see the runs below for each agent's outcome".into();
                     self.status = "failed".into();
                     self.notify_turn_ended(started, "failed");
                 }
@@ -165,11 +198,10 @@ impl<'a> App<'a> {
             // so they are at the keyboard and already know.
             None => {
                 self.status_card("Request cancelled", "The provider process was stopped.");
-                self.activity = "Primary: cancelled  ·  Sub-agents: not started".into();
+                self.activity = "Request cancelled · active agents stopped".into();
                 self.status = "cancelled".into();
             }
         }
-        self.scroll = ScrollState::Follow;
         Ok(())
     }
 
@@ -232,19 +264,12 @@ impl<'a> App<'a> {
             });
         self.active_provider = Some(result.decision.lead);
         self.active_model = Some(actual.clone());
-        self.quota
-            .insert(result.decision.lead, extract_quota(&result.primary));
+        self.update_run_quota(&result.primary);
         self.orchestrator.update_quota(&self.quota);
         if let Ok(sample) = self.orchestrator.usage_database().and_then(|ledger| {
             usage::capture_at(&ledger, &result.primary, Some(&actual.display_name))
         }) {
-            self.session_input_tokens = self
-                .session_input_tokens
-                .saturating_add(sample.input_tokens)
-                .saturating_add(sample.cache_tokens);
-            self.session_output_tokens = self
-                .session_output_tokens
-                .saturating_add(sample.output_tokens);
+            self.capture_unstreamed_tokens(RunRole::Primary, &sample);
         }
         self.reload_usage();
         let native_id = streamed
@@ -256,8 +281,15 @@ impl<'a> App<'a> {
         self.retitle_run(RunRole::Primary, &actual);
         self.name_session(RunRole::Primary, native_id);
 
+        let review_failed = result
+            .reviewer
+            .as_ref()
+            .is_some_and(|review| !review.success);
         if let Some(review) = result.reviewer {
             let provider = review.provider;
+            if !review.success {
+                self.status_card("Review failed", review.failure_text());
+            }
             let requested = result.reviewer_model.as_ref().map(|m| m.id.as_str());
             let meta = extract_model_metadata(&review, requested);
             let model = meta.primary.or_else(|| {
@@ -272,29 +304,24 @@ impl<'a> App<'a> {
                 .usage_database()
                 .and_then(|ledger| usage::capture_at(&ledger, &review, named.as_deref()))
             {
-                self.session_input_tokens = self
-                    .session_input_tokens
-                    .saturating_add(sample.input_tokens)
-                    .saturating_add(sample.cache_tokens);
-                self.session_output_tokens = self
-                    .session_output_tokens
-                    .saturating_add(sample.output_tokens);
+                self.capture_unstreamed_tokens(RunRole::Reviewer, &sample);
             }
             self.reload_usage();
-            self.quota.insert(provider, extract_quota(&review));
+            self.update_run_quota(&review);
             self.orchestrator.update_quota(&self.quota);
             self.reviewer_model = model.clone();
             if let Some(model) = &model {
                 self.retitle_run(RunRole::Reviewer, model);
             }
             self.activity = format!(
-                "Primary: {} / {} · done  │  Reviewer: {} / {} · done",
+                "Primary: {} / {} · done  │  Reviewer: {} / {} · {}",
                 result.decision.lead,
                 actual.display_name,
                 provider,
                 model
                     .map(|m| m.display_name)
-                    .unwrap_or_else(|| "default model".into())
+                    .unwrap_or_else(|| "default model".into()),
+                if review.success { "done" } else { "failed" },
             );
         } else {
             self.reviewer_model = None;
@@ -303,9 +330,28 @@ impl<'a> App<'a> {
                 result.decision.lead, actual.display_name
             );
         }
-        self.status = "request complete".into();
+        self.status = if review_failed {
+            "primary complete · review failed"
+        } else {
+            "request complete"
+        }
+        .into();
         self.record_turn(input, first_entry);
         self.prewarm_session(self.session_selection);
+    }
+
+    /// A completed turn often carries a model but no quota sample. Keep the
+    /// latest account snapshot until the provider reports another one; absence
+    /// from this turn is not a new report that the account quota is unknown.
+    fn update_run_quota(&mut self, output: &crate::AgentOutput) {
+        let reported = extract_quota(output);
+        let current = self.quota.entry(output.provider).or_default();
+        if reported.model.is_some() {
+            current.model = reported.model;
+        }
+        if !reported.quota_windows.is_empty() {
+            current.quota_windows = reported.quota_windows;
+        }
     }
 
     /// Moves the turn that just finished out of the screen and into the
@@ -411,15 +457,56 @@ impl<'a> App<'a> {
         input: String,
         screen: &mut dyn Screen,
     ) -> Result<Option<Result<ChatResult>>> {
-        // The turn runs against the conversation as it stood when it was sent,
-        // and the snapshot also frees `self` to be mutated by the narration
-        // arriving while it runs.
-        let conversation = self.conversation.clone();
+        let mut conversation = self.conversation.clone();
+        let mut prompt = input.clone();
+        loop {
+            let first_entry = self.entries.len();
+            conversation.approval = self.conversation.approval;
+            match self
+                .wait_for_chat_attempt(&conversation, &prompt, screen)
+                .await?
+            {
+                ChatWait::Finished(result) => return Ok(Some(*result)),
+                ChatWait::Cancelled => return Ok(None),
+                ChatWait::Restart => {
+                    // Preserve the interrupted provider session and its work in
+                    // the request snapshot. It is still one user turn on screen.
+                    let runs = self.entries[first_entry..]
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            Entry::Run(run) => Some((**run).clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    conversation.record(Turn::new(prompt, runs));
+                    prompt = format!(
+                        "Continue this task under the newly selected approval mode: {input}\n\n\
+                         The previous attempt was interrupted to change modes. Inspect the \
+                         current state and continue from work already done; do not repeat completed actions."
+                    );
+                    self.status_card(
+                        "Approval mode changed",
+                        format!(
+                            "Stopped the previous request. Continuing in {}.",
+                            self.conversation.approval.label()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn wait_for_chat_attempt(
+        &mut self,
+        conversation: &Conversation,
+        input: &str,
+        screen: &mut dyn Screen,
+    ) -> Result<ChatWait> {
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
         let (interaction_tx, interaction_rx) = mpsc::unbounded_channel();
         self.interaction_responses = Some(interaction_tx);
         let request = self.orchestrator.chat(
-            ChatRequest::new(&conversation, &input)
+            ChatRequest::new(conversation, input)
                 .narrated(progress_tx)
                 .interactive(Arc::new(tokio::sync::Mutex::new(interaction_rx))),
         );
@@ -444,10 +531,13 @@ impl<'a> App<'a> {
                     while let Some(progress) = progress_rx.recv().await {
                         self.progress(progress);
                     }
+                    if result.is_err() {
+                        self.cancel_active_runs();
+                    }
                     self.active_run = None;
                     self.interaction_dialog = None;
                     self.interaction_responses = None;
-                    return Ok(Some(result));
+                    return Ok(ChatWait::Finished(Box::new(result)));
                 }
                 Some(progress) = progress_rx.recv() => {
                     // A busy agent narrates far faster than a terminal can
@@ -460,12 +550,17 @@ impl<'a> App<'a> {
                     screen.render(&mut |frame| self.draw(frame))?;
                 }
                 _ = ticker.tick() => {
-                    if self.running_cancel_requested(screen)? {
+                    let input = self.running_cancel_requested(screen).await?;
+                    if !matches!(input, RunningInput::Continue) {
                         self.cancel_active_runs();
                         self.active_run = None;
                         self.interaction_dialog = None;
                         self.interaction_responses = None;
-                        return Ok(None);
+                        return Ok(match input {
+                            RunningInput::Restart => ChatWait::Restart,
+                            RunningInput::Cancel => ChatWait::Cancelled,
+                            RunningInput::Continue => unreachable!("handled above"),
+                        });
                     }
                     // Redrawn even with nothing new, so spinners and the
                     // elapsed clocks on running agents keep moving — unless
@@ -479,6 +574,28 @@ impl<'a> App<'a> {
                 }
             }
         }
+    }
+
+    /// The normalized stream is authoritative when it supplies usage. Raw final
+    /// logs are a fallback for providers that report no normalized token events.
+    /// In particular, a resumed raw log can contain whole-thread totals.
+    fn capture_unstreamed_tokens(&mut self, role: RunRole, sample: &usage::UsageSample) {
+        let streamed = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Run(run) if run.role == role => Some(run.usage()),
+            _ => None,
+        });
+        if streamed.is_some_and(|sample| {
+            sample.input_tokens > 0 || sample.cache_tokens > 0 || sample.output_tokens > 0
+        }) {
+            return;
+        }
+        self.session_input_tokens = self
+            .session_input_tokens
+            .saturating_add(sample.input_tokens)
+            .saturating_add(sample.cache_tokens);
+        self.session_output_tokens = self
+            .session_output_tokens
+            .saturating_add(sample.output_tokens);
     }
 
     /// Fold one thing that happened into the transcript.
@@ -511,6 +628,7 @@ impl<'a> App<'a> {
                         reviewer,
                     });
                 }
+                self.refresh_working_activity();
                 if role == RunRole::Primary {
                     self.active_provider = Some(provider);
                     self.active_model = Some(model);
@@ -530,7 +648,19 @@ impl<'a> App<'a> {
                 if let Some(entry) = self.active_run.as_ref().and_then(|run| run.entry(role))
                     && let Some(Entry::Run(run)) = self.entries.get_mut(entry)
                 {
+                    let usage_event = matches!(&event, RunEvent::Usage { .. });
+                    let before = usage_event.then(|| run.usage());
                     run.apply(event);
+                    let after = usage_event.then(|| run.usage());
+                    if let (Some(before), Some(after)) = (before, after) {
+                        self.session_input_tokens = self
+                            .session_input_tokens
+                            .saturating_add(after.input_tokens.saturating_sub(before.input_tokens))
+                            .saturating_add(after.cache_tokens.saturating_sub(before.cache_tokens));
+                        self.session_output_tokens = self.session_output_tokens.saturating_add(
+                            after.output_tokens.saturating_sub(before.output_tokens),
+                        );
+                    }
                 }
                 if let Some(request) = request
                     && !self.auto_answer_interaction(role, &request)
@@ -583,6 +713,37 @@ impl<'a> App<'a> {
         }
     }
 
+    /// The panel must describe the provider doing the work, including after an
+    /// approval unblocks it, rather than retaining the last routing/question text.
+    pub(super) fn refresh_working_activity(&mut self) {
+        if let Some(ActiveRun {
+            phase:
+                RunPhase::Working {
+                    role,
+                    provider,
+                    model,
+                    reviewer,
+                },
+            ..
+        }) = self.active_run.as_ref()
+        {
+            self.activity = match role {
+                RunRole::Primary => format!(
+                    "Primary: {provider} / {model} · working  │  Reviewer: {}",
+                    if reviewer.is_some() {
+                        "scheduled"
+                    } else {
+                        "skipped by policy"
+                    }
+                ),
+                RunRole::Reviewer => {
+                    format!("Primary: done  │  Reviewer: {provider} / {model} · working")
+                }
+            };
+            self.status = "provider working".into();
+        }
+    }
+
     /// Marks a run done if it never said so itself. A run that already reported
     /// its own outcome — success or failure — is left exactly as it reported it.
     pub(super) fn settle_run(&mut self, role: RunRole) {
@@ -606,7 +767,9 @@ impl<'a> App<'a> {
             .map(|run| [run.primary, run.reviewer])
             .unwrap_or_default();
         for entry in entries.into_iter().flatten() {
-            if let Some(Entry::Run(run)) = self.entries.get_mut(entry) {
+            if let Some(Entry::Run(run)) = self.entries.get_mut(entry)
+                && run.state == State::Running
+            {
                 run.apply(RunEvent::Finished {
                     success: false,
                     exit_code: None,
@@ -626,11 +789,38 @@ impl<'a> App<'a> {
     /// which fails with `Failed to initialize input reader` — but only when the
     /// turn is slow enough to reach a tick, so the same test passed or failed
     /// depending on the machine.
-    pub(super) fn running_cancel_requested(&mut self, screen: &mut dyn Screen) -> Result<bool> {
+    async fn running_cancel_requested(&mut self, screen: &mut dyn Screen) -> Result<RunningInput> {
+        let mut restart = false;
         for event in screen.drain_events()? {
             match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     self.keep_typing(key);
+                    // Inspection surfaces keep their keyboard ownership during
+                    // a turn, including Esc and Tab.
+                    if self.interaction_dialog.is_none() {
+                        if self.panel.is_some()
+                            && !(key.code == KeyCode::Char('d')
+                                && key.modifiers == KeyModifiers::CONTROL)
+                        {
+                            self.panel_key(key);
+                            continue;
+                        }
+                        if self.diff.is_some()
+                            && !(key.code == KeyCode::Char('d')
+                                && key.modifiers == KeyModifiers::CONTROL)
+                        {
+                            self.diff_key(key);
+                            continue;
+                        }
+                    }
+                    if self.interaction_dialog.is_none()
+                        && self.composer_focus != ComposerFocus::Queued
+                        && key.code == KeyCode::Esc
+                        && !self.completions().is_empty()
+                    {
+                        self.dismissed_completion = Some(self.input.clone());
+                        continue;
+                    }
                     match running_key(
                         key,
                         self.interaction_dialog.is_some(),
@@ -638,22 +828,29 @@ impl<'a> App<'a> {
                     ) {
                         RunningKey::Quit => {
                             self.quit = true;
-                            return Ok(true);
+                            return Ok(RunningInput::Cancel);
                         }
-                        RunningKey::Cancel => return Ok(true),
+                        RunningKey::Cancel => return Ok(RunningInput::Cancel),
                         // Clears the draft, or leaves if it is the second in a
                         // row — the same decision the idle reader makes, made in
                         // the same place, so the two cannot drift apart.
                         RunningKey::Interrupt => {
                             if self.ctrl_c(key) {
-                                return Ok(true);
+                                return Ok(RunningInput::Cancel);
                             }
                         }
                         RunningKey::Dialog => self.interaction_key(key),
                         RunningKey::Edit => self.edit_composer(key),
                         RunningKey::Queued => self.queued_key(key),
-                        RunningKey::Queue => self.queue_input(),
-                        RunningKey::CycleApproval => self.raise_approval(),
+                        RunningKey::Queue => self.submit_running(screen).await,
+                        RunningKey::CycleApproval => {
+                            self.cycle_approval();
+                            // The old question belongs to the request being
+                            // stopped. Later keys must not approve it under a
+                            // different policy before the restart takes effect.
+                            self.interaction_dialog = None;
+                            restart = true;
+                        }
                         RunningKey::Ignore => {}
                     }
                 }
@@ -663,10 +860,19 @@ impl<'a> App<'a> {
                 // The run loop redraws on every tick, so the new size reaches the
                 // screen without a redraw here.
                 Event::Resize(columns, rows) => self.resize((columns, rows)),
+                Event::Mouse(mouse) => {
+                    if let super::mouse::MouseAction::SubmitModel = self.mouse(mouse) {
+                        self.submit_running(screen).await;
+                    }
+                }
                 _ => {}
             }
         }
-        Ok(false)
+        Ok(if restart {
+            RunningInput::Restart
+        } else {
+            RunningInput::Continue
+        })
     }
 
     /// Draft the next message while this turn is still working.
@@ -680,10 +886,62 @@ impl<'a> App<'a> {
     /// waits for the turn — Enter is deliberately not one of them — so the draft
     /// is simply there, ready, when the turn ends.
     fn edit_composer(&mut self, key: KeyEvent) {
-        // Up and Down are not offered mid-turn: they scroll the transcript the
-        // user is watching, which is the more useful thing to be doing while
-        // something else is writing it.
-        self.composer_key(key);
+        let completions = self.completions();
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('p'), KeyModifiers::CONTROL) => self.open_command_palette(),
+            (KeyCode::F(1), _) => self.help_card(),
+            (KeyCode::F(2), _) => self.cycle_tier(),
+            (KeyCode::Tab, _) => self.apply_completion(&completions),
+            (KeyCode::Up, _) if !completions.is_empty() => {
+                self.completion = self.completion.saturating_sub(1);
+                self.completion_navigated = Some(self.input.clone());
+            }
+            (KeyCode::Down, _) if !completions.is_empty() => {
+                self.completion = (self.completion + 1).min(completions.len() - 1);
+                self.completion_navigated = Some(self.input.clone());
+            }
+            (KeyCode::Up, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
+                self.focus_previous_message()
+            }
+            (KeyCode::Down, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
+                self.focus_next_message()
+            }
+            (KeyCode::Up, modifiers) => self.scroll_by_hand(self.scroll_up(
+                if modifiers.contains(KeyModifiers::CONTROL) {
+                    1
+                } else {
+                    2
+                },
+            )),
+            (KeyCode::Down, modifiers) => self.scroll_by_hand(self.scroll_down(
+                if modifiers.contains(KeyModifiers::CONTROL) {
+                    1
+                } else {
+                    2
+                },
+            )),
+            (KeyCode::PageUp, _) => self.scroll_by_hand(self.scroll_up(self.half_page())),
+            (KeyCode::PageDown, _) => self.scroll_by_hand(self.scroll_down(self.half_page())),
+            _ => {
+                self.composer_key(key);
+            }
+        }
+    }
+
+    pub(super) async fn submit_running(&mut self, screen: &mut dyn Screen) {
+        let completions = self.completions();
+        if !self.accept_model_completion(&completions) && self.enter_completes(&completions) {
+            self.apply_completion(&completions);
+            return;
+        }
+        let input = self.input.trim().to_owned();
+        // Inspection can run beside a provider; new turns and terminal handoff wait.
+        if command_runs_during_turn(&input) {
+            self.reset_draft();
+            self.command(&input, screen).await;
+        } else {
+            self.queue_input();
+        }
     }
 
     /// Send the drafted message anyway, mid-turn, by queueing it. A turn owns
@@ -734,8 +992,7 @@ fn running_key(key: KeyEvent, dialog_open: bool, queue_focused: bool) -> Running
     // rather stop being asked — and giving the key to the dialog instead spent it
     // moving the highlight between Approve and Decline, which ←/→ already does.
     // The mode never changed, so the next call asked again and the switch looked
-    // ignored. See [`App::raise_approval`], which also answers the question on
-    // screen when the new mode covers it.
+    // ignored. The run loop now restarts the request under the new mode.
     if key.code == KeyCode::BackTab
         || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT))
     {
@@ -780,7 +1037,13 @@ fn running_key(key: KeyEvent, dialog_open: bool, queue_focused: bool) -> Running
         | KeyCode::Left
         | KeyCode::Right
         | KeyCode::Home
-        | KeyCode::End => RunningKey::Edit,
+        | KeyCode::End
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::Tab
+        | KeyCode::F(_) => RunningKey::Edit,
         _ => RunningKey::Ignore,
     }
 }

@@ -135,6 +135,13 @@ impl ResumePicker {
         }
     }
 
+    /// Start with sessions from every project. Tab still narrows to this directory.
+    pub fn loading_all(provider: Option<ProviderId>, working_directory: PathBuf) -> Self {
+        let mut picker = Self::loading(provider, working_directory);
+        picker.scope = Scope::Anywhere;
+        picker
+    }
+
     /// Ducky's own conversations, which are listed above the provider chats.
     pub fn present_conversations(&mut self, conversations: Vec<ConversationSummary>) {
         self.conversations = conversations;

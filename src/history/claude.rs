@@ -101,6 +101,23 @@ impl ProviderHistory for ClaudeHistory {
             .collect())
     }
 
+    fn find(&self, native_id: &str) -> Result<Option<ChatSummary>> {
+        if native_id.is_empty() || native_id.contains(['/', '\\']) {
+            return Ok(None);
+        }
+        // The picker is a recent subset. A live CLI can still belong to a
+        // much older chat, whose exact filename can be resolved directly.
+        for directory in self.project_directories(&HistoryScope::Anywhere) {
+            let path = directory.join(format!("{native_id}.jsonl"));
+            if path.is_file()
+                && let Some(summary) = self.summarize(&path, &HistoryScope::Anywhere)
+            {
+                return Ok(Some(summary));
+            }
+        }
+        Ok(None)
+    }
+
     fn load(&self, summary: &ChatSummary) -> Result<ChatTranscript> {
         let messages = json_lines(&summary.source, usize::MAX)
             .filter_map(|value| claude_message(&value))
@@ -137,4 +154,49 @@ fn claude_message(value: &Value) -> Option<ChatMessage> {
 /// handled by the CLI, never sent to the model, so they are not part of the chat.
 fn is_local_command(text: &str) -> bool {
     text.starts_with("<command-name>") || text.starts_with("<local-command-stdout>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_native_chat_is_found_beyond_the_recent_picker_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let old = project.join("old-native.jsonl");
+        std::fs::write(
+            &old,
+            r#"{"type":"user","cwd":"/synthetic","message":{"content":"the old conversation"}}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        for index in 0..55 {
+            std::fs::write(
+                project.join(format!("new-{index}.jsonl")),
+                r#"{"type":"user","cwd":"/synthetic","message":{"content":"newer"}}"#,
+            )
+            .unwrap();
+        }
+        let reader = ClaudeHistory::new(temp.path().to_path_buf());
+        assert!(
+            !reader
+                .list(&HistoryScope::Anywhere, 50)
+                .unwrap()
+                .iter()
+                .any(|chat| chat.native_id == "old-native")
+        );
+        let found = reader.find("old-native").unwrap().unwrap();
+        assert_eq!(
+            reader.load(&found).unwrap().messages[0].text,
+            "the old conversation"
+        );
+        assert!(reader.find("../outside").unwrap().is_none());
+    }
 }

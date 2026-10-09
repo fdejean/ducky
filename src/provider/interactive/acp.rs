@@ -20,7 +20,7 @@ use crate::{
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
         approval::{ApprovalMode, vibe_agent},
-        interactive::{InteractiveTransport, ask, emit, finish},
+        interactive::{InteractiveTransport, ask, emit, finish, process::Process},
     },
     transcode::{self, Transcoder},
 };
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
 };
 
 /// Vibe, over ACP.
@@ -146,6 +146,10 @@ fn mode_call(mode: ApprovalMode, available: &[&str]) -> ModeCall<'static> {
     }
     if available.contains(&wanted) {
         ModeCall::Set(wanted)
+    } else if mode == ApprovalMode::Ask && available.contains(&"default") {
+        // Vibe renamed its approval agent from `default` to `ask`. Prefer
+        // the current name, while old ACP agents advertise the legacy id.
+        ModeCall::Set("default")
     } else {
         ModeCall::Missing(wanted)
     }
@@ -153,28 +157,46 @@ fn mode_call(mode: ApprovalMode, available: &[&str]) -> ModeCall<'static> {
 
 /// A live ACP connection: the child, its pipes, and the JSON-RPC id counter.
 struct Session {
-    child: Child,
+    process: Process,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
 }
 
 impl Session {
-    async fn spawn(command: &str, cwd: &std::path::Path) -> Result<Self> {
-        let mut child = Command::new(command)
-            .current_dir(cwd)
+    async fn spawn(command: &str, provider: ProviderId, request: &RunRequest<'_>) -> Result<Self> {
+        let mut process = Process::command(command);
+        process
+            .current_dir(request.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                format!("launching `{command}`. Vibe ships ACP as a separate binary next to `vibe`")
-            })?;
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match provider {
+            ProviderId::Mistral => {
+                // Vibe 2.26 hides Plan from the unified picker, while still
+                // supporting an explicitly selected native Plan agent. Pin it
+                // at process startup so it remains the active advertised mode
+                // for both new and restored sessions; set_mode still verifies
+                // the requested mode below. Other modes are chosen from the
+                // advertised list so older Vibe's `default` Ask alias works.
+                // No user configuration is written.
+                if request.approval == ApprovalMode::Plan {
+                    process.env("VIBE_DEFAULT_AGENT", vibe_agent(request.approval));
+                }
+                if let Some(model) = request.model {
+                    process.env("VIBE_ACTIVE_MODEL", model);
+                }
+            }
+            ProviderId::Claude | ProviderId::Codex => {}
+        }
+        let mut child = process.spawn().with_context(|| {
+            format!("launching `{command}`. Vibe ships ACP as a separate binary next to `vibe`")
+        })?;
         let stdin = child.stdin.take().context("acp stdin")?;
         let stdout = child.stdout.take().context("acp stdout")?;
         Ok(Self {
-            child,
+            process: Process::new(child),
             stdin,
             lines: BufReader::new(stdout).lines(),
             next_id: 0,
@@ -212,7 +234,7 @@ impl Session {
                 .cloned()
                 .with_context(|| format!("{method} returned no result"));
         }
-        bail!("the ACP agent closed while waiting for {method}")
+        Err(self.process.closed(&format!("a reply to {method}")).await)
     }
 }
 
@@ -224,7 +246,7 @@ pub async fn run_turn(
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
-    let mut session = Session::spawn(command, request.cwd).await?;
+    let mut session = Session::spawn(command, provider, &request).await?;
 
     let handshake = session
         .call(
@@ -315,6 +337,47 @@ pub async fn run_turn(
         ),
     }
 
+    // Vibe pins a model to a saved session, which can outrank the startup
+    // environment on resume. Its modern ACP configuration surface explicitly
+    // selects the requested alias, and rejects an unavailable lock before any
+    // model prompt rather than silently falling back to the session default.
+    if provider == ProviderId::Mistral
+        && let Some(model) = request.model
+        && let Some(option) = opened
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options
+                    .iter()
+                    .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
+            })
+    {
+        let offered = option
+            .get("options")
+            .and_then(Value::as_array)
+            .is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option.get("value").and_then(Value::as_str) == Some(model))
+            });
+        if !offered {
+            bail!(
+                "Vibe does not advertise the selected model alias “{model}”. Choose a configured alias with /model; this turn was not sent."
+            );
+        }
+        let configured = session
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id, "configId": "model", "value": model,
+                }),
+            )
+            .await?;
+        if let Some(options) = configured.get("configOptions") {
+            opened["configOptions"] = options.clone();
+        }
+    }
+
     // The session's own reply is the only place its id and its model are said, so
     // it goes through the transcoder like any other line: that is what names the
     // run in the transcript and gives the session strip something to resume.
@@ -365,7 +428,8 @@ async fn pump(
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
     let mut log = Vec::new();
-    let mut success = true;
+    let mut success = false;
+    let mut completed = false;
 
     while let Some(line) = session.lines.next_line().await? {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -380,6 +444,8 @@ async fn pump(
         }
 
         if value.get("id").and_then(Value::as_i64) == Some(turn) {
+            completed = value.get("result").is_some() || value.get("error").is_some();
+            success = value.get("result").is_some();
             if let Some(error) = value.get("error") {
                 success = false;
                 log.push(AgentEvent::Stderr(error.to_string()));
@@ -399,7 +465,15 @@ async fn pump(
     }
 
     // The turn is over; the agent is not. Nothing else will be read from it.
-    let _ = session.child.start_kill();
+    let (_, diagnostics) = session.process.stop().await;
+    if !completed {
+        log.push(AgentEvent::Stderr(
+            "the provider closed before reporting a turn result".into(),
+        ));
+    }
+    if !diagnostics.is_empty() {
+        log.push(AgentEvent::Stderr(diagnostics));
+    }
 
     // The session id is what `/resume` reads back out of the log, in the shape
     // the provider's own transcoder would have written it.
@@ -587,12 +661,12 @@ mod tests {
     #[test]
     fn approval_modes_use_the_agents_advertised_ids() {
         let opened = json!({"modes": {"availableModes": [
-            {"id": "default"}, {"id": "plan"}, {"id": "accept-edits"},
+            {"id": "ask"}, {"id": "plan"}, {"id": "accept-edits"},
             {"id": "auto-approve"}, {"name": "no id"}
         ]}});
         let modes = available_modes(&opened);
         for (mode, id) in [
-            (ApprovalMode::Ask, "default"),
+            (ApprovalMode::Ask, "ask"),
             (ApprovalMode::Plan, "plan"),
             (ApprovalMode::AcceptEdits, "accept-edits"),
             (ApprovalMode::AutoApprove, "auto-approve"),
@@ -604,6 +678,18 @@ mod tests {
             ModeCall::Missing("plan")
         );
         assert_eq!(mode_call(ApprovalMode::Ask, &[]), ModeCall::Unsupported);
+        assert_eq!(
+            mode_call(ApprovalMode::Ask, &["default"]),
+            ModeCall::Set("default")
+        );
+        assert_eq!(
+            mode_call(ApprovalMode::Ask, &["ask", "default"]),
+            ModeCall::Set("ask")
+        );
+        assert_eq!(
+            mode_call(ApprovalMode::Ask, &["auto-approve"]),
+            ModeCall::Missing("ask")
+        );
     }
 
     /// Ducky sends only the new message when it expects a resume, so a transport

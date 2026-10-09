@@ -100,6 +100,10 @@ impl<'a> App<'a> {
         };
         let area = frame.area();
         frame.render_widget(Clear, area);
+        frame.render_widget(
+            Block::default().style(Style::default().fg(theme().text).bg(theme().background)),
+            area,
+        );
 
         let [body, footer] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);

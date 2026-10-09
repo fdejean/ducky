@@ -32,6 +32,7 @@ rarely; the two above changed thirty times in a week.
 |---|---|
 | `ducky` | Open the interface in the current directory |
 | `ducky <PATH>` | Open the interface in `PATH` |
+| `ducky --resume <SESSION_ID>` | Resume a saved Ducky conversation and choose its checkout |
 | `ducky run <task>` | Run one task headless, with the same routing and review |
 | `ducky status` | Print provider status and quota |
 | `ducky doctor` | What is wrong with this machine, and what to type to fix it |
@@ -41,6 +42,8 @@ rarely; the two above changed thirty times in a week.
 
 | Flag | On | Does |
 |---|---|---|
+| `--no-worktree` | interactive | Keep new sessions in the original directory |
+| `--resume <SESSION_ID>` | interactive | Restore the conversation, including provider sessions and settings |
 | `--yes` | any | Approve Ducky's launch and integration prompts without asking |
 | `--agent <provider>` | `run` | Lead with this provider instead of routing |
 | `--cwd <path>` | `run` | Where to run it (default `.`) |
@@ -51,11 +54,22 @@ and the worktree path if it made one.
 
 ---
 
+Interactive sessions create a persistent Git worktree by default, starting from committed
+HEAD. Uncommitted changes remain in the original checkout. Without Git or a valid commit,
+Ducky explains why it is using the original directory. `/new` creates another checkout.
+`/resume` lists sessions across all directories and asks whether to continue in the saved
+worktree or original checkout. Missing worktrees can be resumed in the original checkout.
+On exit Ducky prints `ducky --resume <SESSION_ID>` for a saved conversation.
+
 ## Slash commands
 
 Type `/` or press `Ctrl+P`. Matching is fuzzy: `/tsm` finds `/timestamps`. `Tab` completes
 the command *and its argument*, from the real enum — so a completion can never offer
-something the parser would reject.
+something the parser would reject. Typing `/model` opens the model choices immediately;
+`Enter` or a click on a model applies that choice, while `Tab` fills it for editing.
+Clicking other completions fills the draft. The mouse wheel moves through an open
+completion list or scrolls the transcript when outside the list. Hold Shift for native
+terminal text selection in terminals that support it.
 
 ### Who runs the turn
 
@@ -100,7 +114,7 @@ something the parser would reject.
 | `/details` | Unfold an agent's thinking, the protocol, or long code |
 | `/timestamps` | Show when each message happened |
 | `/theme` | Switch between the dark and light appearance |
-| `/animations` | Stop the spinner and the ten-a-second repaints |
+| `/animations` | Stop the startup duck, spinner, and ten-a-second repaints |
 
 ### The rest
 
@@ -140,7 +154,7 @@ features: `/exit` and `/q` for `/quit`; `/clear` for `/new`; `/keys` and `/?` fo
 | `Alt+↑/↓` | Jump to the previous / next message |
 | `Ctrl+↑/↓` | Scroll the transcript one line |
 | `PgUp/PgDn` | Scroll the transcript half a screen |
-| `Esc` | Stop the running turn |
+| `Esc` | Dismiss suggestions or panels; otherwise stop the running turn |
 | `Ctrl+C` | Clear the composer; twice in a row, exit Ducky |
 | `Ctrl+D` | Exit Ducky, when the composer is empty |
 

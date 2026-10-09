@@ -48,7 +48,7 @@ impl Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScrollState {
     Follow,
-    Manual { lines_from_bottom: u16 },
+    Manual { line: usize, wrapped: u16 },
 }
 
 /// What the transcript unfolds.
@@ -452,7 +452,7 @@ pub(super) fn draw_agent(
     summary.push(format_elapsed(agent.elapsed()));
     let summary = summary.join(" · ");
 
-    if agent.collapsed {
+    if agent.collapsed && !details.thinking {
         out.push_line(Line::from(vec![
             Span::styled(
                 format!("{pad}▸ {title}"),
@@ -527,15 +527,24 @@ impl<'a> App<'a> {
             transcript.lines.extend(block.lines);
         }
         anchors.push(row);
+        let mut line_anchors = Vec::with_capacity(transcript.lines.len());
+        let mut line_row: u16 = 0;
+        for line in &transcript.lines {
+            line_anchors.push(line_row);
+            line_row = line_row.saturating_add(wrapped_height(
+                &Paragraph::new(line.clone()).wrap(Wrap { trim: false }),
+                area.width,
+            ));
+        }
         *self.measured.borrow_mut() = Measured {
             height: area.height,
             anchors,
+            line_anchors,
         };
 
         let transcript = Paragraph::new(transcript).wrap(Wrap { trim: false });
         let height = wrapped_height(&transcript, area.width);
-        let maximum_scroll = height.saturating_sub(area.height);
-        let scroll_offset = self.scroll.offset(maximum_scroll);
+        let scroll_offset = self.measured.borrow().offset(self.scroll);
         frame.render_widget(transcript.scroll((scroll_offset, 0)), area);
         self.draw_scrollbar(frame, outer, height, scroll_offset);
         self.draw_focus_mark(frame, outer, area, scroll_offset);
@@ -645,6 +654,27 @@ impl<'a> App<'a> {
     pub(super) fn draw_entry(&self, entry: &Entry, transcript: &mut Text<'static>) {
         match entry {
             Entry::Status(text) => {
+                if text == WELCOME {
+                    transcript.push_line(Line::styled(
+                        "┌─ Quack! Ducky is ready. ─",
+                        Style::default().fg(theme().warning),
+                    ));
+                    for line in self.startup_duck() {
+                        transcript.push_line(Line::styled(
+                            format!("│ {line}"),
+                            Style::default().fg(theme().text_subtle),
+                        ));
+                    }
+                    transcript.push_line(Line::styled(
+                        "│ Type / to browse commands.",
+                        Style::default().fg(theme().text_subtle),
+                    ));
+                    transcript.push_line(Line::styled(
+                        "└────────",
+                        Style::default().fg(theme().warning),
+                    ));
+                    return;
+                }
                 let mut lines = text.lines();
                 let title = lines.next().unwrap_or("Status");
                 transcript.push_line(Line::styled(
@@ -776,6 +806,27 @@ mod tests {
     fn welcome_introduces_ducky_and_keeps_command_help() {
         assert!(WELCOME.contains(">(o )___"));
         assert!(WELCOME.contains("Type / to browse commands."));
+    }
+
+    #[test]
+    fn startup_duck_bobs_then_settles_or_stays_still() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        let resting = app.startup_duck();
+
+        app.startup_started_at = Instant::now() - Duration::from_millis(200);
+        assert_ne!(
+            app.startup_duck(),
+            resting,
+            "the welcome duck has a second frame"
+        );
+
+        app.animations = false;
+        assert_eq!(
+            app.startup_duck(),
+            resting,
+            "motion off keeps the resting pose"
+        );
     }
 
     /// Nothing but the conversation, which is what a session shows by default.
@@ -1086,8 +1137,7 @@ mod tests {
             .collect::<Vec<_>>();
         let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
         let area = Rect::new(0, 0, 20, 10);
-        let offset = ScrollState::Follow
-            .offset(wrapped_height(&paragraph, area.width).saturating_sub(area.height));
+        let offset = wrapped_height(&paragraph, area.width).saturating_sub(area.height);
 
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 10)).unwrap();
@@ -1110,8 +1160,7 @@ mod tests {
             .collect::<Vec<_>>();
         let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
         let area = Rect::new(0, 0, 20, 10);
-        let offset = ScrollState::Follow
-            .offset(wrapped_height(&paragraph, area.width).saturating_sub(area.height));
+        let offset = wrapped_height(&paragraph, area.width).saturating_sub(area.height);
 
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 10)).unwrap();
@@ -1238,7 +1287,7 @@ mod tests {
 
         app.show_message(2);
         assert_eq!(app.focused, Some(2));
-        app.scroll_by_hand(app.scroll.up(1));
+        app.scroll_by_hand(app.scroll_up(1));
         assert_eq!(app.focused, None);
     }
 
@@ -1368,10 +1417,61 @@ mod tests {
     }
 
     #[test]
-    fn follow_scroll_tracks_bottom_and_manual_scroll_returns_to_follow() {
-        assert_eq!(ScrollState::Follow.offset(40), 40);
-        let manual = ScrollState::Follow.up(12);
-        assert_eq!(manual.offset(40), 28);
-        assert_eq!(manual.down(12), ScrollState::Follow);
+    fn resizing_and_appending_output_preserve_the_visible_message() {
+        let (_temp, orchestrator) = fixture();
+        let (mut app, mut terminal) = drawn_app!(orchestrator, 30, 80, 10);
+        app.entries[10] =
+            Entry::sent("ANCHOR-MESSAGE this text wraps when resized to a narrow terminal");
+        terminal
+            .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, 80, 10)))
+            .unwrap();
+        app.show_message(10);
+        terminal
+            .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, 80, 10)))
+            .unwrap();
+        let read = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(read(&terminal).contains("ANCHOR-MESSAGE"));
+        app.entries.push(Entry::sent(
+            (0..100)
+                .map(|n| format!("streamed line {n}\n"))
+                .collect::<String>(),
+        ));
+        let mut resized =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 10)).unwrap();
+        resized
+            .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, 24, 10)))
+            .unwrap();
+        let frame = read(&resized);
+        assert!(
+            frame.contains("ANCHOR-MESSAGE"),
+            "reading anchor moved on resize/append: {frame}"
+        );
+        assert!(!frame.contains("streamed line"), "{frame}");
+    }
+
+    #[test]
+    fn manual_scroll_anchors_a_logical_line_as_the_transcript_grows_and_wraps() {
+        let measured = Measured {
+            height: 10,
+            anchors: vec![0, 40],
+            line_anchors: (0..40).collect(),
+        };
+        let manual = measured.anchor(28);
+        assert_eq!(measured.offset(manual), 28);
+        let grown = Measured {
+            height: 10,
+            anchors: vec![0, 120],
+            line_anchors: (0..60).map(|n| n * 2).collect(),
+        };
+        assert_eq!(grown.offset(manual), 56);
+        assert_eq!(grown.offset(ScrollState::Follow), 110);
     }
 }

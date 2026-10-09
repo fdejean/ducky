@@ -4,6 +4,12 @@ version = "0.3.0"
 edition = "2024"
 description = "Subscription-aware orchestration for coding-agent CLIs"
 license = "MIT"
+repository = "https://github.com/fdejean/ducky"
+readme = "README.md"
+# The README's GIF, video and stills, and the scene that renders them. Megabytes
+# nobody building the crate needs; the README still finds them through
+# `repository`.
+exclude = ["assets/"]
 
 [[bin]]
 name = "ducky"
@@ -62,7 +68,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "6.0"
-nix = { version = "0.28", features = ["fs"] }
+nix = { version = "0.28", features = ["fs", "process", "signal"] }
 portable-pty = "0.9"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

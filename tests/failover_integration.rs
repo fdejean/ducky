@@ -243,3 +243,89 @@ async fn the_conversation_is_still_there_after_ducky_exits() {
         "the provider session behind the conversation survives the restart"
     );
 }
+
+/// A provider can exhaust its quota after changing a file. Its replacement
+/// needs the interrupted turn's own account, not just preceding complete turns.
+#[tokio::test]
+async fn quota_handover_preserves_work_from_the_interrupted_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let progress_file = temp.path().join("progress.txt");
+    let exhausted = codex_shaped(script(
+        temp.path(),
+        "partially-done",
+        &format!(
+            "printf 'ONLY-ONCE' >> '{}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg1\",\"type\":\"agent_message\",\"text\":\"I appended ONLY-ONCE to progress.txt. This action is complete.\"}}}}'\n\
+             echo \"You've hit your usage limit. Try again in 43 minutes.\" >&2\nexit 1\n",
+            progress_file.display()
+        ),
+    ));
+    let orchestrator = ducky(temp.path(), exhausted);
+    let conversation = served_by_codex(temp.path());
+    let result = orchestrator
+        .chat(ChatRequest::new(
+            &conversation,
+            "append the marker once and report it",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.decision.lead, ProviderId::Claude);
+    let asked = result.primary.display_text(false);
+    assert!(
+        asked.contains("This action is complete"),
+        "successor lost work from the current turn: {asked}"
+    );
+    assert!(
+        asked.contains("Inspect the current files"),
+        "successor was not told to check existing edits: {asked}"
+    );
+    assert!(
+        asked.contains("I renamed the lexer"),
+        "preceding conversation was lost: {asked}"
+    );
+    assert_eq!(std::fs::read_to_string(progress_file).unwrap(), "ONLY-ONCE");
+    assert_eq!(
+        conversation.turns.len(),
+        1,
+        "interrupted attempts must not become completed stored turns"
+    );
+}
+
+#[tokio::test]
+async fn restarting_ducky_resumes_the_exact_native_session_without_replaying_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let ledger = temp.path().join("ducky.db");
+    let conversation = served_by_codex(temp.path());
+    let store = Store::open_at(ledger.clone()).unwrap();
+    store.save_conversation(&conversation).unwrap();
+    drop(store);
+    let arguments = temp.path().join("arguments.txt");
+    let codex = codex_shaped(script(
+        temp.path(),
+        "resuming",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"codex-thread-1\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"continued\"}}}}'\n",
+            arguments.display()
+        ),
+    ));
+    let restarted = ducky(temp.path(), codex);
+    let reopened = Store::open_at(ledger.clone())
+        .unwrap()
+        .load_conversation(&conversation.id)
+        .unwrap();
+    let result = restarted
+        .chat(ChatRequest::new(&reopened, "now add a test"))
+        .await
+        .unwrap();
+    assert_eq!(result.decision.lead, ProviderId::Codex);
+    let received = std::fs::read_to_string(arguments).unwrap();
+    assert!(
+        received.contains("resume\ncodex-thread-1\n"),
+        "native continuation was lost across restart: {received}"
+    );
+    assert!(received.contains("now add a test"));
+    assert!(
+        !received.contains("I renamed the lexer"),
+        "native context was replayed into its own session: {received}"
+    );
+}

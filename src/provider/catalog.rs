@@ -217,9 +217,11 @@ impl ModelCatalog {
             suggested(Claude, "opus", "Claude Opus", Frontier),
             suggested(Claude, "sonnet", "Claude Sonnet", Balanced),
             suggested(Claude, "haiku", "Claude Haiku", Fast),
-            suggested(Codex, "gpt-5.6-sol", "GPT-5.6 Sol", Frontier),
-            suggested(Codex, "gpt-5.6-terra", "GPT-5.6 Terra", Balanced),
-            suggested(Codex, "gpt-5.6-luna", "GPT-5.6 Luna", Fast),
+            // Official Codex recommendations, verified against the installed
+            // CLI's model/list on 2026-10-09. Suggestions do not grant access.
+            suggested(Codex, "gpt-6-astra", "GPT-6 Astra", Frontier),
+            suggested(Codex, "gpt-6.1-sol", "GPT-6.1 Sol", Balanced),
+            suggested(Codex, "gpt-6-luna", "GPT-6 Luna", Fast),
             // Vibe resolves `VIBE_ACTIVE_MODEL` against the `alias` field of its
             // own `[[models]]` config, and rejects anything else outright with
             // "Active model not found in configuration". These are aliases, not
@@ -415,7 +417,7 @@ pub fn display_model_name(provider: ProviderId, raw: &str) -> String {
 
 fn claude_display_name(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
-    let family = ["opus", "sonnet", "haiku"]
+    let family = ["fable", "opus", "sonnet", "haiku"]
         .into_iter()
         .find(|family| lower.split(['-', '_']).any(|part| part == *family));
     let Some(family) = family else {
@@ -535,6 +537,20 @@ mod tests {
     }
 
     #[test]
+    fn codex_tiers_use_current_official_model_recommendations() {
+        let catalog = ModelCatalog::default();
+        for (tier, id) in [
+            (ModelTier::Frontier, "gpt-6-astra"),
+            (ModelTier::Balanced, "gpt-6.1-sol"),
+            (ModelTier::Fast, "gpt-6-luna"),
+        ] {
+            let model = catalog.resolve_tier(ProviderId::Codex, tier).unwrap();
+            assert_eq!(model.id, id);
+            assert_eq!(model.confidence, CatalogConfidence::Suggested);
+        }
+    }
+
+    #[test]
     fn direct_selection_accepts_future_uncatalogued_models() {
         let catalog = ModelCatalog::default();
         let resolved = catalog
@@ -611,6 +627,14 @@ mod tests {
     #[test]
     fn normalizes_actual_claude_model_version() {
         assert_eq!(
+            display_model_name(ProviderId::Claude, "claude-fable-5-1"),
+            "Claude Fable 5.1"
+        );
+        assert_eq!(
+            display_model_name(ProviderId::Claude, "claude-opus-5-5"),
+            "Claude Opus 5.5"
+        );
+        assert_eq!(
             display_model_name(ProviderId::Claude, "claude-opus-4-8"),
             "Claude Opus 4.8"
         );
@@ -626,6 +650,10 @@ mod tests {
 
     #[test]
     fn normalizes_other_provider_model_names() {
+        assert_eq!(
+            display_model_name(ProviderId::Codex, "gpt-6.1-sol"),
+            "GPT 6.1 Sol"
+        );
         assert_eq!(
             display_model_name(ProviderId::Codex, "gpt-5.3-codex"),
             "GPT 5.3 Codex"

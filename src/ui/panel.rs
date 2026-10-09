@@ -241,6 +241,14 @@ impl<'a> App<'a> {
 
     pub(super) fn draw_panel(&self, frame: &mut Frame, panel: &Panel, area: Rect) {
         frame.render_widget(Clear, area);
+        frame.render_widget(
+            Block::default().style(
+                Style::default()
+                    .fg(theme().text)
+                    .bg(theme().background_panel),
+            ),
+            area,
+        );
         if area.width < MINIMUM_PANEL_WIDTH || area.height < MINIMUM_PANEL_HEIGHT {
             frame.render_widget(
                 Paragraph::new("Terminal too small for the panel. Esc to close.")

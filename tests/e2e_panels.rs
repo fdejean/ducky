@@ -183,3 +183,82 @@ async fn q_closes_the_panel_without_typing_a_q() {
         ducky.composer()
     );
 }
+
+#[tokio::test]
+async fn a_turn_without_quota_events_keeps_the_last_provider_account_snapshot() {
+    use ducky_cli::usage::quota::{ProviderMetadata, QuotaSource, QuotaWindow};
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "completed answer");
+    let fixture = fixture.with_quota(
+        ProviderId::Claude,
+        ProviderMetadata {
+            model: None,
+            quota_windows: vec![QuotaWindow {
+                label: "five hour".into(),
+                used_percent: Some(25.0),
+                window_minutes: Some(300),
+                resets_at: None,
+                source: QuotaSource::ProviderReported,
+            }],
+        },
+    );
+    let mut ducky = fixture.harness_sized(100, 40);
+    open(&mut ducky, "/usage").await;
+    assert!(
+        ducky.text().contains("25%"),
+        "native sample missing: {}",
+        ducky.text()
+    );
+    ducky.press(KeyCode::Esc).await;
+    open(&mut ducky, "simple question").await;
+    assert!(
+        ducky.text().contains("completed answer"),
+        "the provider turn must have completed"
+    );
+    open(&mut ducky, "/usage").await;
+    assert!(
+        ducky.text().contains("25%"),
+        "turn without quota erased the native sample: {}",
+        ducky.text()
+    );
+    assert!(
+        !fixture.quota_snapshot().is_empty(),
+        "router lost the same account sample"
+    );
+}
+
+#[tokio::test]
+async fn preserving_vibe_context_keeps_it_out_of_subscription_routing() {
+    use ducky_cli::usage::quota::{ProviderMetadata, QuotaSource, QuotaWindow};
+    let (fixture, _) = Fixture::new()
+        .with_directory_trust(ducky_cli::trust::Trust::Trusted)
+        .answering(ProviderId::Mistral, "completed answer");
+    let fixture = fixture.with_quota(
+        ProviderId::Mistral,
+        ProviderMetadata {
+            model: None,
+            quota_windows: vec![QuotaWindow {
+                label: "session context".into(),
+                used_percent: Some(25.0),
+                window_minutes: None,
+                resets_at: None,
+                source: QuotaSource::ProviderReported,
+            }],
+        },
+    );
+    let mut ducky = fixture.harness_sized(100, 40);
+    open(&mut ducky, "simple question").await;
+    assert!(
+        ducky.text().contains("completed answer"),
+        "the provider turn must have completed"
+    );
+    open(&mut ducky, "/usage").await;
+    let frame = ducky.text();
+    assert!(
+        frame.contains("session context") && frame.contains("25%"),
+        "{frame}"
+    );
+    assert!(
+        fixture.quota_snapshot().is_empty(),
+        "session context must never rank subscription quota"
+    );
+}

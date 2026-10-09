@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -99,6 +99,13 @@ pub trait ProviderHistory: Send + Sync {
     fn provider(&self) -> ProviderId;
     fn list(&self, scope: &HistoryScope, limit: usize) -> Result<Vec<ChatSummary>>;
     fn load(&self, summary: &ChatSummary) -> Result<ChatTranscript>;
+    /// Resolve an exact active session independently of recent-picker limits.
+    fn find(&self, native_id: &str) -> Result<Option<ChatSummary>> {
+        Ok(self
+            .list(&HistoryScope::Anywhere, usize::MAX)?
+            .into_iter()
+            .find(|chat| chat.native_id == native_id))
+    }
 }
 
 /// The provider stores merged into a single, time-ordered history.
@@ -143,6 +150,16 @@ impl HistoryIndex {
             .collect::<Vec<_>>();
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated_at));
         chats
+    }
+
+    /// An exact session lookup dispatches only to its owner's store. Callers
+    /// perform it off the UI thread; the picker limit never limits active sync.
+    pub fn find(&self, provider: ProviderId, native_id: &str) -> Result<Option<ChatSummary>> {
+        self.readers
+            .iter()
+            .find(|reader| reader.provider() == provider)
+            .with_context(|| format!("no history reader for {provider}"))?
+            .find(native_id)
     }
 
     pub fn load(&self, summary: &ChatSummary) -> Result<ChatTranscript> {
@@ -234,13 +251,41 @@ pub(super) fn modified_at(path: &Path) -> DateTime<Utc> {
 /// Stream a JSONL file, skipping records that do not parse. A provider may write
 /// a partial final line while the chat is still open.
 pub(super) fn json_lines(path: &Path, limit: usize) -> impl Iterator<Item = Value> {
-    File::open(path)
-        .ok()
-        .map(BufReader::new)
-        .into_iter()
-        .flat_map(move |reader| reader.lines().take(limit))
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+    // Tool results can contain an entire repository or an unfinished giant line.
+    // They are not restored prose, and must not allocate arbitrary amounts of memory.
+    bounded_json_lines(path, limit, 8 * 1024 * 1024)
+}
+
+fn bounded_json_lines(
+    path: &Path,
+    mut remaining: usize,
+    record_bytes: usize,
+) -> impl Iterator<Item = Value> {
+    let mut reader = File::open(path).ok().map(BufReader::new);
+    std::iter::from_fn(move || {
+        let reader = reader.as_mut()?;
+        while remaining > 0 {
+            remaining -= 1;
+            let mut line = Vec::new();
+            let read = Read::by_ref(reader)
+                .take(record_bytes.saturating_add(1) as u64)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if read == 0 {
+                return None;
+            }
+            if line.len() > record_bytes {
+                if line.last() != Some(&b'\n') {
+                    reader.skip_until(b'\n').ok()?;
+                }
+                continue;
+            }
+            if let Ok(value) = serde_json::from_slice(&line) {
+                return Some(value);
+            }
+        }
+        None
+    })
 }
 
 pub(super) fn directories(root: &Path) -> Vec<PathBuf> {
@@ -323,6 +368,23 @@ mod tests {
 
     fn scope(directory: &str) -> HistoryScope {
         HistoryScope::Directory(PathBuf::from(directory))
+    }
+
+    #[test]
+    fn oversized_jsonl_records_do_not_hide_later_chat_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        fs::write(
+            &path,
+            format!("{}\n{{\"text\":\"later\"}}\n", "x".repeat(128)),
+        )
+        .unwrap();
+        let records = bounded_json_lines(&path, 10, 32).collect::<Vec<_>>();
+        assert_eq!(records, [serde_json::json!({"text": "later"})]);
+        assert!(bounded_json_lines(&path, 1, 32).next().is_none());
+        // A missing newline at EOF is bounded too and is ignored.
+        fs::write(&path, "x".repeat(128)).unwrap();
+        assert!(bounded_json_lines(&path, 10, 32).next().is_none());
     }
 
     #[test]
@@ -476,6 +538,46 @@ mod tests {
         let transcript = history.load(&chats[0]).unwrap();
         assert_eq!(transcript.messages.len(), 2);
         assert_eq!(transcript.messages[1].text, "Parser fixed");
+    }
+
+    #[test]
+    fn modern_codex_rollouts_restore_native_turns_without_context_or_duplicates() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rollout.jsonl");
+        write(&path, &[
+            r#"{"type":"session_meta","payload":{"id":"modern-thread","cwd":"/work/app"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"internal"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","internal_chat_message_metadata_passthrough":{"content_item_kinds":["environments.environment_context"]},"content":[{"type":"input_text","text":"injected context"}]}}"#,
+            r##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /work/app"}]}}"##,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Remember MARK-42"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text"]},"content":[{"type":"input_text","text":"Remember MARK-42"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"MARK-42"}]}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"MARK-42"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"What marker?"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"MARK-42"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","output":"ignored tool"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Again?"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"MARK-42"}}"#,
+        ].join("\n"));
+        let history = CodexHistory::new(temp.path().to_owned());
+        let chats = history.list(&scope("/work/app"), 10).unwrap();
+        assert_eq!(chats[0].title, "Remember MARK-42");
+        let transcript = history.load(&chats[0]).unwrap();
+        assert_eq!(
+            transcript
+                .messages
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Remember MARK-42",
+                "MARK-42",
+                "What marker?",
+                "MARK-42",
+                "Again?",
+                "MARK-42"
+            ]
+        );
     }
 
     #[test]

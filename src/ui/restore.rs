@@ -112,7 +112,7 @@ impl<'a> App<'a> {
     /// history of thousands of chats never blocks input.
     pub(super) fn open_resume_picker(&mut self, provider: Option<ProviderId>) {
         self.panel = None;
-        let mut picker = ResumePicker::loading(provider, self.cwd.clone());
+        let mut picker = ResumePicker::loading_all(provider, self.cwd.clone());
         picker.present_conversations(self.stored_conversations(&picker.scope()));
         self.scan_history(picker.scope());
         self.resume_picker = Some(picker);
@@ -127,7 +127,7 @@ impl<'a> App<'a> {
             HistoryScope::Anywhere => None,
         };
         self.orchestrator
-            .recent_conversations(cwd, HISTORY_LIMIT_PER_PROVIDER)
+            .recent_conversations(cwd, i64::MAX as usize)
             .unwrap_or_default()
     }
 
@@ -135,8 +135,9 @@ impl<'a> App<'a> {
         if let Some(scan) = self.history_scan.take() {
             scan.abort();
         }
+        let history = self.native_history.clone();
         self.history_scan = Some(tokio::task::spawn_blocking(move || {
-            HistoryIndex::from_home().list(&scope, HISTORY_LIMIT_PER_PROVIDER)
+            history.list(&scope, HISTORY_LIMIT_PER_PROVIDER)
         }));
     }
 
@@ -206,6 +207,41 @@ impl<'a> App<'a> {
                 return;
             }
         };
+        if conversation.worktree.is_some() {
+            self.status = "choose the session checkout".into();
+            self.workspace_dialog = Some(workspace::WorkspaceDialog {
+                conversation,
+                selection: 0,
+                error: None,
+            });
+            return;
+        }
+        self.apply_restored_conversation(conversation).await;
+    }
+
+    pub(super) async fn apply_restored_conversation(&mut self, conversation: Conversation) {
+        if !conversation.cwd.is_dir() {
+            self.status_card(
+                "Conversation directory unavailable",
+                format!(
+                    "This session belongs to {}. Restore its project directory before continuing.",
+                    conversation.cwd.display()
+                ),
+            );
+            return;
+        }
+        self.cwd = conversation.cwd.clone();
+        self.workspace_ready = true;
+        self.input.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        self.queued.clear();
+        self.files.clear();
+        self.pastes.clear();
+        self.checkpoint = None;
+        self.changed = None;
+        self.focused = None;
+        self.scroll = ScrollState::Follow;
         // A prewarmed process — and any session the user detached from — belongs
         // to whichever chat was selected before, so neither survives the switch.
         self.prepared_session = None;
@@ -260,9 +296,20 @@ impl<'a> App<'a> {
     /// Replace the Ducky transcript with a provider's stored conversation and
     /// point the next prompt at it.
     pub(super) async fn restore_chat(&mut self, chat: ChatSummary) {
+        let selection = match self
+            .conversation
+            .selection_for_provider_restore(chat.provider)
+        {
+            Ok(selection) => selection,
+            Err(reason) => {
+                self.status_card("Provider selection conflict", reason);
+                return;
+            }
+        };
         let loaded = tokio::task::spawn_blocking({
             let chat = chat.clone();
-            move || HistoryIndex::from_home().load(&chat)
+            let history = self.native_history.clone();
+            move || history.load(&chat)
         })
         .await;
         let transcript = match loaded {
@@ -283,6 +330,27 @@ impl<'a> App<'a> {
             }
         };
 
+        let directory = transcript
+            .summary
+            .working_directory
+            .clone()
+            .unwrap_or_else(|| self.cwd.clone());
+        if !directory.is_dir() {
+            self.status_card("Chat directory unavailable", format!("The provider recorded {} for this chat. Restore its project directory before continuing.", directory.display()));
+            return;
+        }
+        self.cwd = directory;
+        // This native chat already owns its provider session and directory.
+        // It must never allocate a fresh worktree on its next prompt.
+        self.workspace_ready = true;
+        self.queued.clear();
+        self.files.clear();
+        self.pastes.clear();
+        self.checkpoint = None;
+        self.changed = None;
+        self.focused = None;
+        self.scroll = ScrollState::Follow;
+        self.reset_draft();
         // A prewarmed process — and any session the user detached from — belongs
         // to whichever chat was selected before, so neither survives the switch.
         self.prepared_session = None;
@@ -294,7 +362,7 @@ impl<'a> App<'a> {
         // on it is an ordinary Ducky conversation: it is stored whole, and the
         // turns Ducky adds to it do keep their trees.
         let mut conversation = Conversation::from_provider_chat(&transcript, self.cwd.clone());
-        conversation.selection = self.conversation.selection.clone();
+        conversation.selection = selection;
         conversation.approval = self.conversation.approval;
         conversation.subagents = self.conversation.subagents;
         conversation.review = self.conversation.review;
@@ -309,7 +377,7 @@ impl<'a> App<'a> {
 
         let mut notes = vec![format!(
             "Restored {} turn(s) from {} · {}",
-            transcript.messages.len(),
+            self.conversation.turns.len(),
             provider_title(chat.provider),
             chat.title
         )];
@@ -351,21 +419,47 @@ impl<'a> App<'a> {
         provider: ProviderId,
         native_id: String,
     ) -> Result<usize> {
+        let previous_native_id = native_id.clone();
+        let history = self.native_history.clone();
         let transcript = tokio::task::spawn_blocking(move || {
-            let history = HistoryIndex::from_home();
-            let chat = history
-                .list(&HistoryScope::Anywhere, HISTORY_LIMIT_PER_PROVIDER)
-                .into_iter()
-                .find(|chat| chat.provider == provider && chat.native_id == native_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("the native session was not found in recent provider history")
-                })?;
+            let chat = history.find(provider, &native_id)?.ok_or_else(|| {
+                anyhow::anyhow!("the native session was not found in recent provider history")
+            })?;
             history.load(&chat)
         })
         .await
         .map_err(anyhow::Error::from)??;
+        // A provider may migrate its own store while resuming. Its history
+        // reader verifies the relationship before returning a canonical ID.
+        let reassociated = self.conversation.reassociate_native_session(
+            provider,
+            &previous_native_id,
+            &transcript.summary.native_id,
+        );
+        if reassociated {
+            for entry in &mut self.entries {
+                if let Entry::Run(run) = entry
+                    && run.provider == provider
+                    && run.session_id.as_deref() == Some(previous_native_id.as_str())
+                {
+                    run.session_id = Some(transcript.summary.native_id.clone());
+                }
+            }
+            for native in [
+                self.detached_session.as_mut(),
+                self.prepared_session.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                native.reassociate(provider, &previous_native_id, &transcript.summary.native_id);
+            }
+        }
         let added = self.conversation.append_native_messages(&transcript);
         if added.is_empty() {
+            if reassociated {
+                self.save_conversation();
+            }
             return Ok(0);
         }
         // These were just appended to the conversation, so they are its last
@@ -391,6 +485,14 @@ impl<'a> App<'a> {
 
     pub(super) fn draw_resume_picker(&self, frame: &mut Frame, picker: &ResumePicker, area: Rect) {
         frame.render_widget(Clear, area);
+        frame.render_widget(
+            Block::default().style(
+                Style::default()
+                    .fg(theme().text)
+                    .bg(theme().background_panel),
+            ),
+            area,
+        );
         if area.width < MINIMUM_PANEL_WIDTH || area.height < MINIMUM_PANEL_HEIGHT {
             frame.render_widget(
                 Paragraph::new("Terminal too small to restore a chat. Esc to close.")
@@ -445,7 +547,7 @@ impl<'a> App<'a> {
                     .style(Style::default().fg(theme().warning)),
                 content,
             );
-        } else if picker.loading_now() {
+        } else if picker.loading_now() && chats.is_empty() {
             frame.render_widget(
                 Paragraph::new(format!("{} reading provider history…", self.spinner()))
                     .style(Style::default().fg(theme().text_subtle)),

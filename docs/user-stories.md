@@ -205,7 +205,7 @@ Command: `/rewind` · `rewind.rs` · Key: `Alt+↑` to choose which turn
 
 ### 2.8 Find a conversation you had on Tuesday
 `/resume` lists every conversation — Ducky's own first, then the providers' — newest first,
-scoped to the directory you are in, with `Ctrl+A` to widen it to everywhere. Typing filters
+across all directories, with `Ctrl+A` to narrow it to the current directory. Typing filters
 by title *fuzzily*: `fxprsr` finds "fix the parser", which is what you need from a sentence
 you typed days ago and half-remember. The provider, the id and the directory stay
 substring matches — those are identifiers, and a fuzzy match over a long absolute path
@@ -217,6 +217,11 @@ order and the search should not take it away.
 `/rename the parser rewrite` gives a conversation a name you will recognise tomorrow;
 `/rename off` puts it back to the first prompt, which is the right title nearly always —
 what you asked first is what a conversation is about.
+
+New sessions get their own Git worktree from committed HEAD; existing edits stay in the
+original checkout. `/resume` asks whether to use the saved worktree or the original
+checkout. Quitting prints `ducky --resume <id>` to return to this conversation later.
+Use `ducky --no-worktree` to keep new sessions in the original checkout.
 
 Ducky has one conversation at a time, by design. Restoring *is* switching here.
 
@@ -611,7 +616,7 @@ it against.
 `ui/theme.rs` (`Appearance`, `set_appearance`) · Command: `/theme`
 
 ### 6.13 Stop the interface moving
-`/animations` holds the spinner still and drops a running turn from ten repaints a second
+`/animations` holds the startup duck and spinner still and drops a running turn from ten repaints a second
 to one. `animations = false` in `[interface]` makes that the standing answer.
 
 Two people want this and neither is being fussy: a slow terminal — or a slow link — is

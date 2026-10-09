@@ -56,6 +56,9 @@ impl<'a> App<'a> {
             native_id,
             &session.model.id,
             &session.model.display_name,
+            self.provider_statuses
+                .get(&session.provider)
+                .and_then(|status| status.version.as_deref()),
         ) {
             Ok(spec) => spec,
             Err(error) => {
@@ -158,7 +161,7 @@ impl<'a> App<'a> {
                 self.status_card(
                     "Provider session detached",
                     format!(
-                        "“{}” is still running in {} / {}. Select it and press Enter to return; {DETACH_KEY} detaches again.{}",
+                        "“{}” is still running in {} / {}. Select it and press Enter to return; {DETACH_KEY} detaches again. Sending a Ducky prompt closes the CLI and resumes this conversation.{}",
                         session.title,
                         spec.provider,
                         spec.model.display_name,
@@ -251,6 +254,9 @@ impl<'a> App<'a> {
             native_id,
             &session.model.id,
             &session.model.display_name,
+            self.provider_statuses
+                .get(&session.provider)
+                .and_then(|status| status.version.as_deref()),
         ) else {
             return;
         };

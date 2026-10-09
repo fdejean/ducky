@@ -219,7 +219,7 @@ impl Store {
             .join(",");
         self.connection.execute(
             "INSERT INTO conversations VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, turns=excluded.turns,
+             ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd, title=excluded.title, turns=excluded.turns,
                providers=excluded.providers, updated_at=excluded.updated_at,
                document=excluded.document",
             params![
@@ -263,7 +263,7 @@ impl Store {
         let directory = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
         let mut statement = self.connection.prepare(
             "SELECT id, title, turns, providers, cwd, updated_at FROM conversations
-             WHERE turns > 0 AND (?1 IS NULL OR cwd = ?1)
+             WHERE (turns > 0 OR json_extract(document, '$.worktree') IS NOT NULL) AND (?1 IS NULL OR cwd = ?1)
              ORDER BY updated_at DESC LIMIT ?2",
         )?;
         let rows = statement.query_map(params![directory, limit as i64], |row| {

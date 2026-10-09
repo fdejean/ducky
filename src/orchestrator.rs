@@ -18,7 +18,7 @@
 
 use crate::{
     agent::event::RunEvent,
-    agent::tree::RunRole,
+    agent::tree::{AgentRun, RunRole},
     config::Config,
     confirm::Confirmations,
     provider::catalog::{ModelCatalog, ModelTier, ResolvedModel, SelectionMode},
@@ -27,11 +27,11 @@ use crate::{
     provider::{
         AgentAdapter, AgentOutput, CommandAdapter, EventSink, InteractionReceiver, ProviderId,
         ProviderStatus, RunRequest,
-        doctor::{Doctor, DoctorReport},
+        doctor::{Doctor, DoctorReport, Version},
     },
     routing::policy::{ProviderPolicy, QuotaSnapshot},
     routing::{RouteDecision, RouteRequest, route},
-    session::Conversation,
+    session::{Conversation, Turn},
     store::{ConversationSummary, DuckyStatistics, SessionRecord, SessionStatus, Store},
     trust::preflight,
     trust::{Trust, TrustStore},
@@ -181,6 +181,7 @@ enum Attempt<'a> {
     Exhausted {
         exhaustion: Exhaustion,
         output: AgentOutput,
+        run: Box<AgentRun>,
     },
 }
 
@@ -471,18 +472,26 @@ impl Orchestrator {
             progress,
             interactions,
         } = request;
+        // Interrupted attempts are context for this request, never completed
+        // turns in the user's stored conversation.
+        let mut conversation = conversation.clone();
+        if let Some(origin) = &conversation.native_origin {
+            conversation.selection = conversation
+                .selection_for_provider_restore(origin.provider)
+                .map_err(anyhow::Error::msg)?;
+        }
         let cwd = conversation.cwd.clone();
         let mut failovers: Vec<Failover> = Vec::new();
         loop {
             notify(&progress, ChatProgress::Routing);
             let statuses = self.statuses().await;
             let decision = self
-                .decide(conversation, input, &statuses)
+                .decide(&conversation, input, &statuses)
                 .map_err(|error| exhausted_everything(error, &failovers))?;
             let trusted = self.vouched_for(decision.lead, &cwd)?;
             let attempt = self
                 .attempt(
-                    conversation,
+                    &conversation,
                     input,
                     &decision,
                     trusted,
@@ -496,9 +505,13 @@ impl Orchestrator {
                     model,
                     session,
                 } => (output, model, session),
-                Attempt::Exhausted { exhaustion, output } => {
+                Attempt::Exhausted {
+                    exhaustion,
+                    output,
+                    mut run,
+                } => {
                     let failover = self
-                        .hand_over(conversation, input, exhaustion, output)
+                        .hand_over(&conversation, input, exhaustion, output)
                         .await?;
                     notify(
                         &progress,
@@ -506,6 +519,15 @@ impl Orchestrator {
                             failover: failover.clone(),
                         },
                     );
+                    // The successor must know what happened in this very turn,
+                    // especially when the first provider changed files before
+                    // exhausting its quota. Use the already normalized stream,
+                    // not a second interpretation of its raw JSON log.
+                    run.apply(RunEvent::Text {
+                        path: Default::default(),
+                        chunk: "\nThis attempt stopped because its quota was exhausted. Inspect the current files and existing work before continuing; do not blindly repeat completed actions.".into(),
+                    });
+                    conversation.record(Turn::new(input.to_owned(), vec![*run]));
                     failovers.push(failover);
                     continue;
                 }
@@ -546,19 +568,19 @@ impl Orchestrator {
         input: &str,
         statuses: &BTreeMap<ProviderId, ProviderStatus>,
     ) -> Result<RouteDecision> {
+        let selection = match &conversation.native_origin {
+            Some(origin) => conversation
+                .selection_for_provider_restore(origin.provider)
+                .map_err(anyhow::Error::msg)?,
+            None => conversation.selection.clone(),
+        };
         let policy = self.provider_policy();
         let quota = self.quota_snapshot();
         let mut decision = route(
             &self.config,
             statuses,
-            &RouteRequest::new(
-                input,
-                &conversation.selection,
-                &self.catalog,
-                &quota,
-                &policy,
-            )
-            .review(conversation.review_mode()),
+            &RouteRequest::new(input, &selection, &self.catalog, &quota, &policy)
+                .review(conversation.review_mode()),
         )
         .context("no provider satisfies the routing policy and is currently available")?;
         if let Some(previous) = conversation.last_provider()
@@ -618,6 +640,7 @@ impl Orchestrator {
             .store
             .create_session(input, decision.lead, decision.reviewer)?;
         let mut session = SessionLifecycle::new(&self.store, session_id);
+        let mut narration = narrate(progress, RunRole::Primary, decision.lead);
         let output = adapter
             .execute(
                 RunRequest::new(&continuation.prompt, &conversation.cwd)
@@ -626,9 +649,10 @@ impl Orchestrator {
                     .trusted(trusted)
                     .approval(conversation.approval)
                     .interactions(interactions),
-                narrate(progress, RunRole::Primary),
+                narration.sink.take(),
             )
             .await;
+        let run = narration.finish().await;
         match output {
             Ok(output) if output.success => Ok(Attempt::Answered {
                 output,
@@ -638,7 +662,11 @@ impl Orchestrator {
             Ok(output) => {
                 session.finish(SessionStatus::Failed)?;
                 match limits::exhausted(&output) {
-                    Some(exhaustion) => Ok(Attempt::Exhausted { exhaustion, output }),
+                    Some(exhaustion) => Ok(Attempt::Exhausted {
+                        exhaustion,
+                        output,
+                        run: Box::new(run),
+                    }),
                     None => bail!(
                         "{} exited with {:?}:\n\n{}",
                         decision.lead,
@@ -671,8 +699,13 @@ impl Orchestrator {
         // than the one it was told to spend, so the lock is reported and the
         // user decides.
         if conversation.selection.provider() == Some(exhaustion.provider) {
+            let advice = if conversation.native_origin.is_some() {
+                "Wait for this provider's quota to reset, or use /new to start a separate conversation with another provider."
+            } else {
+                "Run /use auto to let Ducky continue this conversation with another provider."
+            };
             bail!(
-                "{} is out of quota, and it is the provider you locked.\n{}\nRun /use auto to let Ducky continue this conversation with another provider.",
+                "{} is out of quota, and it is the provider you locked.\n{}\n{advice}",
                 exhaustion.provider,
                 exhaustion.reason,
             );
@@ -700,6 +733,9 @@ impl Orchestrator {
     /// user answers, not an exit code they have to decode afterwards.
     fn vouched_for(&self, provider: ProviderId, cwd: &Path) -> Result<bool> {
         let trust = self.directory_trust(cwd);
+        if trust == Some(Trust::Trusted) {
+            return Ok(true);
+        }
         match (preflight::request(provider, cwd), trust) {
             // Unanswered, or refused and this provider cannot work without it.
             // Either way the request carries the whole question, and the UI knows
@@ -764,20 +800,50 @@ impl Orchestrator {
         // The reviewer does not inherit the turn's approval mode. It was asked to
         // critique without touching anything, so autonomy it has no use for is
         // autonomy worth not granting — and plan mode is what it already does.
+        let mut narration = narrate(progress, RunRole::Reviewer, provider);
         let output = adapter
             .execute(
                 RunRequest::new(&review_prompt, cwd)
                     .review(true)
                     .model(Some(&model.id))
                     .trusted(trusted),
-                narrate(progress, RunRole::Reviewer),
+                narration.sink.take(),
             )
             .await;
+        narration.finish().await;
         let output = match output {
             Ok(output) => output,
             Err(error) => {
-                let _ = session.finish(SessionStatus::Failed);
-                return Err(error);
+                // Review is a separate opinion. Its transport failing must not
+                // throw away work the primary has already completed, or lose
+                // the native session needed for the next turn.
+                let reason = format!("Review failed: {error:#}");
+                notify(
+                    progress,
+                    ChatProgress::Event {
+                        role: RunRole::Reviewer,
+                        event: RunEvent::Text {
+                            path: Default::default(),
+                            chunk: reason.clone(),
+                        },
+                    },
+                );
+                notify(
+                    progress,
+                    ChatProgress::Event {
+                        role: RunRole::Reviewer,
+                        event: RunEvent::Finished {
+                            success: false,
+                            exit_code: None,
+                        },
+                    },
+                );
+                AgentOutput {
+                    provider,
+                    events: vec![crate::provider::AgentEvent::Stderr(reason)],
+                    success: false,
+                    exit_code: None,
+                }
             }
         };
         notify(
@@ -795,6 +861,7 @@ impl Orchestrator {
         session_id: &str,
         model_id: &str,
         model_name: &str,
+        cli_version: Option<&str>,
     ) -> Result<NativeSessionSpec> {
         if session_id.trim().is_empty() {
             bail!("{provider} did not report a resumable session identifier");
@@ -804,7 +871,7 @@ impl Orchestrator {
             .providers
             .get(&provider)
             .context("provider configuration missing")?;
-        let args = native_resume_args(provider, session_id);
+        let args = native_resume_args(provider, session_id, cli_version);
         Ok(NativeSessionSpec {
             provider,
             model: ResolvedModel {
@@ -826,6 +893,12 @@ impl Orchestrator {
         forced: Option<ProviderId>,
         cwd: &Path,
     ) -> Result<RunResult> {
+        anyhow::ensure!(!prompt.trim().is_empty(), "task must not be empty");
+        anyhow::ensure!(
+            cwd.is_dir(),
+            "project path is not a directory: {}",
+            cwd.display()
+        );
         let statuses = self.statuses().await;
         let selection = forced.map_or(SelectionMode::default(), |provider| {
             SelectionMode::Provider {
@@ -969,12 +1042,29 @@ impl Orchestrator {
     }
 }
 
-fn native_resume_args(provider: ProviderId, session_id: &str) -> Vec<String> {
+fn native_resume_args(
+    provider: ProviderId,
+    session_id: &str,
+    cli_version: Option<&str>,
+) -> Vec<String> {
     match provider {
         ProviderId::Claude | ProviderId::Mistral => {
             vec!["--resume".into(), session_id.into()]
         }
-        ProviderId::Codex => vec!["resume".into(), session_id.into()],
+        ProviderId::Codex => {
+            let mut args = vec!["resume".into(), session_id.into()];
+            // Since 0.156 the native CLI defaults to a shared daemon, whose
+            // writer survives closing its TUI. Ducky uses an owned app-server
+            // per turn, so the native handoff must own its server as well.
+            // https://github.com/openai/codex/releases/tag/rust-v0.156.0
+            if cli_version
+                .and_then(Version::parse)
+                .is_some_and(|version| version >= Version::new(0, 156, 0))
+            {
+                args.push("--no-daemon".into());
+            }
+            args
+        }
     }
 }
 
@@ -991,23 +1081,59 @@ fn identity(model: &ResolvedModel) -> ModelIdentity {
     }
 }
 
-/// A sink that tags a provider's narration with the agent Ducky started it as,
-/// and relays it to the UI. Returns `None` when nobody is watching, which tells
-/// the adapter it can skip transcoding entirely.
+/// The normalized stream both narrates the attempt and preserves its partial
+/// context for a successor. Awaiting its drain also ensures a final event never
+/// races the orchestrator's RunFinished backstop.
+struct Narration {
+    sink: Option<EventSink>,
+    task: Option<JoinHandle<AgentRun>>,
+    provider: ProviderId,
+    role: RunRole,
+}
+
+impl Narration {
+    async fn finish(mut self) -> AgentRun {
+        self.sink.take();
+        match self.task.take() {
+            Some(task) => task
+                .await
+                .unwrap_or_else(|_| AgentRun::new(self.role, self.provider, None)),
+            None => AgentRun::new(self.role, self.provider, None),
+        }
+    }
+}
+
+impl Drop for Narration {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 fn narrate(
     progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
     role: RunRole,
-) -> Option<EventSink> {
-    let progress = progress.clone()?;
+    provider: ProviderId,
+) -> Narration {
+    let progress = progress.clone();
     let (sink, mut events) = mpsc::unbounded_channel::<RunEvent>();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
+        let mut run = AgentRun::new(role, provider, None);
         while let Some(event) = events.recv().await {
-            if progress.send(ChatProgress::Event { role, event }).is_err() {
-                break;
+            run.apply(event.clone());
+            if let Some(progress) = &progress {
+                let _ = progress.send(ChatProgress::Event { role, event });
             }
         }
+        run
     });
-    Some(sink)
+    Narration {
+        sink: Some(sink),
+        task: Some(task),
+        provider,
+        role,
+    }
 }
 
 async fn probe_statuses(
@@ -1079,6 +1205,7 @@ mod tests {
         /// asked is part of the contract — it must be told not to touch
         /// anything — and it is invisible from the outside otherwise.
         seen: Arc<Mutex<Vec<String>>>,
+        failure: Option<String>,
     }
 
     impl FakeProvider {
@@ -1087,6 +1214,16 @@ mod tests {
                 id,
                 answer: answer.to_owned(),
                 seen: Arc::new(Mutex::new(Vec::new())),
+                failure: None,
+            })
+        }
+
+        fn failing(id: ProviderId, reason: &str) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answer: String::new(),
+                seen: Arc::new(Mutex::new(Vec::new())),
+                failure: Some(reason.into()),
             })
         }
 
@@ -1119,6 +1256,9 @@ mod tests {
             _events: Option<EventSink>,
         ) -> Result<AgentOutput> {
             self.seen.lock().unwrap().push(request.prompt.to_owned());
+            if let Some(reason) = &self.failure {
+                bail!("{reason}");
+            }
             Ok(AgentOutput {
                 provider: self.id,
                 events: vec![AgentEvent::Text(self.answer.clone())],
@@ -1166,12 +1306,50 @@ mod tests {
         conversation
     }
 
+    #[tokio::test]
+    async fn restored_provider_conflict_is_rejected_before_a_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude = FakeProvider::new(ProviderId::Claude, "must not run");
+        let mistral = FakeProvider::new(ProviderId::Mistral, "must not run");
+        let orchestrator = Orchestrator::with_store(
+            Config::default(),
+            true,
+            Store::open_at(temp.path().join("test.db")).unwrap(),
+        )
+        .without_native_usage()
+        .with_adapters(adapters(vec![claude.clone(), mistral.clone()]));
+        let mut conversation = answered_by(ProviderId::Mistral);
+        conversation.native_origin = Some(crate::session::NativeOrigin {
+            provider: ProviderId::Mistral,
+            session_id: "mistral-1".into(),
+        });
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+        let Err(error) = orchestrator
+            .chat(ChatRequest {
+                conversation: &conversation,
+                input: "continue this restored chat",
+                progress: None,
+                interactions: None,
+            })
+            .await
+        else {
+            panic!("a conflicting provider must never serve the restored chat");
+        };
+        assert!(error.to_string().contains("belongs to mistral"));
+        assert!(claude.prompts().is_empty());
+        assert!(mistral.prompts().is_empty());
+    }
+
     /// A conversation in a git-tracked directory, which is the ordinary case:
     /// no provider raises a trust question about one, so these tests are about
     /// routing rather than about trust.
     fn tracked() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join(".git")).unwrap();
+        std::fs::create_dir_all(temp.path().join(".git/objects")).unwrap();
+        std::fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let cwd = temp.path().to_path_buf();
         (temp, cwd)
     }
@@ -1274,6 +1452,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_reviewer_crash_preserves_the_successful_primary_answer() {
+        let (_temp, cwd) = tracked();
+        let store = Store::open_at(cwd.join("test.db")).unwrap();
+        let claude = FakeProvider::new(ProviderId::Claude, "the fix is complete");
+        let codex = FakeProvider::failing(ProviderId::Codex, "reviewer authentication expired");
+        let orchestrator = Orchestrator::with_store(Config::default(), true, store)
+            .with_adapters(adapters(vec![claude, codex]));
+        let mut conversation = Conversation::new(cwd);
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let result = orchestrator
+            .chat(
+                ChatRequest::new(&conversation, "audit this for security vulnerabilities")
+                    .narrated(sender),
+            )
+            .await
+            .expect("a reviewer crash must not discard completed primary work");
+        assert_eq!(result.primary.display_text(false), "the fix is complete");
+        let reviewer = result.reviewer.expect("the failed review must be reported");
+        assert!(!reviewer.success);
+        assert!(reviewer.failure_text().contains("authentication expired"));
+        assert_eq!(
+            orchestrator.store.recent_sessions(1).unwrap()[0].status,
+            SessionStatus::Complete
+        );
+        let mut settled_failure = false;
+        while let Ok(event) = events.try_recv() {
+            if let ChatProgress::Event {
+                role: RunRole::Reviewer,
+                event: RunEvent::Finished { success: false, .. },
+            } = event
+            {
+                settled_failure = true;
+            }
+        }
+        assert!(settled_failure, "the failed review must stop spinning");
+    }
+
     /// The provider that has been serving the conversation keeps it, even when
     /// routing would have picked someone else for this prompt on its own.
     #[test]
@@ -1337,20 +1557,65 @@ mod tests {
         assert!(continuation.prompt.contains("fix the parser"));
     }
 
+    #[tokio::test]
+    async fn exhausted_native_restore_advice_does_not_promise_a_provider_switch() {
+        let (_temp, orchestrator) = orchestrator();
+        let mut conversation = answered_by(ProviderId::Claude);
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+        conversation.native_origin = Some(crate::session::NativeOrigin {
+            provider: ProviderId::Claude,
+            session_id: "claude-1".into(),
+        });
+        let output = AgentOutput {
+            provider: ProviderId::Claude,
+            events: vec![AgentEvent::Stderr("Claude usage limit reached".into())],
+            success: false,
+            exit_code: Some(1),
+        };
+        let exhaustion = limits::exhausted(&output).unwrap();
+        let Err(error) = orchestrator
+            .hand_over(&conversation, "continue", exhaustion, output)
+            .await
+        else {
+            panic!("native restore must retain its provider");
+        };
+        let advice = error.to_string();
+        assert!(advice.contains("/new"));
+        assert!(advice.contains("quota to reset"));
+        assert!(!advice.contains("/use auto"));
+    }
+
     #[test]
     fn native_resume_arguments_preserve_the_exact_session_id() {
         let id = "session-123";
         assert_eq!(
-            native_resume_args(ProviderId::Claude, id),
+            native_resume_args(ProviderId::Claude, id, None),
             vec!["--resume", id]
         );
         assert_eq!(
-            native_resume_args(ProviderId::Codex, id),
+            native_resume_args(ProviderId::Codex, id, Some("codex-cli 0.155.0")),
             vec!["resume", id]
         );
         assert_eq!(
-            native_resume_args(ProviderId::Mistral, id),
+            native_resume_args(ProviderId::Mistral, id, None),
             vec!["--resume", id]
+        );
+    }
+
+    #[test]
+    fn modern_codex_handoff_owns_its_server_so_closing_releases_the_writer() {
+        for version in ["codex-cli 0.156.0", "codex-cli 0.161.0"] {
+            assert_eq!(
+                native_resume_args(ProviderId::Codex, "thread-id", Some(version)),
+                ["resume", "thread-id", "--no-daemon"]
+            );
+        }
+        assert_eq!(
+            native_resume_args(ProviderId::Codex, "thread-id", None),
+            ["resume", "thread-id"]
         );
     }
 

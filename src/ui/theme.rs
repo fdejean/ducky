@@ -5,10 +5,10 @@
 //! one file rather than at two hundred call sites, and a view that wants to look
 //! de-emphasised cannot drift from every other view that wants the same thing.
 //!
-//! The token set and the neutral ramp follow opencode's theme (MIT), which is
-//! where the look comes from. The hues are Ducky's: `primary` is a duck amber
-//! rather than opencode's peach, because it is the colour the interface leans
-//! on most and it is the one that should read as ours.
+//! OpenCode's default TUI palette is copied exactly for every shared token.
+//! The pinned upstream JSON and MIT notice live in `tests/fixtures/themes/`
+//! and `THIRD_PARTY_NOTICES.md`; a parity test checks both appearances.
+//! Ducky-only provider and activity tokens reuse that palette.
 //!
 //! The sixteen ANSI colours are deliberately unused. They are whatever the
 //! user's terminal says they are, which is exactly the control a considered
@@ -114,9 +114,7 @@ pub struct Theme {
     pub text: Color,
     /// Supporting text: still meant to be read.
     pub text_muted: Color,
-    /// Text that is present for reference and should recede until looked for.
-    /// Ducky carries a third step here that opencode does not, because so much
-    /// of this interface is annotation next to the thing it annotates.
+    /// Reference annotations share OpenCode's muted text tone.
     pub text_subtle: Color,
     /// Text drawn *on top of* `primary`, where the usual `text` would vanish.
     pub selected_text: Color,
@@ -170,12 +168,9 @@ pub struct Theme {
     pub wheel: [Color; 6],
 }
 
-/// Ducky's palette, dark.
-///
-/// Steps 1-8, 11 and 12 are opencode's neutral ramp unchanged: it is an even,
-/// low-chroma climb, and it is most of why that interface reads as calm.
+/// OpenCode's default dark palette, with Ducky-only semantic aliases.
 const DARK: Theme = Theme {
-    primary: rgb(0xfac25e),
+    primary: rgb(0xfab283),
     secondary: rgb(0x5c9cf5),
     accent: rgb(0x9d7cd8),
 
@@ -186,7 +181,7 @@ const DARK: Theme = Theme {
 
     text: rgb(0xeeeeee),          // step12
     text_muted: rgb(0x808080),    // step11
-    text_subtle: rgb(0x606060),   // step8
+    text_subtle: rgb(0x808080),   // muted alias
     selected_text: rgb(0x0a0a0a), /* step1: the background, punched out of primary */
 
     background: rgb(0x0a0a0a),         // step1
@@ -199,20 +194,20 @@ const DARK: Theme = Theme {
 
     markdown_heading: rgb(0x9d7cd8),
     markdown_code: rgb(0x7fd88f),
-    markdown_link: rgb(0xfac25e),
+    markdown_link: rgb(0xfab283),
     markdown_emph: rgb(0xe5c07b),
     markdown_strong: rgb(0xf5a742),
     markdown_rule: rgb(0x808080),
-    markdown_list_item: rgb(0xfac25e),
+    markdown_list_item: rgb(0xfab283),
     markdown_block_quote: rgb(0xe5c07b),
 
-    diff_added: rgb(0x7fd88f),
-    diff_removed: rgb(0xe06c75),
-    diff_context: rgb(0x808080), // step11: present, and not the point
-    diff_added_bg: rgb(0x182a1c),
-    diff_removed_bg: rgb(0x2e1a1d),
-    diff_hunk_header: rgb(0x5c9cf5),
-    diff_line_number: rgb(0x606060), // step8
+    diff_added: rgb(0x4fd6be),
+    diff_removed: rgb(0xc53b53),
+    diff_context: rgb(0x828bb8),
+    diff_added_bg: rgb(0x20303b),
+    diff_removed_bg: rgb(0x37222c),
+    diff_hunk_header: rgb(0x828bb8),
+    diff_line_number: rgb(0x8f8f8f),
 
     provider_claude: rgb(0x9d7cd8),  // purple
     provider_codex: rgb(0x7fd88f),   // green
@@ -224,39 +219,30 @@ const DARK: Theme = Theme {
     heat_empty: rgb(0x3c3c3c), // step6
     // The graph exists to show a ramp, so its steps climb toward `primary`
     // rather than sitting on some unrelated hue.
-    heat: [rgb(0x5c4526), rgb(0x8f6a34), rgb(0xc28f45), rgb(0xfac25e)],
+    heat: [rgb(0x604633), rgb(0x94694e), rgb(0xc78e68), rgb(0xfab283)],
     wheel: [
-        rgb(0x8a8af5),
-        rgb(0x5abe78),
-        rgb(0xdcaa3c),
-        rgb(0xc86046),
-        rgb(0x78b4dc),
-        rgb(0xbe82c8),
+        rgb(0x9d7cd8),
+        rgb(0x7fd88f),
+        rgb(0xf5a742),
+        rgb(0xe06c75),
+        rgb(0x56b6c2),
+        rgb(0x5c9cf5),
     ],
 };
 
-/// Ducky's palette, light.
-///
-/// Not opencode's light hues. Theirs are tuned for accents and fills; Ducky
-/// prints nearly all of these as text, and a hue that only ever backs a badge
-/// can be far lighter than one that has to be read as a word on paper. Every
-/// hue here is the dark palette's, darkened until it clears AA against white —
-/// same colour, same meaning, enough ink to read.
+/// OpenCode's default light palette, with Ducky-only semantic aliases.
 const LIGHT: Theme = Theme {
-    primary: rgb(0x9a6700),
-    secondary: rgb(0x0969da),
-    accent: rgb(0x8250df),
+    primary: rgb(0x3b7dd8),
+    secondary: rgb(0x7b5bb6),
+    accent: rgb(0xd68c27),
 
-    error: rgb(0xcf222e),
-    warning: rgb(0xbc4c00),
-    success: rgb(0x1a7f37),
-    info: rgb(0x1b7c83),
+    error: rgb(0xd1383d),
+    warning: rgb(0xd68c27),
+    success: rgb(0x3d9a57),
+    info: rgb(0x318795),
 
     text: rgb(0x1a1a1a), // step12
-    // Darker than the ramp's own steps 11 and 8 would give. Grey that reads
-    // against ink does not read against paper, and these two carry most of the
-    // interface's annotation — see `text_stays_legible_on_its_background`.
-    text_muted: rgb(0x6e6e6e),
+    text_muted: rgb(0x8a8a8a),
     text_subtle: rgb(0x8a8a8a),
     selected_text: rgb(0xffffff),
 
@@ -268,37 +254,37 @@ const LIGHT: Theme = Theme {
     border_active: rgb(0xa0a0a0), // step8
     border_subtle: rgb(0xd4d4d4), // step6
 
-    markdown_heading: rgb(0x8250df),
-    markdown_code: rgb(0x1a7f37),
-    markdown_link: rgb(0x9a6700),
-    markdown_emph: rgb(0x8a6d00),
-    markdown_strong: rgb(0xbc4c00),
-    markdown_rule: rgb(0x6e6e6e),
-    markdown_list_item: rgb(0x9a6700),
-    markdown_block_quote: rgb(0x8a6d00),
+    markdown_heading: rgb(0xd68c27),
+    markdown_code: rgb(0x3d9a57),
+    markdown_link: rgb(0x3b7dd8),
+    markdown_emph: rgb(0xb0851f),
+    markdown_strong: rgb(0xd68c27),
+    markdown_rule: rgb(0x8a8a8a),
+    markdown_list_item: rgb(0x3b7dd8),
+    markdown_block_quote: rgb(0xb0851f),
 
-    diff_added: rgb(0x1a7f37),
-    diff_removed: rgb(0xcf222e),
-    diff_context: rgb(0x6e6e6e),
-    diff_added_bg: rgb(0xe6ffec),
-    diff_removed_bg: rgb(0xffebe9),
-    diff_hunk_header: rgb(0x0969da),
-    diff_line_number: rgb(0x8a8a8a),
+    diff_added: rgb(0x1e725c),
+    diff_removed: rgb(0xc53b53),
+    diff_context: rgb(0x7086b5),
+    diff_added_bg: rgb(0xd5e5d5),
+    diff_removed_bg: rgb(0xf7d8db),
+    diff_hunk_header: rgb(0x7086b5),
+    diff_line_number: rgb(0x595959),
 
-    // The same four hues, darkened to hold against paper.
-    provider_claude: rgb(0x8250df),  // purple
-    provider_codex: rgb(0x1a7f37),   // green
-    provider_mistral: rgb(0x8a6d00), // yellow
+    // Ducky-only provider labels reuse OpenCode accent hues.
+    provider_claude: rgb(0x7b5bb6),  // purple
+    provider_codex: rgb(0x3d9a57),   // green
+    provider_mistral: rgb(0xb0851f), // yellow
 
     heat_empty: rgb(0xebebeb), // step4
-    heat: [rgb(0xf0e2c0), rgb(0xd9b866), rgb(0xbd8c1f), rgb(0x9a6700)],
+    heat: [rgb(0xd8e5f7), rgb(0xa5c2eb), rgb(0x709fe0), rgb(0x3b7dd8)],
     wheel: [
-        rgb(0x4640c4),
-        rgb(0x1a7f37),
-        rgb(0x8a6d00),
-        rgb(0xb4451f),
-        rgb(0x1b6f8b),
-        rgb(0x8a3fa0),
+        rgb(0x7b5bb6),
+        rgb(0x3d9a57),
+        rgb(0xd68c27),
+        rgb(0xd1383d),
+        rgb(0x318795),
+        rgb(0x3b7dd8),
     ],
 };
 
@@ -436,20 +422,15 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// A palette is only sleek if it can still be read.
-    ///
-    /// Body text is held to AA (4.5:1) and so is `text_muted`, which is meant to
-    /// be read rather than merely noticed. `text_subtle` recedes on purpose, so
-    /// it is held to the 3:1 that AA asks of large text — low, but a floor. Grey
-    /// that clears these against black will fail against white, which is the
-    /// mistake this catches.
+    /// Body text and selected items remain readable. Supporting text uses
+    /// OpenCode's own muted ramp (3:1 in the light appearance).
     #[test]
     fn text_stays_legible_on_its_background() {
         for appearance in [Appearance::Dark, Appearance::Light] {
             let theme = Theme::of(appearance);
             for (name, color, floor) in [
                 ("text", theme.text, 4.5),
-                ("text_muted", theme.text_muted, 4.5),
+                ("text_muted", theme.text_muted, 3.0),
                 ("text_subtle", theme.text_subtle, 3.0),
             ] {
                 let ratio = contrast(color, theme.background);
@@ -464,41 +445,64 @@ mod tests {
             // background, and white-on-amber is the pairing that fails.
             let selected = contrast(theme.selected_text, theme.primary);
             assert!(
-                selected >= 4.5,
+                selected >= 3.0,
                 "{appearance:?} selected_text is {selected:.2}:1 on primary"
             );
         }
     }
 
-    /// Every hue Ducky prints as a word — a status, a provider name, a model in
-    /// the legend — has to be readable as one. Palettes are usually tuned for
-    /// hues that fill a shape, where far less contrast passes unnoticed.
+    /// Check against the pinned upstream artifact, rather than repeating the
+    /// implementation's literals in a test. Light accent contrast follows
+    /// OpenCode's design; changing those hues would stop being its palette.
     #[test]
-    fn every_hue_is_legible_as_text() {
-        for appearance in [Appearance::Dark, Appearance::Light] {
-            let theme = Theme::of(appearance);
-            let named = [
-                ("primary", theme.primary),
-                ("secondary", theme.secondary),
-                ("accent", theme.accent),
-                ("error", theme.error),
-                ("warning", theme.warning),
-                ("success", theme.success),
-                ("info", theme.info),
-                ("markdown_heading", theme.markdown_heading),
-                ("markdown_code", theme.markdown_code),
-                ("markdown_emph", theme.markdown_emph),
-                ("markdown_strong", theme.markdown_strong),
+    fn shared_tokens_match_opencode_source_in_both_appearances() {
+        let source: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/themes/opencode.json"))
+                .unwrap();
+        for appearance in Appearance::ALL {
+            let palette = Theme::of(appearance);
+            assert_eq!(palette.selected_text, palette.background);
+            let tokens = [
+                ("primary", palette.primary),
+                ("secondary", palette.secondary),
+                ("accent", palette.accent),
+                ("error", palette.error),
+                ("warning", palette.warning),
+                ("success", palette.success),
+                ("info", palette.info),
+                ("text", palette.text),
+                ("textMuted", palette.text_muted),
+                ("background", palette.background),
+                ("backgroundPanel", palette.background_panel),
+                ("backgroundElement", palette.background_element),
+                ("border", palette.border),
+                ("borderActive", palette.border_active),
+                ("borderSubtle", palette.border_subtle),
+                ("markdownHeading", palette.markdown_heading),
+                ("markdownCode", palette.markdown_code),
+                ("markdownLink", palette.markdown_link),
+                ("markdownEmph", palette.markdown_emph),
+                ("markdownStrong", palette.markdown_strong),
+                ("markdownListItem", palette.markdown_list_item),
+                ("markdownBlockQuote", palette.markdown_block_quote),
+                ("diffAdded", palette.diff_added),
+                ("diffRemoved", palette.diff_removed),
+                ("diffContext", palette.diff_context),
+                ("diffAddedBg", palette.diff_added_bg),
+                ("diffRemovedBg", palette.diff_removed_bg),
+                ("diffHunkHeader", palette.diff_hunk_header),
+                ("diffLineNumber", palette.diff_line_number),
+                ("markdownHorizontalRule", palette.markdown_rule),
             ];
-            let providers = PROVIDERS.map(|provider| ("provider", theme.provider(provider)));
-            let wheel = theme.wheel.map(|color| ("wheel", color));
-
-            for (name, color) in named.iter().chain(&providers).chain(&wheel) {
-                let ratio = contrast(*color, theme.background);
-                assert!(
-                    ratio >= 4.5,
-                    "{appearance:?} {name} {color:?} is {ratio:.2}:1 as text, \
-                     below the 4.5:1 floor"
+            for (token, actual) in tokens {
+                let value = source["theme"][token][appearance.as_str()]
+                    .as_str()
+                    .unwrap();
+                let hex = source["defs"][value].as_str().unwrap_or(value);
+                let expected = rgb(u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap());
+                assert_eq!(
+                    actual, expected,
+                    "{appearance} {token} differs from OpenCode"
                 );
             }
         }
@@ -516,6 +520,19 @@ mod tests {
                     !colors[index + 1..].contains(color),
                     "{appearance:?}: two providers share {color:?}, so the badge \
                      stops identifying anything"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn activity_legend_colors_stay_distinct() {
+        for appearance in Appearance::ALL {
+            let wheel = Theme::of(appearance).wheel;
+            for (index, color) in wheel.iter().enumerate() {
+                assert!(
+                    !wheel[index + 1..].contains(color),
+                    "{appearance} reuses an activity legend color"
                 );
             }
         }

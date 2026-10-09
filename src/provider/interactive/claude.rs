@@ -21,7 +21,7 @@ use crate::{
     },
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
-        interactive::{InteractiveTransport, ask, emit, finish},
+        interactive::{InteractiveTransport, ask, emit, finish, process::Process},
     },
     transcode,
 };
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
 };
 
 /// Claude's interactive transport. See [`InteractiveTransport`].
@@ -52,7 +52,7 @@ impl InteractiveTransport for Claude {
 
 /// A live Claude session: the child and its pipes.
 struct Session {
-    child: Child,
+    process: Process,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
 }
@@ -81,19 +81,19 @@ impl Session {
         }
         crate::provider::approval::apply(ProviderId::Claude, request.approval, &mut args);
 
-        let mut child = Command::new(command)
+        let mut child = Process::command(command)
             .args(args)
             .current_dir(request.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("launching `{command}` in stream-json mode"))?;
         let stdin = child.stdin.take().context("claude stdin")?;
         let stdout = child.stdout.take().context("claude stdout")?;
         Ok(Self {
-            child,
+            process: Process::new(child),
             stdin,
             lines: BufReader::new(stdout).lines(),
         })
@@ -152,7 +152,8 @@ async fn pump(
 ) -> Result<AgentOutput> {
     let mut transcoder = transcode::for_provider(ProviderId::Claude);
     let mut log = Vec::new();
-    let mut success = true;
+    let mut success = false;
+    let mut completed = false;
 
     while let Some(line) = session.lines.next_line().await? {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -167,6 +168,7 @@ async fn pump(
             // Our own initialize being acknowledged.
             Some("control_response") => continue,
             Some("result") => {
+                completed = true;
                 success = value.get("is_error").and_then(Value::as_bool) != Some(true);
                 log.push(AgentEvent::Json(value.clone()));
                 emit(transcoder.as_mut(), &line, &events);
@@ -179,7 +181,15 @@ async fn pump(
     }
 
     // The turn is over; nothing more will be read from the child.
-    let _ = session.child.start_kill();
+    let (_, diagnostics) = session.process.stop().await;
+    if !completed {
+        log.push(AgentEvent::Stderr(
+            "the provider closed before reporting a turn result".into(),
+        ));
+    }
+    if !diagnostics.is_empty() {
+        log.push(AgentEvent::Stderr(diagnostics));
+    }
 
     // Claude's stream-json is the same shape the ordinary `--print` path
     // produces, so it went to the existing transcoder rather than a second

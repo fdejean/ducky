@@ -23,7 +23,7 @@ use crate::{
     usage::UsageSample,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct AppServer {
@@ -42,6 +42,9 @@ pub struct AppServer {
     /// arrives finished — so a completed tool nobody opened is opened here. The
     /// set is what keeps that from re-opening the ones that *did* announce.
     started: HashSet<String>,
+    /// Thread totals already seen; repeated notifications are snapshots, while
+    /// normalized Usage events contain only newly reported tokens.
+    usage_totals: HashMap<String, UsageSample>,
 }
 
 impl Transcoder for AppServer {
@@ -100,22 +103,47 @@ impl Transcoder for AppServer {
                 };
                 self.completed(item, out);
             }
-            // `last` is this turn; `total` is the whole thread. Ducky adds each
-            // sample to a running total of its own, so reporting the thread's
-            // would count every earlier turn again on every update.
+            // `last` is the latest model response, `total` is the thread.
+            // Start with last to exclude resumed history, then use changes in
+            // total so repeated snapshots and multiple model calls are safe.
             "thread/tokenUsage/updated" => {
-                if let Some(usage) = params.pointer("/tokenUsage/last") {
-                    let field =
-                        |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or_default();
-                    out.push(RunEvent::Usage {
-                        path: root,
-                        sample: UsageSample {
+                if let Some(last) = params.pointer("/tokenUsage/last") {
+                    let read = |value: &Value| {
+                        let field =
+                            |key| value.get(key).and_then(Value::as_u64).unwrap_or_default();
+                        UsageSample {
                             input_tokens: field("inputTokens"),
                             output_tokens: field("outputTokens"),
                             cache_tokens: field("cachedInputTokens"),
                             ..UsageSample::default()
-                        },
-                    });
+                        }
+                    };
+                    let mut sample = read(last);
+                    if let Some(total) = params.pointer("/tokenUsage/total") {
+                        let total = read(total);
+                        let thread = params
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if let Some(previous) = self.usage_totals.insert(thread, total.clone()) {
+                            sample.input_tokens =
+                                total.input_tokens.saturating_sub(previous.input_tokens);
+                            sample.output_tokens =
+                                total.output_tokens.saturating_sub(previous.output_tokens);
+                            sample.cache_tokens =
+                                total.cache_tokens.saturating_sub(previous.cache_tokens);
+                        }
+                    }
+                    // Codex input includes cached tokens; the shared sample
+                    // keeps those separate so the footer adds each only once.
+                    sample.input_tokens = sample.input_tokens.saturating_sub(sample.cache_tokens);
+                    if sample.input_tokens > 0
+                        || sample.output_tokens > 0
+                        || sample.cache_tokens > 0
+                    {
+                        out.push(RunEvent::Usage { path: root, sample });
+                    }
                 }
             }
             _ => {}
@@ -588,9 +616,42 @@ mod tests {
                 _ => None,
             })
             .expect("the app-server reports tokens as it goes");
-        assert_eq!(sample.input_tokens, 120);
+        assert_eq!(sample.input_tokens, 30);
         assert_eq!(sample.output_tokens, 34);
         assert_eq!(sample.cache_tokens, 90);
+    }
+
+    #[test]
+    fn cumulative_usage_notifications_add_only_new_tokens() {
+        let update = |input, output, last_input, last_output| {
+            note(
+                "thread/tokenUsage/updated",
+                json!({
+                    "threadId":"resumed", "turnId":"turn", "tokenUsage": {
+                        "last":{"inputTokens":last_input,"outputTokens":last_output},
+                        "total":{"inputTokens":input,"outputTokens":output}
+                    }
+                }),
+            )
+        };
+        let out = events(&[
+            update(1000, 500, 100, 10),
+            update(1000, 500, 100, 10),
+            update(1000, 510, 100, 20),
+            // A second model call can have a smaller `last`; thread growth
+            // still reports its complete new usage without losing or replaying.
+            update(1040, 515, 40, 5),
+        ]);
+        let mut run = crate::agent::tree::AgentRun::new(
+            crate::agent::tree::RunRole::Primary,
+            crate::ProviderId::Codex,
+            None,
+        );
+        for event in out {
+            run.apply(event);
+        }
+        assert_eq!(run.usage().input_tokens, 140);
+        assert_eq!(run.usage().output_tokens, 25);
     }
 
     #[test]

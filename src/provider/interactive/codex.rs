@@ -31,7 +31,7 @@ use crate::{
     provider::{
         AgentEvent, AgentOutput, EventSink, InteractionReceiver, ProviderId, RunRequest,
         approval::ApprovalMode,
-        interactive::{InteractiveTransport, ask, emit, finish},
+        interactive::{InteractiveTransport, ask, emit, finish, process::Process},
         sandbox,
     },
     transcode,
@@ -43,7 +43,7 @@ use std::path::Path;
 use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
 };
 
 /// Codex's interactive transport. See [`InteractiveTransport`].
@@ -308,7 +308,7 @@ fn thread_call(
 
 /// A live app-server connection: the child, its pipes, and the JSON-RPC id counter.
 struct Session {
-    child: Child,
+    process: Process,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
@@ -316,18 +316,18 @@ struct Session {
 
 impl Session {
     async fn spawn(command: &str) -> Result<Self> {
-        let mut child = Command::new(command)
+        let mut child = Process::command(command)
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("launching `{command} app-server`"))?;
         let stdin = child.stdin.take().context("app-server stdin")?;
         let stdout = child.stdout.take().context("app-server stdout")?;
         Ok(Self {
-            child,
+            process: Process::new(child),
             stdin,
             lines: BufReader::new(stdout).lines(),
             next_id: 0,
@@ -368,7 +368,7 @@ impl Session {
                 .cloned()
                 .with_context(|| format!("{method} returned no result"));
         }
-        bail!("`app-server` closed while waiting for {method}")
+        Err(self.process.closed(&format!("a reply to {method}")).await)
     }
 }
 
@@ -434,26 +434,41 @@ pub async fn run_turn(
     if let Some(model) = request.model {
         start["model"] = json!(model);
     }
-    session.call("turn/start", start).await?;
+    let started = session.call("turn/start", start).await?;
+    let turn_id = started.pointer("/turn/id").and_then(Value::as_str);
 
-    pump(&mut session, &thread_id, events, interactions).await
+    pump(&mut session, &thread_id, turn_id, events, interactions).await
+}
+
+/// A resumed thread can announce its prior usage while startup replies are
+/// queued. It belongs to the old turn, not the request now being counted.
+fn stale_usage(value: &Value, turn_id: Option<&str>) -> bool {
+    value.get("method").and_then(Value::as_str) == Some("thread/tokenUsage/updated")
+        && turn_id.is_some_and(|expected| {
+            value.pointer("/params/turnId").and_then(Value::as_str) != Some(expected)
+        })
 }
 
 /// The turn itself: stream out, questions in, until Codex says the turn is done.
 async fn pump(
     session: &mut Session,
     thread_id: &str,
+    turn_id: Option<&str>,
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
     let mut transcoder = transcode::codex_app_server();
     let mut log = Vec::new();
     let mut failure: Option<String> = None;
+    let mut completed = false;
 
     while let Some(line) = session.lines.next_line().await? {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if stale_usage(&value, turn_id) {
+            continue;
+        }
         log.push(AgentEvent::Json(value.clone()));
 
         // A server-initiated request: it has both a method and an id, and Codex
@@ -468,8 +483,29 @@ async fn pump(
         };
 
         match method {
-            "turn/completed" => break,
+            "turn/completed" => {
+                completed = true;
+                // Completion is an envelope, not a promise of success. Codex
+                // also completes failed and interrupted turns here.
+                if let Some(status) = value.pointer("/params/turn/status").and_then(Value::as_str)
+                    && status != "completed"
+                {
+                    failure = Some(
+                        value
+                            .pointer("/params/turn/error")
+                            .filter(|error| !error.is_null())
+                            .map(Value::to_string)
+                            .unwrap_or_else(|| format!("Codex turn {status}")),
+                    );
+                }
+                break;
+            }
             "error" => {
+                // The app-server owns reconnecting. Killing it while it says
+                // it will retry turns a recovered connection into a failure.
+                if value.pointer("/params/willRetry").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 failure = Some(
                     value
                         .get("params")
@@ -484,7 +520,13 @@ async fn pump(
     }
 
     // The turn is over; the server is not. Nothing else will be read from it.
-    let _ = session.child.start_kill();
+    let (_, diagnostics) = session.process.stop().await;
+    if !completed && failure.is_none() {
+        failure = Some("the provider closed before reporting a completed turn".into());
+    }
+    if !diagnostics.is_empty() {
+        log.push(AgentEvent::Stderr(diagnostics));
+    }
 
     // The turn's session id is what `/resume` and the ledger read back out of the
     // event log, and they read it in Codex's own `exec --json` shape. Recording
@@ -567,6 +609,14 @@ mod tests {
     use super::*;
     use crate::agent::event::RunEvent;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn resumed_usage_must_belong_to_the_active_turn() {
+        let old = json!({"method":"thread/tokenUsage/updated", "params":{"turnId":"old"}});
+        assert!(stale_usage(&old, Some("new")));
+        assert!(!stale_usage(&old, Some("old")));
+        assert!(!stale_usage(&old, None));
+    }
 
     #[test]
     fn maps_a_typed_user_question_and_its_response() {

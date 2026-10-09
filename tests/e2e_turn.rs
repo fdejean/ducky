@@ -197,3 +197,42 @@ async fn slash_new_clears_the_transcript_without_losing_what_was_saved() {
         "and the old one is still in the store to be resumed"
     );
 }
+
+#[tokio::test]
+async fn a_failed_review_is_labelled_and_the_primary_answer_remains_restorable() {
+    use ducky_cli::{ProviderId, ui::harness::Fixture};
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "primary fix complete");
+    let (fixture, reviewer) = fixture.answering(ProviderId::Codex, "unused review");
+    reviewer.fail_with("reviewer authentication expired");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("/use claude").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("/review").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("audit for security vulnerabilities").await;
+    ducky.press(KeyCode::Enter).await;
+    let frame = ducky.text();
+    assert!(
+        frame.contains("primary fix complete")
+            && frame.contains("Review failed")
+            && frame.contains("authentication expired"),
+        "{frame}"
+    );
+    ducky.type_text("/agents").await;
+    ducky.press(KeyCode::Enter).await;
+    let frame = ducky.text();
+    assert!(
+        frame.contains("failed"),
+        "review must not be labelled done: {frame}"
+    );
+    let store = fixture.store();
+    let summaries = store
+        .recent_conversations(Some(fixture.working_directory()), 10)
+        .unwrap();
+    let chat = store.load_conversation(&summaries[0].id).unwrap();
+    assert_eq!(chat.turns.len(), 1);
+    assert_eq!(
+        chat.turns[0].answer().unwrap().state,
+        ducky_cli::agent::tree::State::Done
+    );
+}

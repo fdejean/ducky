@@ -44,9 +44,9 @@ impl TrustRequest {
             ),
         };
         format!(
-            "{}\n\n  {}\n\nTrusting lets providers work here normally. Their edits still \
-             cannot be undone by git, so trust a directory you would not mind an agent \
-             changing.",
+            "{}\n\n  {}\n\nTrusting lets providers work here normally. Edits \
+             are governed by the selected approval mode. Only trust files you are comfortable \
+             letting an agent read, edit and execute; git can only restore files it already tracks.",
             consequence, self.directory
         )
     }
@@ -108,12 +108,47 @@ pub fn request(provider: ProviderId, cwd: &Path) -> Option<TrustRequest> {
     })
 }
 
-/// Whether `cwd` sits inside a git working tree.
-///
-/// A worktree and a submodule record `.git` as a file rather than a directory,
-/// so this accepts either.
+/// Whether `cwd` sits inside a git working tree. An empty `.git` marker is
+/// not a repository. Worktrees and submodules point at their metadata through
+/// a `gitdir:` file; linked worktrees keep objects in their common directory.
 pub fn is_version_controlled(cwd: &Path) -> bool {
-    cwd.ancestors().any(|dir| dir.join(".git").exists())
+    cwd.ancestors()
+        .find_map(|dir| {
+            let marker = dir.join(".git");
+            std::fs::symlink_metadata(&marker).ok()?;
+            if marker.is_dir() {
+                return Some(valid_git_directory(&marker));
+            }
+            Some(
+                read_git_reference(&marker)
+                    .and_then(|text| {
+                        text.strip_prefix("gitdir:")
+                            .map(str::trim)
+                            .filter(|target| !target.is_empty())
+                            .map(|target| valid_git_directory(&dir.join(target)))
+                    })
+                    .unwrap_or(false),
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn valid_git_directory(directory: &Path) -> bool {
+    directory.join("HEAD").is_file()
+        && (directory.join("objects").is_dir()
+            || read_git_reference(&directory.join("commondir"))
+                .filter(|common| !common.is_empty())
+                .is_some_and(|common| directory.join(common).join("objects").is_dir()))
+}
+
+fn read_git_reference(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 16_384 {
+        return None;
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_owned())
 }
 
 /// Whether Vibe already trusts this folder, from its own `trusted_folders.toml`.
@@ -159,7 +194,8 @@ mod tests {
     #[test]
     fn a_git_repository_and_its_subdirectories_need_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join(".git")).unwrap();
+        fs::create_dir_all(dir.path().join(".git/objects")).unwrap();
+        fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let nested = dir.path().join("src/deep");
         fs::create_dir_all(&nested).unwrap();
         assert_eq!(trust_need(ProviderId::Codex, dir.path()), None);
@@ -170,7 +206,50 @@ mod tests {
     #[test]
     fn a_git_file_counts_as_version_control() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(".git"), "gitdir: /elsewhere").unwrap();
+        fs::create_dir_all(dir.path().join("metadata/objects")).unwrap();
+        fs::write(dir.path().join("metadata/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(dir.path().join(".git"), "gitdir: metadata\n").unwrap();
+        assert!(is_version_controlled(dir.path()));
+    }
+
+    #[test]
+    fn invalid_markers_do_not_waive_the_provider_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        assert!(!is_version_controlled(dir.path()));
+        fs::remove_dir(dir.path().join(".git")).unwrap();
+        for marker in ["", "not a gitdir", "gitdir: missing", "gitdir:"] {
+            fs::write(dir.path().join(".git"), marker).unwrap();
+            assert!(!is_version_controlled(dir.path()), "{marker:?}");
+        }
+    }
+
+    #[test]
+    fn a_broken_nested_repository_does_not_inherit_parent_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git/objects")).unwrap();
+        fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        assert!(!is_version_controlled(&nested));
+    }
+
+    #[test]
+    fn linked_worktree_resolves_the_relative_common_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("common/worktrees/linked")).unwrap();
+        fs::create_dir_all(dir.path().join("common/objects")).unwrap();
+        fs::write(
+            dir.path().join("common/worktrees/linked/HEAD"),
+            "ref: refs/heads/feature\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("common/worktrees/linked/commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".git"), "gitdir: common/worktrees/linked\n").unwrap();
         assert!(is_version_controlled(dir.path()));
     }
 
@@ -184,7 +263,11 @@ mod tests {
         assert!(codex.body().contains("will not edit files here"));
         assert!(codex.declined().contains("/use claude"));
 
-        let vibe = request(ProviderId::Mistral, dir.path()).expect("vibe asks");
+        let vibe = TrustRequest {
+            provider: ProviderId::Mistral,
+            need: TrustNeed::Degrades,
+            directory: dir.path().display().to_string(),
+        };
         assert_eq!(vibe.need, TrustNeed::Degrades);
         assert!(vibe.body().contains("AGENTS.md"));
     }

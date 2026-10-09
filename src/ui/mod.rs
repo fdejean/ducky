@@ -15,6 +15,7 @@ pub mod harness;
 pub mod interaction;
 mod markdown;
 mod mention;
+mod mouse;
 mod notify;
 pub mod pages;
 pub mod panel;
@@ -27,6 +28,7 @@ pub mod theme;
 mod toast;
 pub mod transcript;
 pub mod trust;
+mod workspace;
 
 use chat::*;
 use command::*;
@@ -215,36 +217,6 @@ impl ActiveRun {
     }
 }
 
-impl ScrollState {
-    fn up(self, lines: u16) -> Self {
-        match self {
-            Self::Follow => Self::Manual {
-                lines_from_bottom: lines,
-            },
-            Self::Manual { lines_from_bottom } => Self::Manual {
-                lines_from_bottom: lines_from_bottom.saturating_add(lines),
-            },
-        }
-    }
-
-    fn down(self, lines: u16) -> Self {
-        match self {
-            Self::Follow => Self::Follow,
-            Self::Manual { lines_from_bottom } if lines_from_bottom <= lines => Self::Follow,
-            Self::Manual { lines_from_bottom } => Self::Manual {
-                lines_from_bottom: lines_from_bottom - lines,
-            },
-        }
-    }
-
-    fn offset(self, maximum: u16) -> u16 {
-        match self {
-            Self::Follow => maximum,
-            Self::Manual { lines_from_bottom } => maximum.saturating_sub(lines_from_bottom),
-        }
-    }
-}
-
 impl<'a> App<'a> {
     /// Half the transcript's height, which is what a page key moves.
     ///
@@ -282,12 +254,15 @@ impl<'a> App<'a> {
             return; // nothing has been drawn yet, so there is nowhere to go
         };
         let maximum = measured.maximum_scroll();
-        drop(measured);
         self.scroll = if top >= maximum {
             ScrollState::Follow
         } else {
             ScrollState::Manual {
-                lines_from_bottom: maximum - top,
+                line: measured
+                    .line_anchors
+                    .partition_point(|row| *row <= top)
+                    .saturating_sub(1),
+                wrapped: 0,
             }
         };
         self.focused = Some(entry);
@@ -372,6 +347,21 @@ impl<'a> App<'a> {
 
     /// Scrolling by hand is the end of a walk: the mark described a message the
     /// user has now moved away from.
+    fn scroll_up(&self, lines: u16) -> ScrollState {
+        let measured = self.measured.borrow();
+        measured.anchor(measured.offset(self.scroll).saturating_sub(lines))
+    }
+
+    fn scroll_down(&self, lines: u16) -> ScrollState {
+        let measured = self.measured.borrow();
+        let top = measured.offset(self.scroll).saturating_add(lines);
+        if top >= measured.maximum_scroll() {
+            ScrollState::Follow
+        } else {
+            measured.anchor(top)
+        }
+    }
+
     fn scroll_by_hand(&mut self, scroll: ScrollState) {
         self.focused = None;
         self.scroll = scroll;
@@ -428,11 +418,17 @@ struct App<'a> {
     timestamps: bool,
     /// Whether anything moves on its own. See [`crate::config::InterfaceConfig`].
     animations: bool,
+    /// The welcome duck gets a brief hello before it settles into its resting pose.
+    startup_started_at: Instant,
     activity: String,
     status: String,
     scroll: ScrollState,
     quit: bool,
     completion: usize,
+    completion_navigated: Option<String>,
+    completion_popup: RefCell<Option<mouse::CompletionPopup>>,
+    /// Escape hides suggestions for this draft; editing it opens them again.
+    dismissed_completion: Option<String>,
     panel: Option<Panel>,
     provider_statuses: BTreeMap<ProviderId, crate::ProviderStatus>,
     quota: BTreeMap<ProviderId, ProviderMetadata>,
@@ -444,7 +440,11 @@ struct App<'a> {
     status_refreshed_at: Option<Instant>,
     status_refresh: Option<JoinHandle<StatusRefresh>>,
     resume_picker: Option<ResumePicker>,
+    workspace_dialog: Option<workspace::WorkspaceDialog>,
+    worktrees: bool,
+    workspace_ready: bool,
     history_scan: Option<JoinHandle<Vec<ChatSummary>>>,
+    native_history: Arc<HistoryIndex>,
     active_run: Option<ActiveRun>,
     composer_focus: ComposerFocus,
     session_selection: usize,
@@ -539,9 +539,39 @@ struct Measured {
     /// `anchors[k]..anchors[k + 1]`, which is what lets a jump land on it and a
     /// mark span it.
     anchors: Vec<u16>,
+    /// Wrapped start of each logical text line, used to anchor manual reading.
+    line_anchors: Vec<u16>,
 }
 
 impl Measured {
+    fn anchor(&self, top: u16) -> ScrollState {
+        let line = self
+            .line_anchors
+            .partition_point(|row| *row <= top)
+            .saturating_sub(1);
+        ScrollState::Manual {
+            line,
+            wrapped: top.saturating_sub(self.line_anchors.get(line).copied().unwrap_or(0)),
+        }
+    }
+
+    fn offset(&self, state: ScrollState) -> u16 {
+        match state {
+            ScrollState::Follow => self.maximum_scroll(),
+            ScrollState::Manual { line, wrapped } => {
+                let start = self.line_anchors.get(line).copied().unwrap_or(0);
+                let end = self
+                    .line_anchors
+                    .get(line + 1)
+                    .copied()
+                    .unwrap_or(self.rows());
+                start
+                    .saturating_add(wrapped.min(end.saturating_sub(start).saturating_sub(1)))
+                    .min(self.maximum_scroll())
+            }
+        }
+    }
+
     /// The transcript's whole wrapped height.
     fn rows(&self) -> u16 {
         self.anchors.last().copied().unwrap_or(0)
@@ -554,20 +584,60 @@ impl Measured {
     }
 }
 
+/// Options for an interactive launch. Worktrees are enabled for new sessions.
+pub struct StartupOptions {
+    pub resume: Option<String>,
+    pub worktrees: bool,
+}
+
+impl Default for StartupOptions {
+    fn default() -> Self {
+        Self {
+            resume: None,
+            worktrees: true,
+        }
+    }
+}
+
+/// The saved conversation to mention after restoring the terminal.
+pub struct ExitReceipt {
+    pub session_id: Option<String>,
+}
+
 pub async fn run(orchestrator: &Orchestrator, cwd: PathBuf) -> Result<()> {
-    // Before the first frame: the palette is fixed for the life of the process,
-    // so that no two views can end up drawn from different ones.
+    let receipt = run_with_options(orchestrator, cwd, StartupOptions::default()).await?;
+    if let Some(id) = receipt.session_id {
+        println!("Resume this session: ducky --resume {id}");
+    }
+    Ok(())
+}
+
+pub async fn run_with_options(
+    orchestrator: &Orchestrator,
+    cwd: PathBuf,
+    options: StartupOptions,
+) -> Result<ExitReceipt> {
+    // Fail before entering the alternate screen when the requested id is invalid.
+    if let Some(id) = &options.resume {
+        orchestrator.load_conversation(id)?;
+    }
     set_appearance(orchestrator.config().interface.appearance);
+    let mut app = App::new(orchestrator, cwd);
+    app.worktrees = options.worktrees;
+    if let Some(id) = options.resume {
+        app.restore_conversation(&id).await;
+    } else {
+        app.workspace_ready = false;
+        app.prepare_workspace().await;
+    }
     let mut terminal = ratatui::init();
-    // Not part of `ratatui::init`, and the difference between a paste arriving
-    // as text and arriving as the Enter key held down (see `ui/paste.rs`).
+    let mouse_capture = mouse::Capture::new();
     enable_bracketed_paste();
-    // Borrow the window's name for as long as Ducky has the window.
     notify::push_title();
-    let result = App::new(orchestrator, cwd).run(&mut terminal).await;
-    // `run` takes `&mut dyn Screen`; `DefaultTerminal` is the production one.
+    let result = app.run(&mut terminal).await;
     notify::pop_title();
     disable_bracketed_paste();
+    drop(mouse_capture);
     ratatui::restore();
     result
 }
@@ -593,11 +663,15 @@ impl<'a> App<'a> {
             details: Details::default(),
             timestamps: false,
             animations: orchestrator.config().interface.animations,
+            startup_started_at: Instant::now(),
             activity: "Primary: idle  ·  Sub-agents: enabled".into(),
             status: "ready".into(),
             scroll: ScrollState::Follow,
             quit: false,
             completion: 0,
+            completion_navigated: None,
+            completion_popup: RefCell::new(None),
+            dismissed_completion: None,
             panel: None,
             provider_statuses: BTreeMap::new(),
             quota: BTreeMap::new(),
@@ -607,10 +681,14 @@ impl<'a> App<'a> {
             status_refreshed_at: None,
             status_refresh: None,
             resume_picker: None,
+            workspace_dialog: None,
+            worktrees: false,
+            workspace_ready: true,
             trust_dialog: None,
             interaction_dialog: None,
             interaction_responses: None,
             history_scan: None,
+            native_history: Arc::new(HistoryIndex::from_home()),
             active_run: None,
             composer_focus: ComposerFocus::Input,
             session_selection: 0,
@@ -679,9 +757,10 @@ impl<'a> App<'a> {
         expired
     }
 
-    async fn run(mut self, screen: &mut dyn Screen) -> Result<()> {
+    async fn run(mut self, screen: &mut dyn Screen) -> Result<ExitReceipt> {
         self.refresh_status();
         screen.render(&mut |frame| self.draw(frame))?;
+        let mut startup_frame = self.startup_animation_frame();
         while !self.quit {
             let mut redraw = self.finish_status_refresh().await;
             redraw |= self.finish_history_scan().await;
@@ -691,6 +770,9 @@ impl<'a> App<'a> {
             // A first Ctrl+C that was never followed up stops counting, and the
             // hint it raised has to come down with it.
             redraw |= self.disarm_ctrl_c();
+            let next_startup_frame = self.startup_animation_frame();
+            redraw |= next_startup_frame != startup_frame;
+            startup_frame = next_startup_frame;
             // Drain every pending event. A resize must repaint on its own, so it
             // cannot wait for the next keypress to reach `draw`.
             while event::poll(Duration::from_millis(16))? {
@@ -710,6 +792,14 @@ impl<'a> App<'a> {
                         self.resize((columns, rows));
                         redraw = true;
                     }
+                    Event::Mouse(mouse) => match self.mouse(mouse) {
+                        mouse::MouseAction::SubmitModel => {
+                            self.submit(screen).await?;
+                            redraw = true;
+                        }
+                        mouse::MouseAction::Redraw => redraw = true,
+                        mouse::MouseAction::Ignore => {}
+                    },
                     _ => {}
                 }
                 if self.quit {
@@ -729,7 +819,13 @@ impl<'a> App<'a> {
                 screen.render(&mut |frame| self.draw(frame))?;
             }
         }
-        Ok(())
+        self.save_conversation();
+        let session_id = self
+            .orchestrator
+            .load_conversation(&self.conversation.id)
+            .ok()
+            .map(|saved| saved.id);
+        Ok(ExitReceipt { session_id })
     }
 
     /// Ratatui re-measures the transcript and panel on the next `draw`, and both
@@ -737,6 +833,7 @@ impl<'a> App<'a> {
     /// provider PTY has to be told separately so its first attached frame is
     /// already laid out for the new size.
     fn resize(&mut self, size: (u16, u16)) {
+        *self.completion_popup.borrow_mut() = None;
         if let Some(prepared) = self.prepared_session.as_ref() {
             prepared.resize(size);
         }
@@ -774,6 +871,10 @@ impl<'a> App<'a> {
         }
         if self.trust_dialog.is_some() {
             self.trust_key(key, screen).await?;
+            return Ok(());
+        }
+        if self.workspace_dialog.is_some() {
+            self.workspace_key(key).await;
             return Ok(());
         }
         // The picker is modal: it owns every key, including the characters that
@@ -850,6 +951,9 @@ impl<'a> App<'a> {
         }
         let completions = self.completions();
         match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) if !completions.is_empty() => {
+                self.dismissed_completion = Some(self.input.clone());
+            }
             // Esc no longer clears the composer — it only stops a turn, which is
             // the other keyboard reader's job (see `running_key`). The two used
             // to share this key, which meant the gesture for "stop the agent"
@@ -881,17 +985,21 @@ impl<'a> App<'a> {
                 self.composer_key(key);
             }
             (KeyCode::Enter, _) => {
-                if self.enter_completes(&completions) {
+                if self.accept_model_completion(&completions) {
+                    self.submit(screen).await?
+                } else if self.enter_completes(&completions) {
                     self.apply_completion(&completions)
                 } else {
                     self.submit(screen).await?
                 }
             }
             (KeyCode::Up, _) if !completions.is_empty() => {
-                self.completion = self.completion.saturating_sub(1)
+                self.completion = self.completion.saturating_sub(1);
+                self.completion_navigated = Some(self.input.clone());
             }
             (KeyCode::Down, _) if !completions.is_empty() => {
-                self.completion = (self.completion + 1).min(completions.len() - 1)
+                self.completion = (self.completion + 1).min(completions.len() - 1);
+                self.completion_navigated = Some(self.input.clone());
             }
             // The single-line nudge, and the jump by message. Both sit ahead of
             // the arrows below, which answer to four other things and would
@@ -899,10 +1007,10 @@ impl<'a> App<'a> {
             // out of their way, since the bare arrows have no room left to mean
             // one more thing.
             (KeyCode::Up, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_by_hand(self.scroll.up(1))
+                self.scroll_by_hand(self.scroll_up(1))
             }
             (KeyCode::Down, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
-                self.scroll_by_hand(self.scroll.down(1))
+                self.scroll_by_hand(self.scroll_down(1))
             }
             (KeyCode::Up, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
                 self.focus_previous_message()
@@ -931,7 +1039,7 @@ impl<'a> App<'a> {
             {
                 self.history_previous()
             }
-            (KeyCode::Up, _) => self.scroll_by_hand(self.scroll.up(2)),
+            (KeyCode::Up, _) => self.scroll_by_hand(self.scroll_up(2)),
             // Down is overloaded: it scrolls the transcript, and once there is
             // nothing left to scroll it hands focus to the session strip so the
             // provider chat can be opened. Keep an in-progress draft intact;
@@ -944,11 +1052,11 @@ impl<'a> App<'a> {
                 self.session_selection = self.provider_sessions().len() - 1;
                 self.composer_focus = ComposerFocus::Sessions;
             }
-            (KeyCode::Down, _) => self.scroll_by_hand(self.scroll.down(2)),
+            (KeyCode::Down, _) => self.scroll_by_hand(self.scroll_down(2)),
             // A page of the terminal the user actually has, rather than the flat
             // 12 rows this moved before — which was a page on nobody's screen.
-            (KeyCode::PageUp, _) => self.scroll_by_hand(self.scroll.up(self.half_page())),
-            (KeyCode::PageDown, _) => self.scroll_by_hand(self.scroll.down(self.half_page())),
+            (KeyCode::PageUp, _) => self.scroll_by_hand(self.scroll_up(self.half_page())),
+            (KeyCode::PageDown, _) => self.scroll_by_hand(self.scroll_down(self.half_page())),
             // Everything left is editing, and is shared with the mid-turn reader
             // so the composer behaves the same in both.
             _ => {
@@ -975,6 +1083,54 @@ impl<'a> App<'a> {
         FRAMES[(elapsed / 100) as usize % FRAMES.len()]
     }
 
+    /// The startup duck bobs for a moment, then settles into the welcome pose.
+    /// Every frame has the same five rows, so the composer never jumps as it
+    /// comes to life.
+    pub(super) fn startup_duck(&self) -> &'static [&'static str; 5] {
+        const FRAMES: [[&str; 5]; 4] = [
+            [
+                "          ",
+                "  _       ",
+                ">(o )___  ",
+                " ( ._> /  ",
+                "  `---'   ",
+            ],
+            [
+                "  _       ",
+                ">(o )___  ",
+                " ( ._> /  ",
+                "  `---'   ",
+                "          ",
+            ],
+            [
+                "          ",
+                "  _       ",
+                ">(o )___  ",
+                " ( ._> \\  ",
+                "  `---'   ",
+            ],
+            [
+                "  _       ",
+                ">(o )___  ",
+                " ( ._> \\  ",
+                "  `---'   ",
+                "          ",
+            ],
+        ];
+        &FRAMES[self.startup_animation_frame().unwrap_or(0)]
+    }
+
+    /// A short hello should not keep redrawing an idle terminal indefinitely.
+    fn startup_animation_frame(&self) -> Option<usize> {
+        const FRAME_MILLIS: u128 = 150;
+        const FRAMES: usize = 4;
+        const DURATION_MILLIS: u128 = FRAME_MILLIS * FRAMES as u128 * 2;
+        self.animations
+            .then(|| self.startup_started_at.elapsed().as_millis())
+            .filter(|elapsed| *elapsed < DURATION_MILLIS)
+            .map(|elapsed| (elapsed / FRAME_MILLIS) as usize % FRAMES)
+    }
+
     /// How many 100ms ticks pass before a running turn repaints with nothing new
     /// to show.
     ///
@@ -991,7 +1147,13 @@ impl<'a> App<'a> {
     }
 
     fn draw(&self, frame: &mut Frame) {
+        *self.completion_popup.borrow_mut() = None;
         let area = frame.area();
+        // Paint every cell: terminal defaults must not bleed through the theme.
+        frame.render_widget(
+            Block::default().style(Style::default().fg(theme().text).bg(theme().background)),
+            area,
+        );
         // The diff viewer is a place you go rather than a panel over the chat:
         // reviewing a change wants the whole screen. A question raised mid-turn
         // still comes through, because it is blocking a provider.
@@ -1023,6 +1185,9 @@ impl<'a> App<'a> {
                 self.draw_transcript(frame, above);
             }
             return self.draw_trust_dialog(frame, dialog, dialog_area);
+        }
+        if let Some(dialog) = &self.workspace_dialog {
+            return self.draw_workspace_dialog(frame, dialog, panel_area(area));
         }
         if let Some(picker) = &self.resume_picker {
             // The picker replaces the composer half exactly as a panel does, so

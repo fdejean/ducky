@@ -97,12 +97,30 @@ impl Turn {
         }
     }
 
-    /// The answer the user was given: the primary's. A reviewer's critique is
+    /// The answer the user was given: the last primary attempt's, after any
+    /// failover or approval-mode restart. A reviewer's critique is
     /// Ducky's own second opinion, and replaying it as if the assistant had said
     /// it would corrupt the context a provider is handed.
     pub fn answer(&self) -> Option<&AgentRun> {
-        self.runs.iter().find(|run| run.role == RunRole::Primary)
+        self.runs
+            .iter()
+            .rev()
+            .find(|run| run.role == RunRole::Primary)
     }
+}
+
+/// Provider stores split prose into different blocks than the live stream.
+fn compact_prose(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+/// The exact native chat a provider-store restore must continue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeOrigin {
+    pub provider: ProviderId,
+    pub session_id: String,
 }
 
 /// Everything a Ducky conversation is, and everything needed to pick it back up.
@@ -115,8 +133,15 @@ impl Turn {
 pub struct Conversation {
     pub id: String,
     pub cwd: PathBuf,
+    /// The isolated checkout created for this conversation.
+    #[serde(default)]
+    pub worktree: Option<crate::worktree::SessionWorktree>,
     #[serde(default)]
     pub selection: SelectionMode,
+    /// A provider-store restore must keep continuing that native conversation.
+    /// Ordinary Ducky conversations remain free to move between providers.
+    #[serde(default)]
+    pub native_origin: Option<NativeOrigin>,
     #[serde(default)]
     pub approval: ApprovalMode,
     #[serde(default = "default_true")]
@@ -178,7 +203,9 @@ impl Conversation {
         Self {
             id: Uuid::new_v4().to_string(),
             cwd,
+            worktree: None,
             selection: SelectionMode::default(),
+            native_origin: None,
             approval: ApprovalMode::default(),
             subagents: true,
             review: ReviewMode::default(),
@@ -197,6 +224,14 @@ impl Conversation {
     pub fn from_provider_chat(transcript: &ChatTranscript, cwd: PathBuf) -> Self {
         let provider = transcript.summary.provider;
         let mut conversation = Self::new(cwd);
+        conversation.native_origin = Some(NativeOrigin {
+            provider,
+            session_id: transcript.summary.native_id.clone(),
+        });
+        conversation.selection = SelectionMode::Provider {
+            provider,
+            tier: Default::default(),
+        };
         let mut pending: Option<String> = None;
         for message in &transcript.messages {
             match message.role {
@@ -223,39 +258,112 @@ impl Conversation {
         conversation
     }
 
+    /// A provider may migrate a legacy chat into a new native session while
+    /// retaining its history. Only a verified migration should call this: a
+    /// different id on its own is not proof that two chats are the same one.
+    pub fn reassociate_native_session(
+        &mut self,
+        provider: ProviderId,
+        from: &str,
+        to: &str,
+    ) -> bool {
+        if from == to || from.is_empty() || to.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(origin) = &mut self.native_origin
+            && origin.provider == provider
+            && origin.session_id == from
+        {
+            origin.session_id = to.to_owned();
+            changed = true;
+        }
+        for run in self.turns.iter_mut().flat_map(|turn| &mut turn.runs) {
+            if run.provider == provider && run.session_id.as_deref() == Some(from) {
+                run.session_id = Some(to.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            self.updated_at = Utc::now();
+        }
+        changed
+    }
+
+    /// Native restoration keeps a compatible model/provider choice. Auto is
+    /// pinned to the native owner, because another provider cannot resume it.
+    pub fn selection_for_provider_restore(
+        &self,
+        provider: ProviderId,
+    ) -> Result<SelectionMode, String> {
+        match &self.selection {
+            SelectionMode::Auto { tier } => Ok(SelectionMode::Provider {
+                provider,
+                tier: *tier,
+            }),
+            selection if selection.provider() == Some(provider) => Ok(selection.clone()),
+            selection => Err(format!(
+                "This chat belongs to {provider}, but {} is locked. Run /use auto before restoring it, or restore a chat from the locked provider.",
+                selection.provider().map_or_else(
+                    || "another provider".into(),
+                    |provider| provider.to_string()
+                )
+            )),
+        }
+    }
+
     /// Adds messages written in a provider native CLI after Ducky last saw its
     /// session. Existing Ducky turns retain their tool and sub-agent detail.
     pub fn append_native_messages(&mut self, transcript: &ChatTranscript) -> Vec<Turn> {
         let known = self
             .turns
             .iter()
-            .flat_map(|turn| {
-                let mut messages = vec![ChatMessage {
-                    role: ChatRole::User,
-                    text: turn.prompt.clone(),
-                }];
-                if let Some(answer) = turn.answer()
-                    && answer.provider == transcript.summary.provider
-                    && answer.session_id.as_deref() == Some(&transcript.summary.native_id)
-                {
-                    messages.push(ChatMessage {
+            .filter_map(|turn| {
+                turn.answer()
+                    .filter(|answer| {
+                        answer.provider == transcript.summary.provider
+                            && answer.session_id.as_deref() == Some(&transcript.summary.native_id)
+                    })
+                    .map(|answer| (turn, answer))
+            })
+            .flat_map(|(turn, answer)| {
+                [
+                    ChatMessage {
+                        role: ChatRole::User,
+                        text: turn.prompt.clone(),
+                    },
+                    ChatMessage {
                         role: ChatRole::Assistant,
                         text: answer.root.text(),
-                    });
-                }
-                messages
+                    },
+                ]
             })
+            .filter(|message| !message.text.is_empty())
             .collect::<Vec<_>>();
 
-        // The native store contains only this provider history, while Ducky can
-        // have failovers. Find the latest message both views share.
-        let start = transcript
-            .messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, message)| known.contains(message).then_some(index + 1))
-            .unwrap_or_default();
+        // Match the known conversation in order, taking the first occurrence
+        // after each match. Searching for the last matching text globally would
+        // swallow a genuinely new native turn that repeats an earlier answer.
+        // Commentary and the final answer may be separate native messages, so
+        // also compare their complete adjacent prose span.
+        let mut start = 0;
+        for expected in &known {
+            let expected_text = compact_prose(&expected.text);
+            let mut assistant_span = String::new();
+            for (index, message) in transcript.messages.iter().enumerate().skip(start) {
+                match message.role {
+                    ChatRole::User => assistant_span.clear(),
+                    ChatRole::Assistant => assistant_span.push_str(&compact_prose(&message.text)),
+                }
+                if message.role == expected.role
+                    && (compact_prose(&message.text) == expected_text
+                        || (message.role == ChatRole::Assistant && assistant_span == expected_text))
+                {
+                    start = index + 1;
+                    break;
+                }
+            }
+        }
         let mut pending = None;
         let mut added = Vec::new();
         for message in &transcript.messages[start..] {
@@ -324,14 +432,23 @@ impl Conversation {
     }
 
     /// The provider-native session that provider last used here, if it reported
-    /// one. A provider that never answered, or never told Ducky its session id,
-    /// has nothing to resume.
+    /// one, or the exact binding supplied by a provider-store restore. This
+    /// also lets a stored native chat resume before its first assistant answer.
     pub fn native_session(&self, provider: ProviderId) -> Option<&str> {
-        self.turns.iter().rev().find_map(|turn| {
-            turn.answer()
-                .filter(|run| run.provider == provider)
-                .and_then(|run| run.session_id.as_deref())
-        })
+        self.turns
+            .iter()
+            .rev()
+            .find_map(|turn| {
+                turn.answer()
+                    .filter(|run| run.provider == provider)
+                    .and_then(|run| run.session_id.as_deref())
+            })
+            .or_else(|| {
+                self.native_origin
+                    .as_ref()
+                    .filter(|origin| origin.provider == provider)
+                    .map(|origin| origin.session_id.as_str())
+            })
     }
 
     /// The model that provider last answered with here.
@@ -347,7 +464,11 @@ impl Conversation {
     /// what the session strip lists, and it is why a conversation that failed
     /// over shows two.
     pub fn providers(&self) -> Vec<ProviderId> {
-        let mut providers = Vec::new();
+        let mut providers = self
+            .native_origin
+            .as_ref()
+            .map(|origin| vec![origin.provider])
+            .unwrap_or_default();
         for turn in &self.turns {
             if let Some(run) = turn.answer()
                 && !providers.contains(&run.provider)
@@ -370,9 +491,13 @@ impl Conversation {
     /// two turns it did not serve, which is the one failure mode a conversation
     /// spanning providers must not have.
     pub fn continue_with(&self, provider: ProviderId, input: &str) -> Continuation {
-        let resumable = (self.last_provider() == Some(provider))
-            .then(|| self.native_session(provider))
-            .flatten();
+        let resumable = (self.last_provider() == Some(provider)
+            || self
+                .native_origin
+                .as_ref()
+                .is_some_and(|origin| origin.provider == provider))
+        .then(|| self.native_session(provider))
+        .flatten();
         match resumable {
             Some(session_id) => Continuation {
                 prompt: input.to_owned(),
@@ -456,6 +581,12 @@ impl Conversation {
         Self {
             id: Uuid::new_v4().to_string(),
             turns: kept,
+            cwd: self
+                .worktree
+                .as_ref()
+                .map_or_else(|| self.cwd.clone(), |tree| tree.original_directory.clone()),
+            worktree: None,
+            native_origin: None,
             // Both would otherwise derive the same title from the same first
             // prompt, and `/resume` would list two conversations with one name.
             name: Some(format!("{} · fork", compact(self.title()))),
@@ -469,6 +600,12 @@ impl Conversation {
         Self {
             id: Uuid::new_v4().to_string(),
             turns: Vec::new(),
+            cwd: self
+                .worktree
+                .as_ref()
+                .map_or_else(|| self.cwd.clone(), |tree| tree.original_directory.clone()),
+            worktree: None,
+            native_origin: None,
             // A name describes the conversation that had it, not the settings
             // it was had under — and `..self.clone()` would carry it to a
             // conversation it says nothing true about.
@@ -790,6 +927,41 @@ mod tests {
         let conversation =
             Conversation::from_provider_chat(&transcript, PathBuf::from("/work/app"));
 
+        assert_eq!(
+            conversation.native_origin.as_ref().unwrap().provider,
+            ProviderId::Claude
+        );
+        let persisted: Conversation =
+            serde_json::from_value(serde_json::to_value(&conversation).unwrap()).unwrap();
+        assert_eq!(persisted.native_origin, conversation.native_origin);
+        // A provider can persist a new or unanswered chat before any assistant
+        // run exists. The native binding must survive independently of runs.
+        for messages in [Vec::new(), vec![transcript.messages[0].clone()]] {
+            let mut unanswered = transcript.clone();
+            unanswered.messages = messages;
+            let restored =
+                Conversation::from_provider_chat(&unanswered, PathBuf::from("/work/app"));
+            let temp = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open_at(temp.path().join("test.db")).unwrap();
+            store.save_conversation(&restored).unwrap();
+            let mut loaded = store.load_conversation(&restored.id).unwrap();
+            assert_eq!(loaded.providers(), vec![ProviderId::Claude]);
+            assert!(loaded.native_model(ProviderId::Claude).is_none());
+            let continuation = loaded.continue_with(ProviderId::Claude, "continue exactly here");
+            assert_eq!(continuation.resume.as_deref(), Some("8ac2"));
+            assert_eq!(continuation.prompt, "continue exactly here");
+            assert!(loaded.reassociate_native_session(ProviderId::Claude, "8ac2", "migrated"));
+            assert_eq!(loaded.native_session(ProviderId::Claude), Some("migrated"));
+            assert_eq!(
+                loaded
+                    .continue_with(ProviderId::Claude, "next")
+                    .resume
+                    .as_deref(),
+                Some("migrated")
+            );
+            assert!(loaded.fork(1).native_origin.is_none());
+            assert!(loaded.successor().native_origin.is_none());
+        }
         assert_eq!(conversation.turns.len(), 1);
         assert_eq!(conversation.title(), "add pagination");
         assert_eq!(
@@ -851,6 +1023,145 @@ mod tests {
         assert!(conversation.append_native_messages(&transcript).is_empty());
     }
 
+    #[test]
+    fn a_verified_native_migration_reassociates_only_the_matching_provider_session() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "first",
+            ProviderId::Codex,
+            "codex answer",
+        );
+        answered(
+            &mut conversation,
+            "second",
+            ProviderId::Claude,
+            "claude answer",
+        );
+        assert!(conversation.reassociate_native_session(
+            ProviderId::Codex,
+            "codex-session",
+            "migrated-id"
+        ));
+        assert_eq!(
+            conversation.native_session(ProviderId::Codex),
+            Some("migrated-id")
+        );
+        assert_eq!(
+            conversation.native_session(ProviderId::Claude),
+            Some("claude-session")
+        );
+        assert_eq!(
+            conversation.turns[0].answer().unwrap().root.text(),
+            "codex answer"
+        );
+        assert!(!conversation.reassociate_native_session(
+            ProviderId::Codex,
+            "codex-session",
+            "migrated-id"
+        ));
+        assert!(!conversation.reassociate_native_session(ProviderId::Codex, "migrated-id", ""));
+    }
+
+    #[test]
+    fn native_sync_keeps_new_turns_that_repeat_a_known_prompt_and_answer() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "repeat the marker",
+            ProviderId::Codex,
+            "MARKER",
+        );
+        let transcript = ChatTranscript {
+            summary: ChatSummary {
+                provider: ProviderId::Codex,
+                native_id: "codex-session".into(),
+                title: "repeat the marker".into(),
+                working_directory: None,
+                updated_at: Utc::now(),
+                source: PathBuf::new(),
+            },
+            messages: [
+                (ChatRole::User, "repeat the marker"),
+                (ChatRole::Assistant, "MARKER"),
+                (ChatRole::User, "repeat the marker"),
+                (ChatRole::Assistant, "MARKER"),
+            ]
+            .into_iter()
+            .map(|(role, text)| ChatMessage {
+                role,
+                text: text.into(),
+            })
+            .collect(),
+            truncated: false,
+        };
+        let added = conversation.append_native_messages(&transcript);
+        assert_eq!(
+            added.len(),
+            1,
+            "a new native exchange with repeated prose disappeared"
+        );
+        assert_eq!(added[0].prompt, "repeat the marker");
+        assert_eq!(added[0].answer().unwrap().root.text(), "MARKER");
+        assert!(
+            conversation.append_native_messages(&transcript).is_empty(),
+            "the same exchange was imported twice"
+        );
+    }
+
+    #[test]
+    fn native_sync_matches_a_streamed_answer_split_across_messages_after_a_restart() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "original task",
+            ProviderId::Codex,
+            "Checking the work.\n\nDone.",
+        );
+        let transcript = ChatTranscript {
+            summary: ChatSummary {
+                provider: ProviderId::Codex,
+                native_id: "codex-session".into(),
+                title: "original task".into(),
+                working_directory: None,
+                updated_at: Utc::now(),
+                source: PathBuf::new(),
+            },
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: "original task".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: "internal mode restart continuation".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: "Checking the work.".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: "Done.".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    text: "actual native question".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    text: "native answer".into(),
+                },
+            ],
+            truncated: false,
+        };
+        let added = conversation.append_native_messages(&transcript);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].prompt, "actual native question");
+        assert_eq!(added[0].answer().unwrap().root.text(), "native answer");
+        assert!(conversation.append_native_messages(&transcript).is_empty());
+    }
+
     /// A conversation is stored and read back whole, tools and sub-agents
     /// included: a restored transcript is the one that was left, not a summary.
     #[test]
@@ -882,6 +1193,48 @@ mod tests {
             run.root.nodes.len(),
             2,
             "the tool call is part of the turn, not decoration on it"
+        );
+    }
+    #[test]
+    fn native_restore_pins_auto_and_refuses_conflicting_explicit_selections() {
+        use crate::provider::catalog::ModelTier;
+        let mut conversation = conversation();
+        conversation.selection = SelectionMode::Auto {
+            tier: ModelTier::Fast,
+        };
+        assert_eq!(
+            conversation
+                .selection_for_provider_restore(ProviderId::Mistral)
+                .unwrap(),
+            SelectionMode::Provider {
+                provider: ProviderId::Mistral,
+                tier: ModelTier::Fast
+            }
+        );
+        conversation.selection = SelectionMode::Model {
+            provider: ProviderId::Mistral,
+            model_id: "user-model".into(),
+        };
+        assert_eq!(
+            conversation
+                .selection_for_provider_restore(ProviderId::Mistral)
+                .unwrap(),
+            conversation.selection
+        );
+        assert!(
+            conversation
+                .selection_for_provider_restore(ProviderId::Claude)
+                .unwrap_err()
+                .contains("/use auto")
+        );
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+        assert!(
+            conversation
+                .selection_for_provider_restore(ProviderId::Mistral)
+                .is_err()
         );
     }
 }

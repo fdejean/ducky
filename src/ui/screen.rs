@@ -76,6 +76,7 @@ impl Screen for DefaultTerminal {
     }
 
     fn suspend(&mut self) {
+        super::mouse::disable();
         ratatui::restore();
     }
 
@@ -97,6 +98,7 @@ impl Screen for DefaultTerminal {
         // The program that had this terminal in between left it however it
         // liked, and `ratatui::init` does not ask for bracketed paste.
         super::paste::enable_bracketed_paste();
+        super::mouse::enable();
         let _ = self.draw(|frame| draw(frame));
         let _ = crossterm::execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
     }
@@ -114,6 +116,8 @@ pub struct TestScreen {
     /// How many times the screen was handed to another program and taken back.
     pub suspends: usize,
     pub resumes: usize,
+    /// Painted frames, including those produced inside a running turn.
+    pub frames: Vec<String>,
     /// Input a test has queued for a turn in flight to pick up, each with the
     /// number of reads it still has to sit out first.
     pending: Vec<(usize, Event)>,
@@ -127,6 +131,7 @@ impl TestScreen {
                 .expect("a TestBackend cannot fail to initialise"),
             suspends: 0,
             resumes: 0,
+            frames: Vec::new(),
             pending: Vec::new(),
         }
     }
@@ -158,6 +163,11 @@ impl TestScreen {
     /// internal state is the whole point: a test that asserts
     /// `app.scroll == Manual { .. }` passes on an interface that never actually
     /// moved the transcript.
+    /// The painted cells, including colors, for visual regression assertions.
+    pub fn buffer(&self) -> &ratatui::buffer::Buffer {
+        self.terminal.backend().buffer()
+    }
+
     pub fn lines(&self) -> Vec<String> {
         let buffer = self.terminal.backend().buffer();
         buffer
@@ -185,6 +195,7 @@ impl Screen for TestScreen {
         // `TestBackend`'s error type is `Infallible`: painting into memory
         // cannot fail, so there is nothing here to convert into an `io::Error`.
         let Ok(()) = self.terminal.draw(|frame| draw(frame)).map(|_| ());
+        self.frames.push(self.text());
         Ok(())
     }
 

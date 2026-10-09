@@ -49,6 +49,8 @@ pub struct Fixture {
     working_directory: std::path::PathBuf,
     database: std::path::PathBuf,
     ledger: std::path::PathBuf,
+    quota: std::collections::BTreeMap<crate::ProviderId, crate::usage::quota::ProviderMetadata>,
+    history: std::sync::Arc<crate::history::HistoryIndex>,
     /// The providers this fixture makes available, so `answering` can add to
     /// them rather than replacing the set each time.
     adapters: std::collections::BTreeMap<
@@ -75,8 +77,13 @@ impl Fixture {
         // question about a directory under version control, so a test is about
         // whatever it is about rather than about trust. A test that *wants* the
         // trust question asks for an untracked directory instead.
-        std::fs::create_dir_all(working_directory.join(".git"))
+        std::fs::create_dir_all(working_directory.join(".git/objects"))
             .expect("mark the fixture's directory as version-controlled");
+        std::fs::write(
+            working_directory.join(".git/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .expect("give the fixture repository a valid HEAD");
         // The usage ledger too, or opening `/stats` folds in the history of
         // whoever is running the test.
         let ledger = directory.path().join("usage.db");
@@ -89,6 +96,8 @@ impl Fixture {
             working_directory,
             database,
             ledger,
+            quota: std::collections::BTreeMap::new(),
+            history: std::sync::Arc::new(crate::history::HistoryIndex::new(Vec::new())),
             adapters: std::collections::BTreeMap::new(),
         }
     }
@@ -174,6 +183,42 @@ impl Fixture {
         &self.working_directory
     }
 
+    /// Supply only temporary native history readers; defaults to none so a
+    /// picker test cannot scan the machine's provider conversations.
+    #[must_use]
+    pub fn with_history(mut self, history: crate::history::HistoryIndex) -> Self {
+        self.history = std::sync::Arc::new(history);
+        self
+    }
+
+    /// Grant trust in the fixture's in-memory store, never in a provider file.
+    #[must_use]
+    pub fn with_directory_trust(self, trust: crate::trust::Trust) -> Self {
+        self.orchestrator
+            .answer_directory_trust(&self.working_directory, trust, false)
+            .expect("record fixture trust in memory");
+        self
+    }
+
+    /// Supply the provider metadata a native status refresh would have returned,
+    /// without probing credentials or sessions. Seed before constructing a harness.
+    #[must_use]
+    pub fn with_quota(
+        mut self,
+        provider: crate::ProviderId,
+        metadata: crate::usage::quota::ProviderMetadata,
+    ) -> Self {
+        self.quota.insert(provider, metadata);
+        self.orchestrator.update_quota(&self.quota);
+        self
+    }
+
+    /// The same account-only snapshot used by the router.
+    #[must_use]
+    pub fn quota_snapshot(&self) -> crate::routing::policy::QuotaSnapshot {
+        self.orchestrator.quota_snapshot()
+    }
+
     /// An interface on an 80x24 screen, the size most terminals still open at.
     #[must_use]
     pub fn harness(&self) -> Harness<'_> {
@@ -191,6 +236,8 @@ impl Fixture {
             app: App::new(&self.orchestrator, self.working_directory.clone()),
             screen: TestScreen::new(width, height),
         };
+        harness.app.quota = self.quota.clone();
+        harness.app.native_history = self.history.clone();
         // The geometry the scroll and jump keys read is measured during a draw,
         // so an interface that has never been painted cannot answer them.
         harness.draw();
@@ -214,7 +261,11 @@ impl Default for Fixture {
 pub struct ScriptedProvider {
     id: crate::ProviderId,
     answer: String,
+    failure: std::sync::Mutex<Option<String>>,
     seen: std::sync::Mutex<Vec<String>>,
+    modes: std::sync::Mutex<Vec<crate::provider::approval::ApprovalMode>>,
+    models: std::sync::Mutex<Vec<Option<String>>>,
+    resumes_seen: std::sync::Mutex<Vec<Option<String>>>,
     /// How long the turn takes. Zero unless a test needs the turn to still be
     /// running when it presses a key.
     takes: std::time::Duration,
@@ -242,10 +293,19 @@ impl ScriptedProvider {
         std::sync::Arc::new(Self {
             id,
             answer: answer.into(),
+            failure: std::sync::Mutex::new(None),
             seen: std::sync::Mutex::new(Vec::new()),
+            modes: std::sync::Mutex::new(Vec::new()),
+            models: std::sync::Mutex::new(Vec::new()),
+            resumes_seen: std::sync::Mutex::new(Vec::new()),
             takes,
             narration: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Fail after narration, as a transport that exits without a Finished event.
+    pub fn fail_with(&self, reason: impl Into<String>) {
+        *self.failure.lock().expect("scripted failure lock") = Some(reason.into());
     }
 
     /// Every prompt this provider was handed, in order.
@@ -256,6 +316,27 @@ impl ScriptedProvider {
     #[must_use]
     pub fn prompts(&self) -> Vec<String> {
         self.seen.lock().expect("scripted provider lock").clone()
+    }
+
+    /// Approval policies each attempt actually received.
+    #[must_use]
+    pub fn modes(&self) -> Vec<crate::provider::approval::ApprovalMode> {
+        self.modes.lock().expect("scripted modes lock").clone()
+    }
+
+    /// Exact native model identifiers each attempt was asked to use.
+    #[must_use]
+    pub fn models(&self) -> Vec<Option<String>> {
+        self.models.lock().expect("scripted models lock").clone()
+    }
+
+    /// Native sessions each attempt was asked to resume.
+    #[must_use]
+    pub fn resumes(&self) -> Vec<Option<String>> {
+        self.resumes_seen
+            .lock()
+            .expect("scripted resumes lock")
+            .clone()
     }
 
     /// Additional provider events to stream before each answer.
@@ -293,23 +374,49 @@ impl crate::provider::AgentAdapter for ScriptedProvider {
         self.seen
             .lock()
             .expect("scripted provider lock")
-            .push(request.prompt.to_owned());
-        if !self.takes.is_zero() {
-            tokio::time::sleep(self.takes).await;
-        }
+            .push(request.full_prompt());
+        self.modes
+            .lock()
+            .expect("scripted modes lock")
+            .push(request.approval);
+        self.models
+            .lock()
+            .expect("scripted models lock")
+            .push(request.model.map(str::to_owned));
+        self.resumes_seen
+            .lock()
+            .expect("scripted resumes lock")
+            .push(request.resume.map(str::to_owned));
         // Narrate, because narration is what the transcript is made of. A real
         // adapter transcodes its CLI's stream into `RunEvent`s and the interface
         // draws those; `AgentOutput::events` is the other path, the one
         // `ducky run` prints. A stand-in that only filled in the return value
         // answered a turn that drew as empty.
         if let Some(events) = events {
-            for event in self
+            let narration = self
                 .narration
                 .lock()
                 .expect("scripted narration lock")
-                .iter()
-            {
-                let _ = events.send(event.clone());
+                .clone();
+            for event in narration {
+                let pending = match &event {
+                    crate::agent::event::RunEvent::InteractionRequested { request, .. } => {
+                        Some(request.clone())
+                    }
+                    _ => None,
+                };
+                let _ = events.send(event);
+                if let Some(pending) = pending {
+                    let receiver = request.interactions.as_ref().expect("interactive fixture");
+                    let response = receiver.lock().await.recv().await.expect("an answer");
+                    anyhow::ensure!(response.id() == &pending.id, "answer to another question");
+                }
+            }
+            if !self.takes.is_zero() {
+                tokio::time::sleep(self.takes).await;
+            }
+            if let Some(reason) = self.failure.lock().expect("scripted failure lock").as_ref() {
+                anyhow::bail!("{reason}");
             }
             let path = crate::agent::event::AgentPath::root();
             let _ = events.send(crate::agent::event::RunEvent::Text {
@@ -369,6 +476,24 @@ impl Harness<'_> {
         panic!("the queued messages never stopped arriving");
     }
 
+    /// Finish the same asynchronous provider-history scan as the event loop.
+    pub async fn wait_for_history(&mut self) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while self
+                .app
+                .history_scan
+                .as_ref()
+                .is_some_and(|scan| !scan.is_finished())
+            {
+                tokio::task::yield_now().await;
+            }
+            self.app.finish_history_scan().await;
+        })
+        .await
+        .expect("temporary history scan must finish");
+        self.draw();
+    }
+
     /// Press an unmodified key.
     pub async fn press(&mut self, code: KeyCode) {
         self.key(KeyEvent::new(code, KeyModifiers::NONE)).await;
@@ -377,6 +502,52 @@ impl Harness<'_> {
     /// Press a key with modifiers held.
     pub async fn press_with(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         self.key(KeyEvent::new(code, modifiers)).await;
+    }
+
+    /// Click a terminal cell through the same mouse handler as the event loop.
+    pub async fn click(&mut self, column: u16, row: u16) {
+        self.mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+        )
+        .await;
+    }
+
+    pub async fn mouse(&mut self, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {
+        let event = crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        if let super::mouse::MouseAction::SubmitModel = self.app.mouse(event) {
+            self.app
+                .submit(&mut self.screen)
+                .await
+                .expect("mouse selection must not fail the interface");
+        }
+        self.settle().await;
+        self.draw();
+    }
+
+    /// Deliver a mouse event on a chosen input tick of a running turn.
+    pub fn queue_mouse_after(
+        &mut self,
+        reads: usize,
+        kind: crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) {
+        self.screen.queue_event_after(
+            reads,
+            crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
     }
 
     /// Press the same key `times` times.
@@ -447,6 +618,12 @@ impl Harness<'_> {
         // Split the borrow: the closure holds `app`, the call holds `screen`.
         let Self { app, screen } = self;
         let _ = super::screen::Screen::render(screen, &mut |frame| app.draw(frame));
+    }
+
+    /// Every frame painted, including those while a provider was running.
+    #[must_use]
+    pub fn frames(&self) -> &[String] {
+        &self.screen.frames
     }
 
     /// The last painted frame, as lines with the styling dropped.

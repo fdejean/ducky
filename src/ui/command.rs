@@ -45,12 +45,34 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("/timestamps", "Show when each message happened"),
     (
         "/animations",
-        "Stop the spinner and the ten-a-second repaints",
+        "Stop the startup duck, spinner, and ten-a-second repaints",
     ),
     ("/new", "Start a new conversation"),
     ("/help", "Show commands and keys"),
     ("/quit", "Exit Ducky"),
 ];
+
+/// Commands that may execute without interrupting the running provider.
+pub(super) fn command_runs_during_turn(input: &str) -> bool {
+    matches!(
+        input.split_whitespace().next().unwrap_or_default(),
+        "/status"
+            | "/stats"
+            | "/usage"
+            | "/config"
+            | "/agents"
+            | "/details"
+            | "/theme"
+            | "/timestamps"
+            | "/times"
+            | "/animations"
+            | "/help"
+            | "/keys"
+            | "/?"
+            | "/copy"
+            | "/diff"
+    )
+}
 
 /// The keys that do something no slash command does. `/help` lists them beneath
 /// the commands.
@@ -78,7 +100,10 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("Alt+↑/↓", "Jump to the previous / next message"),
     ("Ctrl+↑/↓", "Scroll the transcript one line"),
     ("PgUp/PgDn", "Scroll the transcript half a screen"),
-    ("Esc", "Stop the running turn"),
+    (
+        "Esc",
+        "Dismiss suggestions or panels; otherwise stop the running turn",
+    ),
     ("Ctrl+C", "Clear the composer; twice in a row, exit Ducky"),
     ("Ctrl+D", "Exit Ducky, when the composer is empty"),
 ];
@@ -120,16 +145,6 @@ pub(super) struct Completions {
 }
 
 impl Completions {
-    /// Nothing on offer. The popup is closed while a turn runs, whatever is in
-    /// the box.
-    pub(super) fn none() -> Self {
-        Completions {
-            kind: Completing::Commands,
-            span: (0, 0),
-            items: Vec::new(),
-        }
-    }
-
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -185,7 +200,17 @@ impl<'a> App<'a> {
                 // The conversation that was being had is already saved, and is
                 // still in `/resume`. This starts another one beside it, under
                 // the same settings, rather than throwing anything away.
+                self.save_conversation();
                 self.conversation = self.conversation.successor();
+                self.cwd = self.conversation.cwd.clone();
+                self.workspace_ready = false;
+                self.queued.clear();
+                self.files.clear();
+                self.pastes.clear();
+                self.checkpoint = None;
+                self.changed = None;
+                self.focused = None;
+                self.scroll = ScrollState::Follow;
                 self.entries.clear();
                 self.active_provider = None;
                 self.active_model = None;
@@ -198,6 +223,7 @@ impl<'a> App<'a> {
                 // A session detached from the previous conversation ends with it.
                 self.detached_session = None;
                 self.session_selection = 0;
+                self.prepare_workspace().await;
             }
             "/status" => {
                 self.open_panel(Tab::Status);
@@ -294,7 +320,7 @@ impl<'a> App<'a> {
                 None => self.status_card(
                     "Nothing to trust here",
                     format!(
-                        "git tracks this directory and every provider already runs here normally, so an agent's edits stay recoverable.\n\n  {}",
+                        "Git metadata is present and providers have the trust they require. Git can only restore files it already tracks.\n\n  {}",
                         self.cwd.display()
                     ),
                 ),
@@ -738,6 +764,31 @@ impl<'a> App<'a> {
         // The original is already saved and stays in `/resume`; this writes the
         // branch down beside it rather than in place of it.
         self.conversation = self.conversation.fork(turn);
+        self.cwd = self.conversation.cwd.clone();
+        self.workspace_ready = false;
+        self.queued.clear();
+        self.files.clear();
+        self.pastes.clear();
+        self.checkpoint = None;
+        self.changed = None;
+        self.prepared_session = None;
+        self.detached_session = None;
+        self.active_provider = None;
+        self.active_model = None;
+        self.reviewer_model = None;
+        self.session_input_tokens = 0;
+        self.session_output_tokens = 0;
+        for run in self.conversation.turns.iter().flat_map(|turn| &turn.runs) {
+            let usage = run.usage();
+            self.session_input_tokens = self
+                .session_input_tokens
+                .saturating_add(usage.input_tokens)
+                .saturating_add(usage.cache_tokens);
+            self.session_output_tokens = self
+                .session_output_tokens
+                .saturating_add(usage.output_tokens);
+        }
+        self.session_selection = 0;
         self.entries = entries_of(&self.conversation);
         self.save_conversation();
         self.set_draft(text);
@@ -840,6 +891,7 @@ impl<'a> App<'a> {
     /// for the command list, and quietly replacing what they wrote — even
     /// undoably — is not worth the keystroke it saves.
     pub(super) fn open_command_palette(&mut self) {
+        self.dismissed_completion = None;
         if self.input.trim_start().starts_with('/') {
             return; // already there
         }
@@ -879,6 +931,13 @@ impl<'a> App<'a> {
     /// mention inside a command — but the mention is the cheaper question and it
     /// is the one asked about the caret rather than about the whole draft.
     pub(super) fn completions(&self) -> Completions {
+        if self.dismissed_completion.as_deref() == Some(self.input.as_str()) {
+            return Completions {
+                kind: Completing::Commands,
+                span: (0, 0),
+                items: Vec::new(),
+            };
+        }
         if let Some((start, query)) = mention_at(&self.input, self.cursor) {
             return self.mention_suggestions(start, &query);
         }
@@ -899,7 +958,7 @@ impl<'a> App<'a> {
         let mut parts = input.splitn(2, ' ');
         let command = parts.next().unwrap_or("");
         let arg = parts.next();
-        if arg.is_none() {
+        if arg.is_none() && command != "/model" {
             // Fuzzy rather than by prefix, so `/tsm` finds `/timestamps` and a
             // half-remembered name still lands. The same matcher the `@`-mentions
             // use (see [`mention::score`]).
@@ -1076,8 +1135,50 @@ impl<'a> App<'a> {
         self.input.replace_range(a..b, &value);
         self.cursor = from + value.chars().count();
         self.completion = 0;
+        self.completion_navigated = None;
         self.anchor = None;
         self.history = None;
+    }
+
+    /// Model selection is a setting: accepting a concrete candidate applies it
+    /// immediately, while Tab remains an editable completion.
+    pub(super) fn accept_model_completion(&mut self, completions: &Completions) -> bool {
+        if completions.kind != Completing::Commands
+            || !self
+                .input
+                .split_whitespace()
+                .next()
+                .is_some_and(|command| command == "/model")
+            || completions.is_empty()
+        {
+            return false;
+        }
+        // A qualified identifier can be a user-configured alias outside the
+        // catalog. Only deliberate navigation may replace it with a suggestion.
+        if self.completion_navigated.as_deref() != Some(self.input.as_str())
+            && self
+                .input
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.split_once('/'))
+                .is_some_and(|(provider, id)| {
+                    provider.parse::<ProviderId>().is_ok() && !id.is_empty()
+                })
+        {
+            return false;
+        }
+        // Tab and mouse selection have already filled a concrete value. Keep
+        // that exact choice even if fuzzy matching also finds other models.
+        if self.completion_navigated.as_deref() != Some(self.input.as_str())
+            && let Some(index) = completions
+                .items
+                .iter()
+                .position(|item| item.value == self.input.trim())
+        {
+            self.completion = index;
+        }
+        self.apply_completion(completions);
+        true
     }
 
     /// Whether Enter takes the highlighted completion rather than sending the

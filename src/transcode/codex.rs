@@ -129,7 +129,8 @@ impl Transcoder for Codex {
                     out.push(RunEvent::Usage {
                         path: root,
                         sample: UsageSample {
-                            input_tokens: field("input_tokens"),
+                            input_tokens: field("input_tokens")
+                                .saturating_sub(field("cached_input_tokens")),
                             output_tokens: field("output_tokens"),
                             cache_tokens: field("cached_input_tokens"),
                             ..UsageSample::default()
@@ -225,7 +226,7 @@ mod tests {
                 _ => None,
             })
             .expect("codex reports usage when the turn completes");
-        assert_eq!(sample.input_tokens, 26978);
+        assert_eq!(sample.input_tokens, 7010);
         assert_eq!(sample.output_tokens, 143);
         assert_eq!(sample.cache_tokens, 19968);
     }

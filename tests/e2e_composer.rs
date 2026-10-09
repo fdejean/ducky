@@ -5,6 +5,7 @@
 //! editing key at all — the same layer that decided Up was a history walk.
 
 use crossterm::event::{KeyCode, KeyModifiers};
+use ducky_cli::ProviderId;
 use ducky_cli::ui::harness::Fixture;
 
 const CONTROL: KeyModifiers = KeyModifiers::CONTROL;
@@ -81,6 +82,36 @@ async fn alt_enter_adds_a_line_without_sending() {
         ducky.composer(),
         "first line\nsecond line",
         "Alt+Enter drafted a newline instead of sending"
+    );
+}
+
+/// A bracketed paste is one composer edit, even when its body contains the
+/// newlines that bare Enter uses to submit. Sending it must therefore start one
+/// turn with the complete text, rather than one turn per pasted line.
+#[tokio::test]
+async fn a_multiline_paste_is_sent_as_one_prompt() {
+    let (fixture, claude) = Fixture::new().answering(ProviderId::Claude, "done");
+    let mut ducky = fixture.harness_sized(100, 40);
+    let prompt = "first line\nsecond line\nthird line";
+
+    ducky.paste(prompt);
+    assert_eq!(
+        ducky.composer(),
+        prompt,
+        "the complete paste remains one draft"
+    );
+
+    ducky.press(KeyCode::Enter).await;
+
+    assert_eq!(
+        claude.prompts().len(),
+        1,
+        "the paste started exactly one turn"
+    );
+    assert!(
+        claude.prompts()[0].contains(prompt),
+        "the one turn received every pasted line: {:?}",
+        claude.prompts()[0]
     );
 }
 

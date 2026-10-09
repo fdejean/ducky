@@ -18,6 +18,7 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+mod process;
 
 use crate::{
     agent::{
@@ -80,10 +81,15 @@ pub(super) async fn ask(
     let (Some(sink), Some(interactions)) = (events, interactions) else {
         return Err(Unanswered::NobodyWatching);
     };
-    let _ = sink.send(RunEvent::InteractionRequested {
-        path: AgentPath::root(),
-        request: request.clone(),
-    });
+    if sink
+        .send(RunEvent::InteractionRequested {
+            path: AgentPath::root(),
+            request: request.clone(),
+        })
+        .is_err()
+    {
+        return Err(Unanswered::Cancelled);
+    }
     let Some(response) = interactions.lock().await.recv().await else {
         return Err(Unanswered::Cancelled);
     };
@@ -230,6 +236,20 @@ mod tests {
             ask(&approval(), &Some(sink), &interactions).await,
             Err(Unanswered::Cancelled)
         );
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_screen_does_not_wait_for_an_answer_it_cannot_request() {
+        let (sink, events) = mpsc::unbounded_channel();
+        drop(events);
+        let (_sender, interactions) = mailbox();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            ask(&approval(), &Some(sink), &interactions),
+        )
+        .await
+        .expect("a closed screen must not leave a provider waiting forever");
+        assert_eq!(result, Err(Unanswered::Cancelled));
     }
 
     /// The one that matters most. An answer whose id does not match the question

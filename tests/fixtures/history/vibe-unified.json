@@ -1,0 +1,15 @@
+{
+  "pointer": {"store_format":"mistral.vibe.unified-session-store/v1","store_format_minor":8,"session_id":"unified-session","generation":"0000000000000017"},
+  "metadata": {"session_id":"unified-session","parent_session_id":null,"environment":{"working_directory":"/synthetic/project"},"title":"Synthetic native history","end_time":"2026-10-08T17:43:12Z"},
+  "manifest": {"projection_state":{"path":"projection-state.json","chunks":["0000000000000000000000000000000000000000000000000000000000000000"]}},
+  "projection": {"projection_state_version":1,"snapshot":{"history":{"entries":[]}}},
+  "chunk": [
+    {"type":"message","id":"imported-1","role":"user","generationStatus":"completed","content":[{"type":"text","text":"Remember SYNTHETIC-MARKER."}]},
+    {"type":"message","id":"imported-2","role":"assistant","generationStatus":"completed","outcome":{"type":"committed"},"content":[{"type":"text","text":"SYNTHETIC-MARKER"}]},
+    {"type":"message","id":"native-user","role":"user","generationStatus":"completed","content":[{"type":"text","text":"Recall the marker."}]},
+    {"type":"reasoning","id":"reasoning-1","text":"Private reasoning must not be restored."},
+    {"type":"tool_call","id":"tool-1","name":"read_file"},
+    {"type":"message","id":"native-answer","role":"assistant","generationStatus":"completed","outcome":{"type":"committed"},"content":[{"type":"text","text":"SYNTHETIC-MARKER native answer"}]},
+    {"type":"message","id":"unfinished","role":"assistant","generationStatus":"streaming","content":[{"type":"text","text":"Unfinished answer must not be restored."}]}
+  ]
+}

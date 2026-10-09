@@ -114,15 +114,15 @@ async fn f2_cycles_the_effort() {
     let fixture = Fixture::new();
     let mut ducky = fixture.harness_sized(100, 40);
     assert!(
-        ducky.text().contains("Balanced"),
+        ducky.text().contains("effort Balanced"),
         "the interface opens on the middle tier"
     );
 
     ducky.press(KeyCode::F(2)).await;
 
     assert!(
-        !ducky.text().contains("Balanced"),
-        "F2 moved off it: {}",
+        ducky.text().contains("effort Fast"),
+        "F2 moved to Fast: {}",
         ducky.text()
     );
 }
@@ -142,5 +142,24 @@ async fn a_draft_survives_a_trip_through_the_panel() {
         ducky.composer(),
         "half a thought",
         "the draft came back exactly as it was left"
+    );
+}
+
+#[tokio::test]
+async fn escape_hides_suggestions_and_editing_opens_them_again() {
+    let fixture = Fixture::new();
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.press_with(KeyCode::Char('p'), CONTROL).await;
+    assert!(ducky.text().contains("/status"));
+    ducky.press(KeyCode::Esc).await;
+    assert!(!ducky.text().contains("/status"), "{}", ducky.text());
+    assert_eq!(ducky.composer(), "/");
+    ducky.type_text("sta").await;
+    assert!(ducky.text().contains("/status"), "{}", ducky.text());
+    ducky.press(KeyCode::Esc).await;
+    ducky.press_with(KeyCode::Char('p'), CONTROL).await;
+    assert!(
+        ducky.text().contains("/status"),
+        "Ctrl+P reopens the same draft"
     );
 }

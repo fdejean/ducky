@@ -411,11 +411,8 @@ impl<'a> App<'a> {
                 .unwrap_or_else(|| "model pending".into()),
         }
     }
-    /// Shift+Tab: step to the next approval mode. A provider already running was
-    /// launched under the old mode and its command line cannot be rewritten, but
-    /// one with an interactive transport still routes each tool call back to
-    /// Ducky — so raising the mode to auto-approve takes effect on the running
-    /// turn too (see [`super::interaction::auto_response`]), not only the next.
+    /// Shift+Tab selects the next approval mode. The run loop restarts an
+    /// active request so its sandbox and planning prompt match the new mode.
     pub(super) fn cycle_approval(&mut self) {
         self.conversation.approval = self.conversation.approval.next();
         self.status = format!("approval: {}", self.conversation.approval.label());
@@ -573,6 +570,7 @@ impl<'a> App<'a> {
         self.input = draft.input;
         self.cursor = draft.cursor.min(self.input.chars().count());
         self.completion = 0;
+        self.completion_navigated = None;
         self.anchor = None;
         self.history = None;
         self.coalescing = None;
@@ -643,6 +641,7 @@ impl<'a> App<'a> {
     /// take all of it back — a paste undone a word at a time is not undo, for the
     /// same reason a sentence undone a character at a time is not.
     pub(super) fn insert_chunk(&mut self, text: &str) {
+        self.dismissed_completion = None;
         if text.is_empty() {
             return;
         }
@@ -656,6 +655,7 @@ impl<'a> App<'a> {
         self.input.insert_str(byte, text);
         self.cursor += text.chars().count();
         self.completion = 0;
+        self.completion_navigated = None;
         self.leave_history();
         // Nothing joins this step. Whatever is typed next is the user's own
         // typing, and it is not part of what they pasted.
@@ -667,6 +667,7 @@ impl<'a> App<'a> {
         self.input.insert(byte, ch);
         self.cursor += 1;
         self.completion = 0;
+        self.completion_navigated = None;
     }
 
     pub(super) fn backspace(&mut self) {
@@ -797,6 +798,7 @@ impl<'a> App<'a> {
         self.input.clear();
         self.cursor = 0;
         self.completion = 0;
+        self.completion_navigated = None;
         self.anchor = None;
         self.history = None;
     }
@@ -807,9 +809,11 @@ impl<'a> App<'a> {
     /// Ctrl+Z has no business bringing back a box the user has already emptied
     /// by pressing Enter. The next draft starts with a clean history.
     pub(super) fn reset_draft(&mut self) {
+        self.dismissed_completion = None;
         self.input.clear();
         self.cursor = 0;
         self.completion = 0;
+        self.completion_navigated = None;
         self.anchor = None;
         self.history = None;
         self.undo.clear();
@@ -823,6 +827,7 @@ impl<'a> App<'a> {
         self.input = draft;
         self.cursor = self.input.chars().count();
         self.completion = 0;
+        self.completion_navigated = None;
         self.anchor = None;
         self.history = None;
     }
@@ -920,6 +925,7 @@ impl<'a> App<'a> {
             self.input = browse.draft.clone();
             self.cursor = self.input.chars().count();
             self.completion = 0;
+            self.completion_navigated = None;
             self.history = None;
             return;
         }
@@ -930,6 +936,7 @@ impl<'a> App<'a> {
         self.input = prompts[index].clone();
         self.cursor = self.input.chars().count();
         self.completion = 0;
+        self.completion_navigated = None;
         if let Some(browse) = &mut self.history {
             browse.index = index;
         }
@@ -1070,6 +1077,9 @@ impl<'a> App<'a> {
     /// Enter is here only when carrying a modifier, which is the newline. Bare
     /// Enter submits for one caller and queues for the other.
     pub(super) fn composer_key(&mut self, key: KeyEvent) -> bool {
+        if key.code != KeyCode::Esc {
+            self.dismissed_completion = None;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1200,11 +1210,7 @@ impl<'a> App<'a> {
 
     pub(super) fn draw_chat(&self, frame: &mut Frame) {
         let area = frame.area();
-        let completions = if self.active_run.is_some() {
-            Completions::none()
-        } else {
-            self.completions()
-        };
+        let completions = self.completions();
         let suggestions = &completions.items;
         // Every row below the transcript is optional. Give them up in order,
         // widest-value-last, rather than letting the composer be clipped.
@@ -1257,14 +1263,14 @@ impl<'a> App<'a> {
         if queued.height > 0 {
             self.draw_queued(frame, queued);
         }
-        if !suggestions.is_empty() {
+        if !suggestions.is_empty() && popup.height >= 3 {
             frame.render_widget(Clear, popup);
             let items = suggestions
                 .iter()
                 .map(|s| {
                     ListItem::new(Line::from(vec![
                         Span::styled(
-                            format!("{:<26}", s.value),
+                            format!("{:<26} ", s.value),
                             Style::default().fg(theme().primary),
                         ),
                         Span::raw(&s.description),
@@ -1275,20 +1281,32 @@ impl<'a> App<'a> {
                 .with_selected(Some(self.completion.min(suggestions.len() - 1)));
             frame.render_stateful_widget(
                 List::new(items)
+                    .style(
+                        Style::default()
+                            .fg(theme().text)
+                            .bg(theme().background_panel),
+                    )
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
+                            .border_style(Style::default().fg(theme().border))
                             .title(completions.kind.title()),
                     )
                     .highlight_symbol("› ")
                     .highlight_style(
                         Style::default()
-                            .bg(theme().text_subtle)
+                            .fg(theme().selected_text)
+                            .bg(theme().primary)
                             .add_modifier(Modifier::BOLD),
                     ),
                 popup,
                 &mut state,
             );
+            *self.completion_popup.borrow_mut() = Some(super::mouse::CompletionPopup {
+                area: popup,
+                offset: state.offset(),
+                draft: self.input.clone(),
+            });
         }
         // The mode rides on the composer's own border rather than the metrics
         // row, which a short terminal drops: how much the next turn may do
@@ -1298,7 +1316,13 @@ impl<'a> App<'a> {
         let mut input_title = Vec::new();
         if self.active_run.is_some() {
             input_title.push(Span::styled(
-                " Enter queues ",
+                if self.enter_completes(&completions) {
+                    " Enter selects "
+                } else if command_runs_during_turn(&self.input) {
+                    " Enter runs "
+                } else {
+                    " Enter queues "
+                },
                 Style::default().fg(theme().text_subtle),
             ));
         }
@@ -1330,12 +1354,19 @@ impl<'a> App<'a> {
                 .collect::<Vec<_>>()
         };
         frame.render_widget(
-            Paragraph::new(text).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(Line::from(input_title))
-                    .padding(Padding::horizontal(1)),
-            ),
+            Paragraph::new(text)
+                .style(
+                    Style::default()
+                        .fg(theme().text)
+                        .bg(theme().background_element),
+                )
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(theme().border_active))
+                        .title(Line::from(input_title))
+                        .padding(Padding::horizontal(1)),
+                ),
             input,
         );
         if self.active_run.is_none() && self.composer_focus == ComposerFocus::Input {

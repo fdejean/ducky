@@ -141,19 +141,31 @@ async fn claude_presents_a_plan_and_we_reject_it_with_feedback() {
         let mut plans = 0usize;
         while let Some(event) = incoming.recv().await {
             if let RunEvent::InteractionRequested { request, .. } = event {
-                let InteractionKind::PlanReview { plan } = &request.kind else {
-                    // In plan mode nothing else should need approval: it cannot write.
-                    panic!("expected a plan review, got {:?}", request.kind);
-                };
-                println!("\n>>> CLAUDE PLANNED:\n{}\n", &plan[..plan.len().min(300)]);
-                plans += 1;
-                answers
-                    .send(InteractionResponse::PlanReview {
+                let response = match &request.kind {
+                    InteractionKind::PlanReview { plan } => {
+                        println!("\n>>> CLAUDE PLANNED:\n{}\n", plan.chars().take(300).collect::<String>());
+                        plans += 1;
+                        InteractionResponse::PlanReview {
+                            id: request.id.clone(),
+                            approved: false,
+                            feedback: Some("No. Do not implement any change in any file. End this turn with a short text-only summary.".into()),
+                        }
+                    }
+                    // Claude can legitimately clarify a rejected plan. The
+                    // test user's answer is explicit: end without any edits.
+                    InteractionKind::Questions { questions } => InteractionResponse::Answers {
                         id: request.id.clone(),
-                        approved: false,
-                        feedback: Some("No. Leave calc.py alone entirely.".into()),
-                    })
-                    .unwrap();
+                        answers: questions.iter().map(|question| (
+                            question.id.clone(),
+                            vec!["Do not implement any changes. End with a text-only summary.".into()],
+                        )).collect(),
+                    },
+                    InteractionKind::Approval { .. } => InteractionResponse::Approval {
+                        id: request.id.clone(),
+                        decision: ApprovalDecision::Decline,
+                    },
+                };
+                answers.send(response).unwrap();
             }
         }
         plans
@@ -161,7 +173,7 @@ async fn claude_presents_a_plan_and_we_reject_it_with_feedback() {
 
     claude::run_turn(
         "claude",
-        RunRequest::new("Add a subtract function to calc.py.", dir.path())
+        RunRequest::new("Inspect calc.py and prepare a concrete implementation plan for adding subtract and unit tests. Present the completed plan with the ExitPlanMode tool so I can review it. Do not implement anything until I approve the plan.", dir.path())
             .approval(ApprovalMode::Plan)
             .interactions(Some(interactions.clone())),
         Some(events),

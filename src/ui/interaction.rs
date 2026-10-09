@@ -42,12 +42,6 @@ impl InteractionDialog {
         }
     }
 
-    /// The question on screen, and which run is waiting on it. Read when a mode
-    /// raised mid-turn turns out to answer it — see [`App::raise_approval`].
-    pub(super) fn pending(&self) -> (RunRole, &InteractionRequest) {
-        (self.role, &self.request)
-    }
-
     fn current_question(&self) -> Option<&crate::agent::interaction::Question> {
         match &self.request.kind {
             InteractionKind::Questions { questions } => questions.get(self.question),
@@ -438,10 +432,8 @@ pub(super) fn interaction_area(area: Rect, dialog: &InteractionDialog) -> Rect {
 
 /// The answer the live approval mode gives on the user's behalf, if any.
 ///
-/// This is what makes Shift+Tab into auto-approve take hold of the turn that is
-/// already running rather than only the next one: a provider with an interactive
-/// transport routes each tool call back to Ducky, so a request that arrives after
-/// the mode was raised can simply be told yes without stopping for a dialog.
+/// Interactive providers can still request approval in auto-approve mode.
+/// The selected mode covers tool approvals, so those requests do not open a dialog.
 ///
 /// Only a tool-call approval is ever auto-answered. A question needs a real
 /// answer, and a plan review is a judgment auto-approve was never asked to make —
@@ -483,35 +475,10 @@ impl<'a> App<'a> {
         true
     }
 
-    /// Cycle the approval mode, and let the new one answer the question already
-    /// on screen if it covers it.
-    ///
-    /// Raising the mode while a provider is stopped waiting is the whole point of
-    /// the key being live mid-turn: the user is looking at the request they no
-    /// longer want to be asked about. Cycling alone would leave that one still
-    /// sitting there needing a separate keypress, so auto-approve takes it too —
-    /// through the same [`auto_response`] every later request goes through, so
-    /// the dialog and the mode can never disagree about what a mode approves.
-    pub(super) fn raise_approval(&mut self) {
-        self.cycle_approval();
-        let Some((role, request)) = self
-            .interaction_dialog
-            .as_ref()
-            .map(|dialog| dialog.pending())
-            .map(|(role, request)| (role, request.clone()))
-        else {
-            return;
-        };
-        if auto_response(self.conversation.approval, &request).is_some() {
-            self.interaction_dialog = None;
-            self.auto_answer_interaction(role, &request);
-        }
-    }
-
     pub(super) fn open_interaction_dialog(&mut self, role: RunRole, request: InteractionRequest) {
         self.panel = None;
         self.resume_picker = None;
-        self.activity = "Primary: waiting on you".into();
+        self.activity = format!("{}: waiting on you", role.title());
         self.status = "provider needs your input".into();
         self.interaction_dialog = Some(InteractionDialog::new(role, request));
     }
@@ -535,6 +502,7 @@ impl<'a> App<'a> {
         // question it was blocked on must not still read "waiting on you" when
         // its consequences are already being drawn underneath it.
         self.settle_interaction(dialog.role, &response);
+        self.refresh_working_activity();
         let Some(sender) = self.interaction_responses.as_ref() else {
             self.status_card(
                 "Provider interaction failed",
@@ -569,6 +537,14 @@ impl<'a> App<'a> {
         area: Rect,
     ) {
         frame.render_widget(Clear, area);
+        frame.render_widget(
+            Block::default().style(
+                Style::default()
+                    .fg(theme().text)
+                    .bg(theme().background_panel),
+            ),
+            area,
+        );
         let (title, body, footer) = dialog.content();
         let block = Block::default()
             .borders(Borders::ALL)

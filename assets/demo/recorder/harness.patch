@@ -1,0 +1,94 @@
+--- a/src/ui/screen.rs
++++ b/src/ui/screen.rs
+@@ -111,6 +111,13 @@
+ /// into raw mode, and a test that presses `Ctrl+X` still wants to assert that
+ /// Ducky *offered* the screen to `$EDITOR`.
+ #[cfg(any(test, feature = "harness"))]
++pub struct Captured {
++    pub at: std::time::Instant,
++    pub buffer: ratatui::buffer::Buffer,
++    pub cursor: Option<(u16, u16)>,
++}
++
++#[cfg(any(test, feature = "harness"))]
+ pub struct TestScreen {
+     terminal: ratatui::Terminal<ratatui::backend::TestBackend>,
+     /// How many times the screen was handed to another program and taken back.
+@@ -118,6 +125,8 @@
+     pub resumes: usize,
+     /// Painted frames, including those produced inside a running turn.
+     pub frames: Vec<String>,
++    /// DEMO RECORDER: every painted frame with its colours, cursor and time.
++    pub captured: Vec<Captured>,
+     /// Input a test has queued for a turn in flight to pick up, each with the
+     /// number of reads it still has to sit out first.
+     pending: Vec<(usize, Event)>,
+@@ -132,6 +141,7 @@
+             suspends: 0,
+             resumes: 0,
+             frames: Vec::new(),
++            captured: Vec::new(),
+             pending: Vec::new(),
+         }
+     }
+@@ -196,6 +206,13 @@
+         // cannot fail, so there is nothing here to convert into an `io::Error`.
+         let Ok(()) = self.terminal.draw(|frame| draw(frame)).map(|_| ());
+         self.frames.push(self.text());
++        let backend = self.terminal.backend();
++        let position = backend.cursor_position();
++        self.captured.push(Captured {
++            at: std::time::Instant::now(),
++            buffer: backend.buffer().clone(),
++            cursor: backend.cursor_visible().then_some((position.x, position.y)),
++        });
+         Ok(())
+     }
+ 
+--- a/src/ui/harness.rs
++++ b/src/ui/harness.rs
+@@ -137,6 +137,18 @@
+         (self, scripted)
+     }
+ 
++    /// DEMO RECORDER: supply any adapter, so a demo can script timing.
++    #[must_use]
++    pub fn with_adapter(
++        mut self,
++        provider: crate::ProviderId,
++        adapter: std::sync::Arc<dyn crate::provider::AgentAdapter>,
++    ) -> Self {
++        self.adapters.insert(provider, adapter);
++        self.orchestrator = self.orchestrator.with_adapters(self.adapters.clone());
++        self
++    }
++
+     /// A connection to the fixture's own usage ledger, for putting observed
+     /// usage there before a panel reads it.
+     #[must_use]
+@@ -620,6 +632,25 @@
+         let _ = super::screen::Screen::render(screen, &mut |frame| app.draw(frame));
+     }
+ 
++    /// DEMO RECORDER: the provider-status refresh the event loop starts
++    /// before its first frame.
++    pub fn startup_refresh(&mut self) {
++        self.app.refresh_status();
++    }
++
++    /// DEMO RECORDER: apply a finished provider-status refresh, as the event
++    /// loop does on every pass.
++    pub async fn finish_refresh(&mut self) {
++        if self.app.finish_status_refresh().await {
++            self.draw();
++        }
++    }
++
++    /// DEMO RECORDER: take every styled frame painted since the last call.
++    pub fn take_captured(&mut self) -> Vec<super::screen::Captured> {
++        std::mem::take(&mut self.screen.captured)
++    }
++
+     /// Every frame painted, including those while a provider was running.
+     #[must_use]
+     pub fn frames(&self) -> &[String] {

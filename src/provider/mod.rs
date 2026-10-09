@@ -680,7 +680,7 @@ mod tests {
             ),
             // No `--model`: Vibe takes it through `VIBE_ACTIVE_MODEL`. The agent
             // is Vibe's approval policy, and Ducky always names it.
-            vec!["--json", "hi", "--agent", "default"]
+            vec!["--json", "hi", "--agent", "ask"]
         );
     }
     #[test]
@@ -694,14 +694,7 @@ mod tests {
         );
         assert_eq!(
             args(ProviderId::Mistral, request),
-            vec![
-                "--json",
-                "hi",
-                "--resume",
-                "session-123",
-                "--agent",
-                "default"
-            ],
+            vec!["--json", "hi", "--resume", "session-123", "--agent", "ask"],
             "vibe passes its model through the environment, not an argument"
         );
     }

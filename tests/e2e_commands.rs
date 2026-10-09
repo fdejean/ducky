@@ -147,3 +147,68 @@ async fn a_command_does_not_become_a_message_in_the_history() {
         ducky.composer()
     );
 }
+
+#[tokio::test]
+async fn exact_model_command_shows_models_without_a_trailing_space() {
+    let fixture = Fixture::new();
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("/model").await;
+    let screen = ducky.text();
+    assert!(screen.contains("/model claude/sonnet"), "{screen}");
+    assert!(screen.contains("/model auto"), "{screen}");
+}
+
+#[tokio::test]
+async fn enter_applies_the_highlighted_mistral_model_before_the_next_prompt() {
+    use ducky_cli::ProviderId;
+    let (fixture, claude) = Fixture::new()
+        .with_directory_trust(ducky_cli::trust::Trust::Trusted)
+        .answering(ProviderId::Claude, "wrong provider");
+    let (fixture, mistral) = fixture.answering(ProviderId::Mistral, "Mistral answered");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("/model mistral").await;
+    ducky.press(KeyCode::Down).await;
+    ducky.press(KeyCode::Enter).await;
+    assert!(ducky.composer().is_empty());
+    let screen = ducky.text();
+    assert!(screen.contains("Devstral Small"), "{screen}");
+    ducky.type_text("Coucou").await;
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky.text().contains("Mistral answered"),
+        "{}",
+        ducky.text()
+    );
+    assert!(claude.prompts().is_empty());
+    assert_eq!(mistral.models(), vec![Some("devstral-small".into())]);
+}
+
+#[tokio::test]
+async fn tab_keeps_a_model_choice_editable_until_enter() {
+    let fixture = Fixture::new();
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("/model mistral").await;
+    ducky.press(KeyCode::Down).await;
+    ducky.press(KeyCode::Tab).await;
+    assert_eq!(ducky.composer(), "/model mistral/devstral-small");
+    ducky.press(KeyCode::Enter).await;
+    assert!(ducky.composer().is_empty());
+    assert!(ducky.text().contains("Devstral Small"), "{}", ducky.text());
+}
+
+#[tokio::test]
+async fn a_custom_qualified_model_is_never_replaced_by_a_fuzzy_catalog_match() {
+    use ducky_cli::ProviderId;
+    let (fixture, mistral) = Fixture::new()
+        .with_directory_trust(ducky_cli::trust::Trust::Trusted)
+        .answering(ProviderId::Mistral, "custom model answered");
+    let mut ducky = fixture.harness_sized(100, 40);
+    run(&mut ducky, "/model mistral/dev").await;
+    run(&mut ducky, "Coucou").await;
+    assert!(
+        ducky.text().contains("custom model answered"),
+        "{}",
+        ducky.text()
+    );
+    assert_eq!(mistral.models(), vec![Some("dev".into())]);
+}

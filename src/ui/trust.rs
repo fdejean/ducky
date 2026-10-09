@@ -144,6 +144,14 @@ impl<'a> App<'a> {
     }
     pub(super) fn draw_trust_dialog(&self, frame: &mut Frame, dialog: &TrustDialog, area: Rect) {
         frame.render_widget(Clear, area);
+        frame.render_widget(
+            Block::default().style(
+                Style::default()
+                    .fg(theme().text)
+                    .bg(theme().background_panel),
+            ),
+            area,
+        );
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme().warning))

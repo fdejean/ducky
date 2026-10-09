@@ -191,6 +191,18 @@ impl PreparedNativeSession {
         self.provider == provider && self.native_id == native_id
     }
 
+    /// Follow a migration already verified by the provider-history reader. The
+    /// process itself is unchanged: reattaching should return to this live CLI
+    /// rather than opening another writer under its canonical session id.
+    pub fn reassociate(&mut self, provider: ProviderId, from: &str, to: &str) -> bool {
+        if from != to && !to.is_empty() && self.matches(provider, from) {
+            self.native_id = to.to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -223,7 +235,11 @@ impl PreparedNativeSession {
             .resize(pty_size(size))
             .context("resizing provider PTY")?;
 
+        let _restore_terminal = NativeTerminalGuard;
         let mut stdout = std::io::stdout().lock();
+        // Always clear Ducky, including a cold CLI with no buffered output yet.
+        stdout.write_all(b"\x1b[?2026h\x1b[0m\x1b[r\x1b[2J\x1b[H")?;
+        write_native_hint(&mut stdout, size)?;
         // Set when the user asks to return to Ducky; the child keeps running.
         let mut detached = false;
         let mut exit = None;
@@ -247,18 +263,17 @@ impl PreparedNativeSession {
             // recreate its last frame before relaying any newly buffered output.
             // Modern terminals hold synchronized updates until the matching end
             // marker. Unsupported terminals safely ignore these sequences.
-            stdout.write_all(b"\x1b[?2026h")?;
             if restoring_screen {
-                stdout.write_all(b"\x1b[2J\x1b[H")?;
                 stdout.write_all(&self.screen_replay)?;
             }
             if !initial_screen.is_empty() {
                 self.remember_screen_output(&initial_screen);
                 stdout.write_all(&initial_screen)?;
             }
-            stdout.write_all(b"\x1b[?2026l")?;
-            stdout.flush().context("flushing prepared provider UI")?;
         }
+        write_native_hint(&mut stdout, size)?;
+        stdout.write_all(b"\x1b[?2026l")?;
+        stdout.flush().context("flushing prepared provider UI")?;
         #[cfg(unix)]
         let stdin_handle = std::io::stdin();
         #[cfg(unix)]
@@ -268,11 +283,13 @@ impl PreparedNativeSession {
         #[cfg(unix)]
         let mut input_buffer = [0_u8; 8192];
         while exit.is_none() || !output_closed {
+            let mut painted = false;
             loop {
                 match self.output.try_recv() {
                     Ok(bytes) => {
                         self.remember_screen_output(&bytes);
-                        stdout.write_all(&bytes).context("rendering provider UI")?
+                        stdout.write_all(&bytes).context("rendering provider UI")?;
+                        painted = true;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -280,6 +297,9 @@ impl PreparedNativeSession {
                         break;
                     }
                 }
+            }
+            if painted {
+                write_native_hint(&mut stdout, size)?;
             }
             stdout.flush().context("flushing provider UI")?;
 
@@ -316,6 +336,8 @@ impl PreparedNativeSession {
                     break;
                 }
                 if let Event::Resize(columns, rows) = input {
+                    size = (columns, rows);
+                    write_native_hint(&mut stdout, size)?;
                     self.master
                         .as_ref()
                         .context("provider PTY is unavailable")?
@@ -365,6 +387,7 @@ impl PreparedNativeSession {
                 let current_size = crossterm::terminal::size().unwrap_or(size);
                 if current_size != size {
                     size = current_size;
+                    write_native_hint(&mut stdout, size)?;
                     self.master
                         .as_ref()
                         .context("provider PTY is unavailable")?
@@ -388,6 +411,31 @@ impl PreparedNativeSession {
             success: exit.success(),
             code: i32::try_from(exit.exit_code()).ok(),
         }))
+    }
+}
+
+/// Reserve the last physical row for the way back to Ducky. Save the cursor
+/// and its rendition so the hint never becomes part of provider output.
+fn write_native_hint(output: &mut impl Write, (columns, rows): (u16, u16)) -> std::io::Result<()> {
+    if rows < 2 {
+        return Ok(());
+    }
+    let hint = " Ducky | Ctrl+B return to Ducky";
+    write!(
+        output,
+        "\x1b7\x1b[1;{}r\x1b[{};1H\x1b[0;7m\x1b[2K{}\x1b8",
+        rows - 1,
+        rows,
+        &hint[..hint.len().min(usize::from(columns))]
+    )
+}
+
+struct NativeTerminalGuard;
+
+impl Drop for NativeTerminalGuard {
+    fn drop(&mut self) {
+        // Native scroll margins must not constrain Ducky's next frame.
+        let _ = std::io::stdout().write_all(b"\x1b[?2026l\x1b[r\x1b[0m");
     }
 }
 
@@ -497,8 +545,8 @@ fn split_at_detach(data: &[u8]) -> (&[u8], bool) {
 
 fn pty_size((columns, rows): (u16, u16)) -> PtySize {
     PtySize {
-        rows,
-        cols: columns,
+        rows: rows.saturating_sub(1).max(1),
+        cols: columns.max(1),
         pixel_width: 0,
         pixel_height: 0,
     }
@@ -589,14 +637,23 @@ mod tests {
             args: vec!["-c".into(), "printf READY; read line".into()],
             environment: Vec::new(),
         };
-        let prepared = PreparedNativeSession::spawn(&spec, "fixture-id", Path::new("."), (80, 24))
-            .expect("spawn fixture PTY");
+        let mut prepared =
+            PreparedNativeSession::spawn(&spec, "fixture-id", Path::new("."), (80, 24))
+                .expect("spawn fixture PTY");
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !prepared.ready() && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(prepared.ready());
         assert!(prepared.matches(ProviderId::Claude, "fixture-id"));
+        assert!(!prepared.reassociate(ProviderId::Codex, "fixture-id", "canonical-id"));
+        assert!(prepared.reassociate(ProviderId::Claude, "fixture-id", "canonical-id"));
+        assert!(prepared.matches(ProviderId::Claude, "canonical-id"));
+        assert!(!prepared.matches(ProviderId::Claude, "fixture-id"));
+        assert!(
+            prepared.ready(),
+            "migration must retain the prepared live process"
+        );
     }
 
     #[test]
@@ -667,7 +724,7 @@ mod tests {
     fn builds_terminal_size_in_row_column_order() {
         let size = pty_size((120, 40));
         assert_eq!(size.cols, 120);
-        assert_eq!(size.rows, 40);
+        assert_eq!(size.rows, 39);
     }
 
     #[test]

@@ -85,7 +85,7 @@ impl ApprovalMode {
 /// composer is not showing, which is the failure [`apply`] exists to prevent.
 pub(crate) fn vibe_agent(mode: ApprovalMode) -> &'static str {
     match mode {
-        ApprovalMode::Ask => "default",
+        ApprovalMode::Ask => "ask",
         ApprovalMode::Plan => "plan",
         ApprovalMode::AcceptEdits => "accept-edits",
         ApprovalMode::AutoApprove => "auto-approve",
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn vibe_is_told_which_agent_to_be_in_every_mode() {
         for (mode, agent) in [
-            (ApprovalMode::Ask, "default"),
+            (ApprovalMode::Ask, "ask"),
             (ApprovalMode::Plan, "plan"),
             (ApprovalMode::AcceptEdits, "accept-edits"),
             (ApprovalMode::AutoApprove, "auto-approve"),

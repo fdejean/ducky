@@ -152,3 +152,476 @@ async fn ctrl_d_leaves_even_with_a_provider_running() {
         "Ctrl+D asked to leave, and the running turn did not veto it"
     );
 }
+
+#[tokio::test]
+async fn scrolling_during_a_turn_survives_its_completion() {
+    let answer = (0..100)
+        .map(|n| format!("new answer {n:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (fixture, _) = Fixture::new().answering_slowly(ProviderId::Claude, answer, SLOW);
+    let mut ducky = fixture.harness_sized(80, 24);
+    ducky.seed_prompts((0..60).map(|n| format!("older message {n:02}")));
+    ducky.type_text("keep working").await;
+    for _ in 0..4 {
+        ducky.queue_key_after(1, KeyCode::PageUp, KeyModifiers::NONE);
+    }
+    ducky.press(KeyCode::Enter).await;
+    let screen = ducky.text();
+    let oldest_visible = |frame: &str| {
+        frame
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("older message "))
+            .filter_map(|number| number.split_whitespace().next()?.parse::<usize>().ok())
+            .min()
+    };
+    let anchored = ducky
+        .frames()
+        .iter()
+        .filter_map(|frame| oldest_visible(frame))
+        .min()
+        .unwrap();
+    assert_eq!(
+        oldest_visible(&screen),
+        Some(anchored),
+        "appending 100 answer lines moved the older row being read: {screen}"
+    );
+    assert!(
+        screen.contains("older message"),
+        "scrolled history: {screen}"
+    );
+    assert!(
+        !screen.contains("new answer"),
+        "completion must not snap to the bottom: {screen}"
+    );
+    ducky.press_times(KeyCode::PageDown, 100).await;
+    assert!(
+        ducky.text().contains("new answer"),
+        "the answer remains reachable: {}",
+        ducky.text()
+    );
+}
+
+#[tokio::test]
+async fn slash_completion_opens_and_closes_the_agents_panel_during_a_turn() {
+    let (fixture, _) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "finished normally", SLOW);
+    let mut ducky = fixture.harness();
+    ducky.type_text("keep working").await;
+    for character in "/agen".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::Tab, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    ducky.queue_key_after(2, KeyCode::Esc, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    let screen = ducky.text();
+    assert!(
+        screen.contains("finished normally"),
+        "Esc closed the panel, leaving the turn running: {screen}"
+    );
+    assert!(!screen.contains("Request cancelled"), "{screen}");
+}
+
+#[tokio::test]
+async fn details_reveals_a_finished_subagent_while_the_primary_keeps_working() {
+    use ducky_cli::agent::event::{AgentPath, RunEvent};
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "primary answer", SLOW);
+    let path = AgentPath::root().child("explorer");
+    provider.narrate([
+        RunEvent::AgentSpawned {
+            path: path.clone(),
+            kind: Some("Explore".into()),
+            label: "inspect scrolling".into(),
+            prompt: None,
+            model: None,
+        },
+        RunEvent::Text {
+            path: path.clone(),
+            chunk: "subagent found the keyboard bug".into(),
+        },
+        RunEvent::AgentFinished { path },
+    ]);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("keep working").await;
+    for character in "/details thinking".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    let screen = ducky.text();
+    assert!(
+        screen.contains("subagent found the keyboard bug"),
+        "the collapsed agent can be inspected: {screen}"
+    );
+    assert!(screen.contains("primary answer"), "{screen}");
+    assert!(
+        ducky
+            .frames()
+            .iter()
+            .any(|frame| frame.contains("subagent found the keyboard bug")
+                && !frame.contains("primary answer")),
+        "the child was visible before the primary finished"
+    );
+}
+
+#[tokio::test]
+async fn switching_to_plan_restarts_with_the_plan_policy_and_prompt() {
+    use ducky_cli::provider::approval::ApprovalMode;
+    let (fixture, provider) = Fixture::new().answering_slowly(ProviderId::Claude, "planned", SLOW);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("investigate scrolling").await;
+    ducky.queue_key_after(1, KeyCode::BackTab, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert_eq!(provider.modes(), [ApprovalMode::Ask, ApprovalMode::Plan]);
+    let prompts = provider.prompts();
+    assert!(
+        prompts[1].contains("Plan mode: research and propose, do not act"),
+        "{prompts:?}"
+    );
+    assert!(ducky.text().contains("planned"), "{}", ducky.text());
+}
+
+#[tokio::test]
+async fn switching_to_auto_approve_unblocks_repeated_permission_requests() {
+    use ducky_cli::agent::{
+        event::{AgentPath, RunEvent},
+        interaction::{InteractionId, InteractionKind, InteractionRequest},
+    };
+    use ducky_cli::provider::approval::ApprovalMode;
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "tools finished", SLOW);
+    provider.narrate((0..3).map(|n| RunEvent::InteractionRequested {
+        path: AgentPath::root(),
+        request: InteractionRequest {
+            id: InteractionId(format!("permission-{n}")),
+            kind: InteractionKind::Approval {
+                title: "Approve tool call?".into(),
+                detail: "synthetic edit".into(),
+                allow_session: false,
+            },
+        },
+    }));
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("do the work").await;
+    for _ in 0..3 {
+        ducky.queue_key_after(1, KeyCode::BackTab, KeyModifiers::NONE);
+    }
+    tokio::time::timeout(Duration::from_secs(5), ducky.press(KeyCode::Enter))
+        .await
+        .expect("auto-approve must not remain blocked on permissions");
+    assert_eq!(
+        provider.modes(),
+        [ApprovalMode::Ask, ApprovalMode::AutoApprove]
+    );
+    let screen = ducky.text();
+    assert!(screen.contains("tools finished"), "{screen}");
+    assert!(!screen.contains("waiting on you"), "{screen}");
+}
+
+#[tokio::test]
+async fn leaving_plan_restarts_and_resumes_the_interrupted_session() {
+    use ducky_cli::agent::event::RunEvent;
+    use ducky_cli::provider::approval::ApprovalMode;
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "work completed", SLOW);
+    provider.narrate([RunEvent::Started {
+        session_id: Some("interrupted-session".into()),
+        model: None,
+    }]);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.press(KeyCode::BackTab).await;
+    ducky.type_text("implement the fix").await;
+    for _ in 0..2 {
+        ducky.queue_key_after(1, KeyCode::BackTab, KeyModifiers::NONE);
+    }
+    ducky.press(KeyCode::Enter).await;
+    assert_eq!(
+        provider.modes(),
+        [ApprovalMode::Plan, ApprovalMode::AutoApprove]
+    );
+    assert_eq!(
+        provider.resumes(),
+        [None, Some("interrupted-session".into())]
+    );
+    let prompts = provider.prompts();
+    assert!(
+        !prompts[1].contains("Plan mode: research and propose, do not act"),
+        "the old plan instruction must not constrain the restarted turn: {prompts:?}"
+    );
+    let store = fixture.store();
+    let chats = store
+        .recent_conversations(Some(fixture.working_directory()), 10)
+        .unwrap();
+    assert_eq!(chats.len(), 1);
+    let chat = store.load_conversation(&chats[0].id).unwrap();
+    assert_eq!(chat.turns.len(), 1, "a restart is still one user turn");
+    let answer = chat.turns[0].answer().unwrap();
+    assert_eq!(
+        answer.state,
+        ducky_cli::agent::tree::State::Done,
+        "restoring must select the completed attempt"
+    );
+    assert!(ducky.text().contains("work completed"), "{}", ducky.text());
+}
+
+#[tokio::test]
+async fn slash_menu_is_visible_before_the_provider_finishes() {
+    let (fixture, _) = Fixture::new().answering_slowly(ProviderId::Claude, "answer arrived", SLOW);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("keep working").await;
+    ducky.queue_key_after(1, KeyCode::Char('/'), KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky.frames().iter().any(|frame| frame.contains("commands")
+            && frame.contains("/status")
+            && !frame.contains("answer arrived")),
+        "slash suggestions must be painted during the turn"
+    );
+}
+
+#[tokio::test]
+async fn a_transport_error_settles_the_run_and_returns_the_keyboard() {
+    let (fixture, provider) = Fixture::new().answering_slowly(ProviderId::Claude, "unused", SLOW);
+    provider.fail_with("thread already has an active writer");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("test failure").await;
+    ducky.press(KeyCode::Enter).await;
+    let frame = ducky.text();
+    assert!(
+        frame.contains("Request failed") && frame.contains("active writer"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains("thinking"),
+        "failed run must not spin: {frame}"
+    );
+    ducky.type_text("next question").await;
+    assert_eq!(ducky.composer(), "next question");
+}
+
+#[tokio::test]
+async fn escape_dismisses_midturn_suggestions_before_cancelling_the_provider() {
+    let (fixture, _) = Fixture::new().answering_slowly(ProviderId::Claude, "still working", SLOW);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("keep working").await;
+    ducky.queue_key_after(1, KeyCode::Char('/'), KeyModifiers::NONE);
+    ducky.queue_key_after(2, KeyCode::Esc, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    let frame = ducky.text();
+    assert!(
+        frame.contains("still working"),
+        "closing suggestions cancelled the turn: {frame}"
+    );
+    assert!(
+        !frame.contains("/status"),
+        "suggestions stayed open: {frame}"
+    );
+    assert_eq!(
+        ducky.composer(),
+        "/",
+        "dismissing suggestions preserves the draft"
+    );
+}
+
+#[tokio::test]
+async fn agents_panel_reports_working_instead_of_selecting_during_a_turn() {
+    let (fixture, _) = Fixture::new().answering_slowly(ProviderId::Claude, "done later", SLOW);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("keep working").await;
+    for character in "/agents".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky.frames().iter().any(|frame| frame.contains("State")
+            && frame.contains("working")
+            && !frame.contains("selecting")
+            && !frame.contains("done later")),
+        "working state never reached the live panel"
+    );
+}
+
+#[tokio::test]
+async fn answering_an_approval_clears_waiting_status_while_work_continues() {
+    use ducky_cli::agent::{
+        event::{AgentPath, RunEvent},
+        interaction::{InteractionId, InteractionKind, InteractionRequest},
+    };
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "done later", SLOW);
+    provider.narrate([RunEvent::InteractionRequested {
+        path: AgentPath::root(),
+        request: InteractionRequest {
+            id: InteractionId("approval".into()),
+            kind: InteractionKind::Approval {
+                title: "Approve tool call?".into(),
+                detail: "synthetic edit".into(),
+                allow_session: false,
+            },
+        },
+    }]);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("keep working").await;
+    ducky.queue_key_after(1, KeyCode::Right, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    for character in "/agents".chars() {
+        ducky.queue_key_after(2, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(2, KeyCode::Enter, KeyModifiers::NONE);
+    tokio::time::timeout(Duration::from_secs(5), ducky.press(KeyCode::Enter))
+        .await
+        .expect("answer must unblock the provider");
+    assert!(
+        ducky.frames().iter().any(|frame| frame.contains("State")
+            && frame.contains("working")
+            && !frame.contains("waiting on you")
+            && !frame.contains("done later")),
+        "answered approval left the live panel waiting"
+    );
+}
+
+#[tokio::test]
+async fn a_second_escape_stops_the_turn_after_suggestions_are_dismissed() {
+    let (fixture, _) = Fixture::new().answering_slowly(ProviderId::Claude, "too late", SLOW);
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("keep working").await;
+    ducky.queue_key_after(1, KeyCode::Char('/'), KeyModifiers::NONE);
+    ducky.queue_key_after(2, KeyCode::Esc, KeyModifiers::NONE);
+    ducky.queue_key_after(3, KeyCode::Esc, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    let frame = ducky.text();
+    assert!(
+        frame.contains("Request cancelled"),
+        "second Esc must cancel: {frame}"
+    );
+    assert!(
+        !frame.contains("too late"),
+        "cancelled answer arrived: {frame}"
+    );
+    assert_eq!(ducky.composer(), "/");
+}
+
+#[tokio::test]
+async fn reported_tokens_update_before_the_answer_and_are_not_added_again_at_finish() {
+    use ducky_cli::{
+        agent::event::{AgentPath, RunEvent},
+        usage::UsageSample,
+    };
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "TOKEN-ANSWER-FINISHED", SLOW);
+    provider.narrate([
+        RunEvent::Usage {
+            path: AgentPath::root(),
+            sample: UsageSample {
+                input_tokens: 120,
+                cache_tokens: 30,
+                output_tokens: 7,
+                ..UsageSample::default()
+            },
+        },
+        RunEvent::Usage {
+            path: AgentPath::root(),
+            sample: UsageSample {
+                output_tokens: 5,
+                ..UsageSample::default()
+            },
+        },
+        // An unannounced child is discarded by the domain and must not affect
+        // the footer even though a provider emitted a usage-shaped event.
+        RunEvent::Usage {
+            path: AgentPath::root().child("unknown"),
+            sample: UsageSample {
+                output_tokens: 999,
+                ..UsageSample::default()
+            },
+        },
+    ]);
+    let mut ducky = fixture.harness_sized(100, 30);
+    for (prior_answers, (input, expected)) in [
+        ("first token turn", "in 150 · out 12"),
+        ("second token turn", "in 300 · out 24"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let previous_frames = ducky.frames().len();
+        ducky.type_text(input).await;
+        ducky.press(KeyCode::Enter).await;
+        assert!(
+            ducky.frames()[previous_frames..]
+                .iter()
+                .any(|frame| frame.contains(expected)
+                    && frame.matches("TOKEN-ANSWER-FINISHED").count() == prior_answers),
+            "reported token counts were hidden until completion"
+        );
+        assert!(
+            ducky.text().contains(expected),
+            "tokens were added twice or lost: {}",
+            ducky.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn fork_recounts_retained_turn_tokens_and_new_resets_them() {
+    use ducky_cli::{
+        agent::event::{AgentPath, RunEvent},
+        usage::UsageSample,
+    };
+    let (fixture, provider) = Fixture::new().answering(ProviderId::Claude, "token answer");
+    provider.narrate([RunEvent::Usage {
+        path: AgentPath::root(),
+        sample: UsageSample {
+            input_tokens: 100,
+            output_tokens: 10,
+            ..UsageSample::default()
+        },
+    }]);
+    let mut ducky = fixture.harness_sized(100, 40);
+    for prompt in ["first task", "second task", "/fork"] {
+        ducky.type_text(prompt).await;
+        ducky.press(KeyCode::Enter).await;
+    }
+    assert!(
+        ducky.text().contains("in 100 · out 10"),
+        "fork retained unrelated turn tokens: {}",
+        ducky.text()
+    );
+    assert_eq!(ducky.composer(), "second task");
+    ducky
+        .press_with(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        .await;
+    ducky.type_text("/new").await;
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky.text().contains("in 0 · out 0"),
+        "new retained old session tokens: {}",
+        ducky.text()
+    );
+}
+
+#[tokio::test]
+async fn a_model_selected_mid_turn_applies_to_the_next_prompt() {
+    let (fixture, claude) = Fixture::new()
+        .with_directory_trust(ducky_cli::trust::Trust::Trusted)
+        .answering_slowly(ProviderId::Claude, "first answer", SLOW);
+    let (fixture, mistral) = fixture.answering(ProviderId::Mistral, "second answer");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("first prompt").await;
+    for character in "/model mistral".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::Down, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert!(ducky.text().contains("first answer"), "{}", ducky.text());
+    assert!(ducky.composer().is_empty());
+    ducky.type_text("second prompt").await;
+    ducky.press(KeyCode::Enter).await;
+    assert!(ducky.text().contains("second answer"), "{}", ducky.text());
+    assert_eq!(claude.prompts().len(), 1);
+    assert_eq!(mistral.models(), vec![Some("devstral-small".into())]);
+}

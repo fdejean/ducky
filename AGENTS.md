@@ -87,6 +87,10 @@ bug; the key never reached it. `Harness::text` is the honest question. Reserve
 | `tests/e2e_turn.rs` | A prompt typed and sent comes back answered and recorded |
 | `tests/e2e_running.rs` | The keys that only exist while a provider is working |
 
+`Fixture::with_quota` seeds provider metadata before the interface is built;
+`Fixture::with_directory_trust` grants only in-memory fixture trust. Use those seams
+rather than probing a provider account or trust file to arrange a UI test.
+
 Fixtures replace the CLI adapters, disable native account/session probes with
 `Orchestrator::without_native_usage`, and use their own usage ledger for both reads
 and completed-turn writes. A panel refresh must never probe real credentials or
@@ -104,6 +108,15 @@ with `Harness::queue_key` — pressed keys go to the idle reader, queued ones to
 and needs `Fixture::answering_slowly`, because a turn that answers instantly never reaches
 a tick. Use `queue_key_after(1, ..)` for anything about the turn itself: the ticker's first
 tick fires before the provider has been asked anything.
+
+Mid-turn inspection commands run immediately; commands that replace the conversation,
+start another turn, or hand off the terminal remain queued. Panels keep keyboard
+ownership in both readers. Approval-mode changes stop and restart the active request
+with a fresh conversation snapshot, carrying its interrupted native session forward;
+a UI badge or auto-answer alone cannot change a running provider's sandbox or Plan preamble.
+`Harness::frames` exposes intermediate frames when an assertion must prove something
+was visible before the provider finished. `/details thinking` also unfolds completed
+sub-agents, whose stored collapse state otherwise hides their contents.
 
 A new test here is worth writing when a key means two things, or when a surface claims
 the keyboard. A test that presses one key and asserts one field belongs in `src/ui/`
@@ -174,6 +187,8 @@ The crate is layered, and the layers only point downwards. Every module carries 
 
     A second cautionary tale, because this too was written into this file as fact — "both transports carry the same payloads their one-shot modes emit". Codex's do not. `codex exec --json` says `agent_message` and `command_execution`; the app-server says `agentMessage` and `commandExecution`, adds items for the user's own message, and streams prose as deltas. The two were close enough to look identical and were wired together. **Nothing failed.** Every unrecognised item fell through the transcoder's "must be a tool call" arm, so the turn ran, the questions worked, the answer arrived — and the transcript showed a `✓ userMessage` tool, a `reasoning` tool spinning forever, and every command drawn twice. A test asserted the wiring and passed, because it fed the app-server transcoder an `exec --json` payload the app-server never sends. **Two formats being nearly the same is a reason to keep them apart, not to merge them**, and a fallback arm that renders the unknown will hide the mistake from everything except a screenshot.
   - **Narrate the end of the turn.** A transport owns its whole turn, so nothing above it knows when the turn is over — call `interactive::finish`, which sends `RunEvent::Finished`. All three transports forgot at once, and nothing failed there either: the runs simply kept their spinner and their "thinking" label forever, and never printed what they cost. `ChatProgress::RunFinished` settles a run the orchestrator knows has ended, but it is a backstop — only the run's own `Finished` knows whether it *succeeded*.
+  - Interactive child lifetime is shared by `interactive/process.rs`: each Unix provider owns a process group, cancellation stops its tool descendants, completed requests reap the child before another request can resume its writer, and stderr is drained with a bounded retained tail. An EOF before a protocol completion is a failure, never a successful empty answer. Keep stderr readers owned by the request too.
+  - Vibe 2.26 renamed its Ask agent to `ask` and hides Plan from the unified picker while still supporting explicit native Plan. ACP pins `VIBE_DEFAULT_AGENT=plan` for native Plan, then verifies and selects the advertised mode. Other modes are selected from the advertised list, including the older `default` Ask alias. A restored session can pin its old model above the startup environment, so modern ACP selects the requested advertised alias through `session/set_config_option` before prompting. Do not substitute a more permissive mode when one is missing.
   - The providers' asking policies are not degrees of one thing. Codex: `untrusted` asks before running an untrusted command (this is "ask each time"), while `on-request` only asks when the model wants out of the sandbox — a sandboxed turn under it asks nothing. Claude: `--permission-prompt-tool stdio` is what routes decisions to Ducky at all; without it Claude decides for itself.
   - `ExitPlanMode` is the one tool call that is really a question, and it is why `InteractionKind::PlanReview` exists. Rejecting a plan sends the user's feedback back as the denial message, so Claude re-plans instead of stopping.
 - `src/transcode/`: one state machine per **wire format**, translating it into `RunEvent`. **This is the layer that is supposed to be the only place parsing a provider's JSON** — see the debt note below. Each is tested against a real recorded stream in `tests/fixtures/streams/`; re-record those rather than hand-editing them.
@@ -192,6 +207,7 @@ The crate is layered, and the layers only point downwards. Every module carries 
   **Every collector here splits the decision from the I/O**, and each half is named: `activity::fold` folds rows `activity::read` fetched; `mod::sample` reads a run that `mod::capture` then records; `native::claude_windows` and `native::mistral_metadata` are the whole of what `claude` and `mistral` decide once the token, the network, and the session directory are out of the way. Keep new ones to that shape. It is not tidiness — the honesty rules below are *only* enforceable on the pure half. `capture` writes to the ledger in the user's data directory, so a test of the numbers going through it would spend its time inserting rows into whoever's machine ran it, and that is why these functions had no tests for so long while carrying the rule that a missing percentage is `unknown` rather than `0%`.
 - `src/history/`: each provider's own on-disk chat store behind one `ProviderHistory` trait, one reader per provider. This is the *other* kind of restore: prose only, and only that provider's half of the conversation.
 - `src/orchestrator.rs`: drives one turn end to end and narrates it as it goes — including re-routing it. A lead that reports itself out of quota (`provider::limits`) has not failed the turn: it goes into cooldown, and the turn is re-run by whoever routing picks instead. The cooldown is the whole mechanism — it stamps `ProviderStatus::cooldown_until`, and every routing rule already refuses an unavailable provider, so nothing in `routing/` needed to learn about quota exhaustion. A provider the user *locked* is never routed around; that is reported instead.
+  The successor also receives the interrupted attempt's normalized primary prose in an ephemeral snapshot, with an instruction to inspect work already done. Do not rebuild that context by parsing the raw event log again. The normalized narration is drained before announcing completion so final stream events cannot race the orchestrator backstop.
 - `src/store.rs`: Ducky's own records — the ledger of turns it ran (`SessionRecord`), and the conversations it is having, stored whole as JSON documents.
 - `src/confirm.rs`, `src/worktree.rs`: the non-interactive `ducky run` path. `confirm.rs` asks the user the y/N questions that path needs, and is the **only** module in the crate that reads stdin.
 
@@ -259,11 +275,14 @@ Treat provider output as an evolving external protocol:
 - Keep raw events available behind `/details`, not in the normal conversation.
 - Preserve stderr and exit status sufficiently for useful error messages. A provider explains a refusal on stderr and produces no answer, so a failure message built only from the answer stream is empty exactly when the reason is needed. Failures use `AgentOutput::failure_text`, which includes stderr; `display_text` hides it and is for answers.
 - Ensure cancellation terminates child processes and restores the terminal.
-- Pass model selection at the provider boundary. Standard CLIs use their model argument; Vibe currently uses `VIBE_ACTIVE_MODEL`, which it resolves against the `alias` field of the `[[models]]` entries in its own `~/.vibe/config.toml` and rejects outright otherwise ("Active model not found in configuration"). A Mistral catalog id is one of those aliases, not a Mistral API model name.
+- Pass model selection at the provider boundary. Standard CLIs use their model argument; Vibe uses `VIBE_ACTIVE_MODEL`, which it resolves against configured model aliases. Older versions reject a missing alias, while Vibe 2.26 can silently fall back; modern ACP therefore checks advertised aliases and selects the model explicitly before sending a prompt. A Mistral catalog id is a configured alias, not a Mistral API model name.
 - Never silently fall back from a user-locked exact model. Report the provider error clearly.
 
 A provider's own safety guard is not Ducky's to waive:
 
+- Git preflight validates the nearest `.git` marker and its metadata, including
+  worktree `commondir`; an empty marker is not version control, and a broken nested
+  repository must not inherit a parent repository’s protection.
 - Anything Ducky can predict a provider will do to an unvouched-for directory belongs in `src/trust/preflight.rs`, checked before a session is created or a request is spent. Codex refuses a directory git does not track (`TrustNeed::Refuses`), because its `workspace-write` edits could not be undone there. Vibe runs but drops the project's `AGENTS.md` (`TrustNeed::Degrades`). State the consequence each provider actually has; do not flatten them into one warning.
 - Put it to the user as a question, not a failed request: what will happen, why, and what they are agreeing to. Never bypass another tool's guard on the user's behalf, and never quietly. The prompt that raised the question rides on it, so answering resends the turn instead of making the user retype it.
 - An answer applies to the session. It reaches `~/.config/ducky/trust.toml` only when the user ticks "don't ask again": "yes, just this once" must never become "yes, forever". This is the split Vibe draws between `trusted_folders.toml` and `--trust`.

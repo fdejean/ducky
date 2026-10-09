@@ -1,9 +1,10 @@
-//! Isolated git worktrees for `ducky run`.
+//! Isolated git worktrees for interactive sessions and `ducky run`.
 //!
 //! A scripted run works in its own branch so its changes can be reviewed before
 //! they reach the primary checkout, and discarded without touching it.
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -11,18 +12,123 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command};
 use uuid::Uuid;
 
+fn git() -> Command {
+    let command = Command::new("git");
+    #[cfg(test)]
+    let command = {
+        let mut command = command;
+        command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE");
+        command
+    };
+    command
+}
+
 pub struct WorktreeManager {
     repo: PathBuf,
 }
 
+/// A session's durable directory choices, including its repository branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionWorktree {
+    pub original_directory: PathBuf,
+    /// The working directory, preserving a repository-relative subdirectory.
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+/// Creates a persistent session worktree without changing the original files.
+/// A missing git executable or non-repository directory has no worktree.
+pub async fn prepare_session(cwd: &Path, id: &str) -> Result<Option<SessionWorktree>> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+        "invalid session ID for worktree"
+    );
+    let Some(manager) = WorktreeManager::discover(cwd).await? else {
+        return Ok(None);
+    };
+    let original_directory = cwd.canonicalize().context("opening session directory")?;
+    let repo = manager.repo.canonicalize().context("opening repository")?;
+    let relative = original_directory
+        .strip_prefix(&repo)
+        .context("session directory is outside the repository")?;
+    let output = git()
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(&repo)
+        .output()
+        .await
+        .context("locating git metadata")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "could not locate git metadata: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let common = PathBuf::from(
+        String::from_utf8(output.stdout)
+            .context("git metadata path is not UTF-8")?
+            .trim(),
+    );
+    let root = common.join("ducky-worktrees").join(id);
+    let branch = format!("ducky/session-{id}");
+    let output = git()
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&root)
+        .arg("HEAD")
+        .current_dir(&repo)
+        .output()
+        .await
+        .context("creating session worktree")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "could not create session worktree: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut path = root;
+    // A dirty original can replace a committed symlink with a directory. Do
+    // not follow that old symlink out of the freshly checked-out worktree.
+    for component in relative.components() {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "worktree project path is not a regular directory: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Empty/untracked project subdirectories need not exist in HEAD.
+                std::fs::create_dir(&path).context("opening worktree project directory")?;
+            }
+            Err(error) => return Err(error).context("checking worktree project directory"),
+        }
+    }
+    Ok(Some(SessionWorktree {
+        original_directory,
+        path,
+        branch,
+    }))
+}
+
 impl WorktreeManager {
     pub async fn discover(cwd: &Path) -> Result<Option<Self>> {
-        let output = Command::new("git")
+        let output = match git()
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(cwd)
             .stderr(Stdio::null())
             .output()
-            .await?;
+            .await
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         if !output.status.success() {
             return Ok(None);
         }
@@ -39,7 +145,7 @@ impl WorktreeManager {
             .join(".ducky")
             .join("worktrees")
             .join(format!("{role}-{suffix}"));
-        let output = Command::new("git")
+        let output = git()
             .args(["worktree", "add", "-b", &branch])
             .arg(&path)
             .current_dir(&self.repo)
@@ -55,7 +161,7 @@ impl WorktreeManager {
     }
 
     pub async fn diff(&self, worktree: &Path) -> Result<String> {
-        let output = Command::new("git")
+        let output = git()
             .args(["diff", "--binary", "--no-ext-diff", "HEAD"])
             .current_dir(worktree)
             .output()
@@ -68,7 +174,7 @@ impl WorktreeManager {
         if patch.trim().is_empty() {
             return Ok(());
         }
-        let mut child = Command::new("git")
+        let mut child = git()
             .args(["apply", "--3way", "-"])
             .current_dir(&self.repo)
             .stdin(Stdio::piped())
@@ -89,5 +195,105 @@ impl WorktreeManager {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn command(cwd: &Path, args: &[&str]) {
+        let output = git().args(args).current_dir(cwd).output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn repository() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let template = temp.path().join("empty-template");
+        std::fs::create_dir(&template).unwrap();
+        command(
+            temp.path(),
+            &["init", "-q", "--template", template.to_str().unwrap()],
+        )
+        .await;
+        command(temp.path(), &["config", "user.name", "Ducky Test"]).await;
+        command(temp.path(), &["config", "user.email", "ducky@example.test"]).await;
+        temp
+    }
+
+    #[tokio::test]
+    async fn session_worktree_preserves_subdirectory_and_original_changes() {
+        let temp = repository().await;
+        let project = temp.path().join("nested/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("answer.txt"), "committed").unwrap();
+        command(temp.path(), &["add", "."]).await;
+        command(temp.path(), &["commit", "-qm", "initial"]).await;
+        std::fs::write(project.join("answer.txt"), "original draft").unwrap();
+        let worktree = prepare_session(&project, "session-one")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(worktree.original_directory, project);
+        assert!(worktree.path.ends_with("session-one/nested/project"));
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("answer.txt")).unwrap(),
+            "committed"
+        );
+        std::fs::write(worktree.path.join("answer.txt"), "isolated work").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project.join("answer.txt")).unwrap(),
+            "original draft"
+        );
+        assert!(
+            prepare_session(&project, "session-one").await.is_err(),
+            "existing work must not be overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path.join("answer.txt")).unwrap(),
+            "isolated work"
+        );
+        // Starting another session from a worktree uses the common git store.
+        let next = prepare_session(&worktree.path, "session-two")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.path.ends_with("session-two/nested/project"));
+    }
+
+    #[tokio::test]
+    async fn non_git_is_explicitly_absent_and_an_unborn_repository_reports_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            prepare_session(temp.path(), "plain")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(prepare_session(temp.path(), "../escape").await.is_err());
+        let repo = repository().await;
+        assert!(prepare_session(repo.path(), "unborn").await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_committed_symlink_cannot_redirect_the_worktree_project() {
+        let temp = repository().await;
+        let outside = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::os::unix::fs::symlink(outside.path(), &project).unwrap();
+        command(temp.path(), &["add", "project"]).await;
+        command(temp.path(), &["commit", "-qm", "initial"]).await;
+        std::fs::remove_file(&project).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        let error = prepare_session(&project, "symlink-project")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not a regular directory"));
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
     }
 }

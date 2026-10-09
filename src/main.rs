@@ -20,17 +20,37 @@ struct Cli {
     yes: bool,
     #[arg(
         value_name = "PATH",
-        global = true,
         help = "Project directory for the interactive TUI"
     )]
     path: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        conflicts_with = "path",
+        help = "Resume a saved Ducky session"
+    )]
+    resume: Option<String>,
+    #[arg(long, help = "Use the original directory for new interactive sessions")]
+    no_worktree: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
+impl Cli {
+    fn validate_options(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.command.is_none() || (self.resume.is_none() && !self.no_worktree),
+            "--resume and --no-worktree apply only to the interactive TUI"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Run one task through the provider workflow.
     Run {
+        #[arg(required = true, num_args = 1.., value_name = "TASK")]
         task: Vec<String>,
         #[arg(long)]
         agent: Option<ProviderId>,
@@ -57,7 +77,15 @@ enum ProviderCommands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let Cli { yes, path, command } = Cli::parse();
+    let cli = Cli::parse();
+    cli.validate_options()?;
+    let Cli {
+        yes,
+        path,
+        resume,
+        no_worktree,
+        command,
+    } = cli;
     // `config` is the one subcommand that must still work when the config file
     // is missing or unparseable, so it never builds an orchestrator. Every other
     // arm does, which is why this is lazy rather than hoisted.
@@ -72,7 +100,10 @@ async fn main() -> Result<()> {
             );
         }
         Some(Commands::Run { task, agent, cwd }) => {
-            let result = orchestrator()?.run(&task.join(" "), agent, &cwd).await?;
+            let prompt = task.join(" ");
+            anyhow::ensure!(!prompt.trim().is_empty(), "task must not be empty");
+            let cwd = project_directory(cwd)?;
+            let result = orchestrator()?.run(&prompt, agent, &cwd).await?;
             println!(
                 "\nSession: {}\nLead: {}\nIntegrated: {}",
                 result.session_id, result.decision.lead, result.integrated
@@ -90,11 +121,36 @@ async fn main() -> Result<()> {
             command: ProviderCommands::Doctor,
         }) => show_doctor(&orchestrator()?).await,
         None => {
-            let cwd = path.unwrap_or(std::env::current_dir()?).canonicalize()?;
-            ui::run(&orchestrator()?, cwd).await?;
+            let cwd = project_directory(path.unwrap_or(std::env::current_dir()?))?;
+            let receipt = ui::run_with_options(
+                &orchestrator()?,
+                cwd,
+                ui::StartupOptions {
+                    resume,
+                    worktrees: !no_worktree,
+                },
+            )
+            .await?;
+            if let Some(id) = receipt.session_id {
+                println!("Resume this session: ducky --resume {id}");
+            }
         }
     }
     Ok(())
+}
+
+/// Reject a file or missing path before initializing the terminal or providers.
+fn project_directory(path: PathBuf) -> Result<PathBuf> {
+    use anyhow::Context;
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("opening project directory {}", path.display()))?;
+    anyhow::ensure!(
+        canonical.is_dir(),
+        "project path is not a directory: {}",
+        path.display()
+    );
+    Ok(canonical)
 }
 
 /// Gathers what the doctor judges, and prints its judgement.
@@ -138,4 +194,86 @@ async fn show_status(orchestrator: &Orchestrator, sessions: bool) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, error::ErrorKind};
+
+    #[test]
+    fn command_graph_and_every_help_surface_are_valid() {
+        Cli::command().debug_assert();
+        for args in [
+            vec!["ducky", "--help"],
+            vec!["ducky", "run", "--help"],
+            vec!["ducky", "status", "--help"],
+            vec!["ducky", "config", "--help"],
+            vec!["ducky", "providers", "doctor", "--help"],
+        ] {
+            let error = Cli::try_parse_from(args)
+                .err()
+                .expect("help exits through clap");
+            assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+        }
+    }
+
+    #[test]
+    fn run_requires_a_task_and_keeps_the_project_path_out_of_its_arguments() {
+        assert!(Cli::try_parse_from(["ducky", "run"]).is_err());
+        let parsed = Cli::try_parse_from([
+            "ducky",
+            "run",
+            "fix",
+            "the",
+            "bug",
+            "--agent",
+            "codex",
+            "--cwd",
+            "/tmp/project",
+        ])
+        .unwrap();
+        assert!(parsed.path.is_none());
+        let Some(Commands::Run { task, agent, cwd }) = parsed.command else {
+            panic!("run was not parsed")
+        };
+        assert_eq!(task, ["fix", "the", "bug"]);
+        assert_eq!(agent, Some(ProviderId::Codex));
+        assert_eq!(cwd, PathBuf::from("/tmp/project"));
+        let interactive = Cli::try_parse_from(["ducky", "/tmp/project"]).unwrap();
+        assert_eq!(interactive.path, Some(PathBuf::from("/tmp/project")));
+    }
+
+    #[test]
+    fn a_project_file_is_rejected_before_the_tui_starts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = project_directory(file.path().to_path_buf()).unwrap_err();
+        assert!(error.to_string().contains("not a directory"));
+    }
+
+    #[test]
+    fn resume_and_worktree_options_apply_only_to_interactive_sessions() {
+        let resumed =
+            Cli::try_parse_from(["ducky", "--resume", "session-123", "--no-worktree"]).unwrap();
+        assert_eq!(resumed.resume.as_deref(), Some("session-123"));
+        assert!(resumed.no_worktree);
+        assert!(resumed.path.is_none());
+        assert!(Cli::try_parse_from(["ducky", "--resume", "session-123", "/tmp"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ducky", "--resume", "session-123", "status"])
+                .unwrap()
+                .validate_options()
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["ducky", "--no-worktree", "run", "task"])
+                .unwrap()
+                .validate_options()
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["ducky", "--yes", "run", "task"]).is_ok());
+        let direct = Cli::try_parse_from(["ducky", "--no-worktree", "/tmp"]).unwrap();
+        assert!(direct.no_worktree);
+        assert_eq!(direct.path, Some(PathBuf::from("/tmp")));
+    }
 }
