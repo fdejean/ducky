@@ -236,3 +236,34 @@ async fn a_failed_review_is_labelled_and_the_primary_answer_remains_restorable()
         ducky_cli::agent::tree::State::Done
     );
 }
+
+#[tokio::test]
+async fn a_reviewed_turn_records_both_providers_in_the_isolated_ledger() {
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "primary answer");
+    let (fixture, reviewer) = fixture.answering(ProviderId::Codex, "independent review");
+    let mut ui = fixture.harness_sized(120, 40);
+    for text in ["/use claude", "/review", "a small task"] {
+        ui.type_text(text).await;
+        ui.press(KeyCode::Enter).await;
+    }
+    let frame = ui.text();
+    assert!(
+        frame.contains("primary answer") && frame.contains("independent review"),
+        "{frame}"
+    );
+    let rows = ducky_cli::usage::summaries_at(&fixture.usage_database()).unwrap();
+    assert_eq!(rows.len(), 2);
+    for provider in [ProviderId::Claude, ProviderId::Codex] {
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.provider == provider)
+                .unwrap()
+                .requests,
+            1
+        );
+    }
+    assert_eq!(
+        reviewer.modes(),
+        [ducky_cli::provider::approval::ApprovalMode::Plan]
+    );
+}

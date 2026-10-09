@@ -137,6 +137,17 @@ impl Fixture {
         (self, scripted)
     }
 
+    /// Supply an isolated adapter with protocol or failure behavior of its own.
+    #[must_use]
+    pub fn with_adapter(
+        mut self,
+        adapter: std::sync::Arc<dyn crate::provider::AgentAdapter>,
+    ) -> Self {
+        self.adapters.insert(adapter.id(), adapter);
+        self.orchestrator = self.orchestrator.with_adapters(self.adapters.clone());
+        self
+    }
+
     /// A connection to the fixture's own usage ledger, for putting observed
     /// usage there before a panel reads it.
     #[must_use]
@@ -236,6 +247,11 @@ impl Fixture {
             app: App::new(&self.orchestrator, self.working_directory.clone()),
             screen: TestScreen::new(width, height),
         };
+        // Keyboard/frame assertions start after the welcome animation settles.
+        // Its unit tests exercise time explicitly; wall-clock bobbing must not
+        // make opening and closing a modal change an otherwise identical frame.
+        harness.app.startup_started_at =
+            std::time::Instant::now() - std::time::Duration::from_secs(2);
         harness.app.quota = self.quota.clone();
         harness.app.native_history = self.history.clone();
         // The geometry the scroll and jump keys read is measured during a draw,

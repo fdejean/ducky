@@ -674,14 +674,14 @@ impl<'a> App<'a> {
             // keeps that ending — including a failure, which this must never
             // overwrite with success.
             //
-            // It is a backstop rather than the mechanism: only the run's own
-            // `Finished` carries whether it succeeded, and only it arrives in
-            // order with the rest of the narration. Every transport still has to
-            // send one. This is here because all of them once forgot, and a
+            // The backstop carries the adapter's outcome after its narration
+            // has drained. Transports still send their own `Finished` in order
+            // with the rest of their events. This is here because all of them
+            // once forgot, and a
             // transcript that spins forever over finished work is too costly a
             // way to find that out again.
-            ChatProgress::RunFinished { role } => {
-                self.settle_run(role);
+            ChatProgress::RunFinished { role, success } => {
+                self.settle_run(role, success);
             }
             ChatProgress::FailingOver { failover } => {
                 // The abandoned run stays in the transcript exactly as it died.
@@ -746,13 +746,13 @@ impl<'a> App<'a> {
 
     /// Marks a run done if it never said so itself. A run that already reported
     /// its own outcome — success or failure — is left exactly as it reported it.
-    pub(super) fn settle_run(&mut self, role: RunRole) {
+    pub(super) fn settle_run(&mut self, role: RunRole, success: bool) {
         let entry = self.active_run.as_ref().and_then(|run| run.entry(role));
         if let Some(Entry::Run(run)) = entry.and_then(|entry| self.entries.get_mut(entry))
             && run.state == State::Running
         {
             run.apply(RunEvent::Finished {
-                success: true,
+                success,
                 exit_code: None,
             });
         }

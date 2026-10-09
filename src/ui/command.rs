@@ -215,7 +215,7 @@ impl<'a> App<'a> {
                 self.active_provider = None;
                 self.active_model = None;
                 self.reviewer_model = None;
-                self.activity = "Primary: idle  ·  Sub-agents: enabled".into();
+                self.activity = format!("Primary: idle  ·  Sub-agents: {}", if self.conversation.subagents { "enabled" } else { "off" });
                 self.status = "new conversation".into();
                 self.session_input_tokens = 0;
                 self.session_output_tokens = 0;
@@ -773,8 +773,11 @@ impl<'a> App<'a> {
         self.changed = None;
         self.prepared_session = None;
         self.detached_session = None;
-        self.active_provider = None;
-        self.active_model = None;
+        self.active_provider = self.conversation.last_provider();
+        self.active_model = self
+            .active_provider
+            .and_then(|provider| self.conversation.native_model(provider))
+            .cloned();
         self.reviewer_model = None;
         self.session_input_tokens = 0;
         self.session_output_tokens = 0;
@@ -788,7 +791,11 @@ impl<'a> App<'a> {
                 .session_output_tokens
                 .saturating_add(usage.output_tokens);
         }
-        self.session_selection = 0;
+        self.session_selection = self
+            .provider_sessions()
+            .iter()
+            .position(|session| Some(session.provider) == self.active_provider)
+            .unwrap_or_default();
         self.entries = entries_of(&self.conversation);
         self.save_conversation();
         self.set_draft(text);

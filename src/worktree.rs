@@ -31,6 +31,8 @@ fn git() -> Command {
 
 pub struct WorktreeManager {
     repo: PathBuf,
+    /// Every snapshot and child worktree uses the original commit.
+    base: String,
 }
 
 /// A session's durable directory choices, including its repository branch.
@@ -132,8 +134,17 @@ impl WorktreeManager {
         if !output.status.success() {
             return Ok(None);
         }
+        let repo = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        let base = checked_output(
+            git()
+                .args(["rev-parse", "--verify", "HEAD"])
+                .current_dir(&repo),
+            "reading the worktree base commit",
+        )
+        .await?;
         Ok(Some(Self {
-            repo: PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
+            repo,
+            base: String::from_utf8_lossy(&base.stdout).trim().to_owned(),
         }))
     }
 
@@ -148,6 +159,7 @@ impl WorktreeManager {
         let output = git()
             .args(["worktree", "add", "-b", &branch])
             .arg(&path)
+            .arg(&self.base)
             .current_dir(&self.repo)
             .output()
             .await?;
@@ -161,12 +173,43 @@ impl WorktreeManager {
     }
 
     pub async fn diff(&self, worktree: &Path) -> Result<String> {
-        let output = git()
-            .args(["diff", "--binary", "--no-ext-diff", "HEAD"])
-            .current_dir(worktree)
-            .output()
-            .await
-            .context("reading worktree diff")?;
+        // A private index snapshots the complete final tree, including new
+        // non-ignored files. Using the real index would stage the provider's
+        // work; diffing against its HEAD would lose anything it committed.
+        let temporary = tempfile::tempdir().context("creating a temporary Git index")?;
+        let index = temporary.path().join("index");
+        checked_output(
+            git()
+                .args(["read-tree", "HEAD"])
+                .current_dir(worktree)
+                .env("GIT_INDEX_FILE", &index),
+            "initializing the worktree snapshot",
+        )
+        .await?;
+        checked_output(
+            git()
+                .args(["add", "--all", "--", "."])
+                .current_dir(worktree)
+                .env("GIT_INDEX_FILE", &index),
+            "snapshotting worktree files",
+        )
+        .await?;
+        let output = checked_output(
+            git()
+                .args([
+                    "diff",
+                    "--cached",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    &self.base,
+                    "--",
+                ])
+                .current_dir(worktree)
+                .env("GIT_INDEX_FILE", &index),
+            "reading worktree diff",
+        )
+        .await?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
@@ -175,7 +218,9 @@ impl WorktreeManager {
             return Ok(());
         }
         let mut child = git()
-            .args(["apply", "--3way", "-"])
+            // Plain apply is atomic on conflict and leaves the user's index
+            // alone. --3way can write conflict markers before returning Err.
+            .args(["apply", "-"])
             .current_dir(&self.repo)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -196,6 +241,20 @@ impl WorktreeManager {
         }
         Ok(())
     }
+}
+
+async fn checked_output(command: &mut Command, operation: &str) -> Result<std::process::Output> {
+    let output = command
+        .output()
+        .await
+        .with_context(|| operation.to_owned())?;
+    if !output.status.success() {
+        bail!(
+            "{operation}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

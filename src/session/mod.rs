@@ -341,29 +341,42 @@ impl Conversation {
             .filter(|message| !message.text.is_empty())
             .collect::<Vec<_>>();
 
-        // Match the known conversation in order, taking the first occurrence
-        // after each match. Searching for the last matching text globally would
-        // swallow a genuinely new native turn that repeats an earlier answer.
-        // Commentary and the final answer may be separate native messages, so
-        // also compare their complete adjacent prose span.
-        let mut start = 0;
-        for expected in &known {
-            let expected_text = compact_prose(&expected.text);
-            let mut assistant_span = String::new();
-            for (index, message) in transcript.messages.iter().enumerate().skip(start) {
-                match message.role {
-                    ChatRole::User => assistant_span.clear(),
-                    ChatRole::Assistant => assistant_span.push_str(&compact_prose(&message.text)),
-                }
-                if message.role == expected.role
-                    && (compact_prose(&message.text) == expected_text
-                        || (message.role == ChatRole::Assistant && assistant_span == expected_text))
-                {
+        // A truncated native tail may begin halfway through a known turn.
+        // Require a complete ordered suffix, so an earlier repeated reply cannot
+        // advance the boundary past a genuinely new exchange. Keep the earliest
+        // complete match and the raw indices of split commentary/final messages.
+        let known = known
+            .iter()
+            .map(|message| (message.role, compact_prose(&message.text)))
+            .collect::<Vec<_>>();
+        let native = transcript
+            .messages
+            .iter()
+            .map(|message| (message.role, compact_prose(&message.text)))
+            .collect::<Vec<_>>();
+        let start = (1..=known.len().min(native.len()))
+            .rev()
+            .find_map(|length| {
+                let mut start = 0;
+                for (role, text) in &known[known.len() - length..] {
+                    let mut assistant_span = String::new();
+                    let index = native.iter().enumerate().skip(start).find_map(
+                        |(index, (native_role, native_text))| {
+                            match native_role {
+                                ChatRole::User => assistant_span.clear(),
+                                ChatRole::Assistant => assistant_span.push_str(native_text),
+                            }
+                            (*native_role == *role
+                                && (native_text == text
+                                    || (*role == ChatRole::Assistant && assistant_span == *text)))
+                                .then_some(index)
+                        },
+                    )?;
                     start = index + 1;
-                    break;
                 }
-            }
-        }
+                Some(start)
+            })
+            .unwrap_or_default();
         let mut pending = None;
         let mut added = Vec::new();
         for message in &transcript.messages[start..] {
@@ -435,29 +448,43 @@ impl Conversation {
     /// one, or the exact binding supplied by a provider-store restore. This
     /// also lets a stored native chat resume before its first assistant answer.
     pub fn native_session(&self, provider: ProviderId) -> Option<&str> {
+        if let Some(id) = self
+            .latest_answer(provider)
+            .and_then(|run| run.session_id.as_deref())
+        {
+            return Some(id);
+        }
+        // A restored chat has an explicit binding, even before its first answer
+        // or when its resumed response omits the ID. A newer reported identity
+        // invalidates that fallback; returning the old origin would lose context.
+        let origin = self
+            .native_origin
+            .as_ref()
+            .filter(|origin| origin.provider == provider)?;
+        let reported = self
+            .turns
+            .iter()
+            .rev()
+            .filter_map(Turn::answer)
+            .filter(|run| run.provider == provider)
+            .find_map(|run| run.session_id.as_deref());
+        reported
+            .is_none_or(|id| id == origin.session_id)
+            .then_some(origin.session_id.as_str())
+    }
+
+    /// The model the provider's most recent answer reported, if any.
+    pub fn native_model(&self, provider: ProviderId) -> Option<&ModelIdentity> {
+        self.latest_answer(provider)
+            .and_then(|run| run.root.model.as_ref())
+    }
+
+    fn latest_answer(&self, provider: ProviderId) -> Option<&AgentRun> {
         self.turns
             .iter()
             .rev()
-            .find_map(|turn| {
-                turn.answer()
-                    .filter(|run| run.provider == provider)
-                    .and_then(|run| run.session_id.as_deref())
-            })
-            .or_else(|| {
-                self.native_origin
-                    .as_ref()
-                    .filter(|origin| origin.provider == provider)
-                    .map(|origin| origin.session_id.as_str())
-            })
-    }
-
-    /// The model that provider last answered with here.
-    pub fn native_model(&self, provider: ProviderId) -> Option<&ModelIdentity> {
-        self.turns.iter().rev().find_map(|turn| {
-            turn.answer()
-                .filter(|run| run.provider == provider)
-                .and_then(|run| run.root.model.as_ref())
-        })
+            .filter_map(Turn::answer)
+            .find(|run| run.provider == provider)
     }
 
     /// Every provider that has served this conversation, oldest first. This is
@@ -1236,5 +1263,112 @@ mod tests {
                 .selection_for_provider_restore(ProviderId::Mistral)
                 .is_err()
         );
+    }
+    #[test]
+    fn a_turn_without_a_session_id_never_resumes_an_older_session() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "first",
+            ProviderId::Claude,
+            "first answer",
+        );
+        conversation.record(Turn::new(
+            "second".into(),
+            vec![AgentRun::restored(
+                ProviderId::Claude,
+                "second answer".into(),
+            )],
+        ));
+        assert_eq!(conversation.native_session(ProviderId::Claude), None);
+        assert_eq!(conversation.native_model(ProviderId::Claude), None);
+        let next = conversation.continue_with(ProviderId::Claude, "third");
+        assert!(next.resume.is_none());
+        assert!(next.prompt.contains("first answer"));
+        assert!(next.prompt.contains("second answer"));
+    }
+
+    #[test]
+    fn native_sync_matches_a_truncated_history_before_a_repeated_reply() {
+        let mut conversation = conversation();
+        answered(&mut conversation, "first", ProviderId::Codex, "Done");
+        answered(&mut conversation, "second", ProviderId::Codex, "Done");
+        let transcript = ChatTranscript {
+            summary: ChatSummary {
+                provider: ProviderId::Codex,
+                native_id: "codex-session".into(),
+                title: "first".into(),
+                working_directory: None,
+                updated_at: Utc::now(),
+                source: PathBuf::new(),
+            },
+            messages: [
+                (ChatRole::Assistant, "Done"),
+                (ChatRole::User, "third"),
+                (ChatRole::Assistant, "Done"),
+            ]
+            .into_iter()
+            .map(|(role, text)| ChatMessage {
+                role,
+                text: text.into(),
+            })
+            .collect(),
+            truncated: true,
+        };
+        let added = conversation.append_native_messages(&transcript);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].prompt, "third");
+        assert!(conversation.append_native_messages(&transcript).is_empty());
+    }
+    #[test]
+    fn a_native_origin_survives_an_idless_resumed_answer() {
+        let mut conversation = conversation();
+        conversation.native_origin = Some(NativeOrigin {
+            provider: ProviderId::Codex,
+            session_id: "codex-session".into(),
+        });
+        assert_eq!(
+            conversation.native_session(ProviderId::Codex),
+            Some("codex-session")
+        );
+        answered(&mut conversation, "first", ProviderId::Codex, "answer");
+        conversation.record(Turn::new(
+            "second".into(),
+            vec![AgentRun::restored(
+                ProviderId::Codex,
+                "idless answer".into(),
+            )],
+        ));
+        assert_eq!(
+            conversation
+                .continue_with(ProviderId::Codex, "third")
+                .resume
+                .as_deref(),
+            Some("codex-session")
+        );
+        assert!(conversation.native_model(ProviderId::Codex).is_none());
+    }
+
+    #[test]
+    fn an_idless_answer_never_resurrects_an_origin_before_a_newer_reported_session() {
+        let mut conversation = conversation();
+        conversation.native_origin = Some(NativeOrigin {
+            provider: ProviderId::Codex,
+            session_id: "old-origin".into(),
+        });
+        answered(
+            &mut conversation,
+            "new session",
+            ProviderId::Codex,
+            "answer",
+        );
+        conversation.record(Turn::new(
+            "second".into(),
+            vec![AgentRun::restored(
+                ProviderId::Codex,
+                "idless answer".into(),
+            )],
+        ));
+        assert!(conversation.native_session(ProviderId::Codex).is_none());
     }
 }

@@ -168,3 +168,72 @@ async fn native_restore_uses_its_recorded_project_and_rejects_a_missing_director
         }
     }
 }
+
+fn saved_provider_chain(fixture: &Fixture, providers: &[ProviderId]) {
+    use ducky_cli::{
+        agent::tree::AgentRun,
+        provider::metadata::ModelIdentity,
+        session::{Conversation, Turn},
+    };
+    let mut conversation = Conversation::new(fixture.working_directory().to_owned());
+    conversation.name = Some("Provider chain fixture".into());
+    for (index, provider) in providers.iter().enumerate() {
+        let mut run = AgentRun::restored(*provider, format!("answer {index}"));
+        run.session_id = Some(format!("{provider}-fixture"));
+        run.root.model = Some(ModelIdentity {
+            id: format!("{provider}-model"),
+            display_name: format!("Retained {provider}"),
+        });
+        conversation.record(Turn::new(format!("question {index}"), vec![run]));
+    }
+    fixture.store().save_conversation(&conversation).unwrap();
+}
+
+async fn restore_provider_chain(ui: &mut Harness<'_>) {
+    send(ui, "/resume").await;
+    ui.wait_for_history().await;
+    ui.type_text("Provider chain fixture").await;
+    ui.press(KeyCode::Enter).await;
+}
+
+#[tokio::test]
+async fn restore_selects_the_last_answering_provider_when_it_has_appeared_before() {
+    let fixture = Fixture::new();
+    saved_provider_chain(
+        &fixture,
+        &[ProviderId::Claude, ProviderId::Codex, ProviderId::Claude],
+    );
+    let mut ui = fixture.harness_sized(120, 40);
+    restore_provider_chain(&mut ui).await;
+    let frame = ui.text();
+    let strip = frame
+        .lines()
+        .find(|line| line.contains('●') && line.contains("Provider chain fixture"))
+        .unwrap();
+    assert!(strip.contains("● ○") && strip.contains("Claude"), "{frame}");
+    assert!(frame.contains("Retained claude"), "{frame}");
+}
+
+#[tokio::test]
+async fn fork_rebuilds_the_retained_provider_and_model_in_the_footer() {
+    let fixture = Fixture::new();
+    saved_provider_chain(
+        &fixture,
+        &[
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::Claude,
+            ProviderId::Codex,
+        ],
+    );
+    let mut ui = fixture.harness_sized(120, 40);
+    restore_provider_chain(&mut ui).await;
+    send(&mut ui, "/fork").await;
+    let frame = ui.text();
+    assert!(
+        frame
+            .lines()
+            .any(|line| line.trim_start().starts_with("claude / Retained claude")),
+        "{frame}"
+    );
+}

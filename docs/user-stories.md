@@ -70,7 +70,8 @@ renders through the same code as a provider's native sub-agent.
 **so that** I get a cross-check without asking two CLIs the same question by hand.
 
 Routing may nominate a reviewer alongside the lead. `/agents` enables, disables, or
-inspects this. The reviewer does not inherit the turn's approval mode.
+inspects this. The reviewer always runs in Plan (read-only) mode, independently of
+the primary turn's approval mode.
 
 `routing/mod.rs` (`RouteDecision::reviewer`) · `orchestrator.rs` · Command: `/agents`
 

@@ -232,9 +232,7 @@ impl<'a> App<'a> {
         }
         self.cwd = conversation.cwd.clone();
         self.workspace_ready = true;
-        self.input.clear();
-        self.cursor = 0;
-        self.anchor = None;
+        self.reset_draft();
         self.queued.clear();
         self.files.clear();
         self.pastes.clear();
@@ -273,7 +271,11 @@ impl<'a> App<'a> {
             .collect::<Vec<_>>()
             .join(" → ");
         self.conversation = conversation;
-        self.session_selection = self.provider_sessions().len().saturating_sub(1);
+        self.session_selection = self
+            .provider_sessions()
+            .iter()
+            .position(|session| Some(session.provider) == provider)
+            .unwrap_or_default();
         self.status_card(
             "Conversation restored",
             format!(

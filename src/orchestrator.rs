@@ -122,6 +122,7 @@ pub enum ChatProgress {
     },
     RunFinished {
         role: RunRole,
+        success: bool,
     },
     /// The lead ran out of quota and the turn is moving to another provider,
     /// which will be handed the conversation so far.
@@ -479,6 +480,11 @@ impl Orchestrator {
             conversation.selection = conversation
                 .selection_for_provider_restore(origin.provider)
                 .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                conversation.continue_with(origin.provider, input).resumes(),
+                "This restored {} chat cannot resume because its latest native session identifier is unavailable. Use /new to start a separate conversation.",
+                origin.provider,
+            );
         }
         let cwd = conversation.cwd.clone();
         let mut failovers: Vec<Failover> = Vec::new();
@@ -532,15 +538,9 @@ impl Orchestrator {
                     continue;
                 }
             };
-            notify(
-                &progress,
-                ChatProgress::RunFinished {
-                    role: RunRole::Primary,
-                },
-            );
             let (reviewer, reviewer_model) = self
-                .review(&decision, input, &cwd, trusted, &progress, &mut session)
-                .await?;
+                .review(&decision, input, &cwd, trusted, &progress)
+                .await;
             session.finish(SessionStatus::Complete)?;
             return Ok(ChatResult {
                 decision,
@@ -653,6 +653,13 @@ impl Orchestrator {
             )
             .await;
         let run = narration.finish().await;
+        notify(
+            progress,
+            ChatProgress::RunFinished {
+                role: RunRole::Primary,
+                success: output.as_ref().is_ok_and(|output| output.success),
+            },
+        );
         match output {
             Ok(output) if output.success => Ok(Attempt::Answered {
                 output,
@@ -757,7 +764,36 @@ impl Orchestrator {
         cwd: &Path,
         trusted: bool,
         progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
-        session: &mut SessionLifecycle<'_>,
+    ) -> (Option<AgentOutput>, Option<ResolvedModel>) {
+        match self
+            .try_review(decision, input, cwd, trusted, progress)
+            .await
+        {
+            Ok(review) => review,
+            Err(error) => {
+                let Some(provider) = decision.reviewer else {
+                    return (None, None);
+                };
+                let output = failed_review(provider, error, progress);
+                notify(
+                    progress,
+                    ChatProgress::RunFinished {
+                        role: RunRole::Reviewer,
+                        success: false,
+                    },
+                );
+                (Some(output), None)
+            }
+        }
+    }
+
+    async fn try_review(
+        &self,
+        decision: &RouteDecision,
+        input: &str,
+        cwd: &Path,
+        trusted: bool,
+        progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
     ) -> Result<(Option<AgentOutput>, Option<ResolvedModel>)> {
         // A reviewer is an enhancement, so one that cannot run here is dropped
         // rather than failing a primary run that is otherwise fine.
@@ -772,13 +808,7 @@ impl Orchestrator {
             provider,
             tier: ModelTier::Fast,
         };
-        let model = match self.catalog.resolve(&selection, provider) {
-            Ok(model) => model,
-            Err(error) => {
-                let _ = session.finish(SessionStatus::Failed);
-                return Err(error.into());
-            }
-        };
+        let model = self.catalog.resolve(&selection, provider)?;
         notify(
             progress,
             ChatProgress::RunStarting {
@@ -792,7 +822,6 @@ impl Orchestrator {
             "Act as an independent reviewer. Do not modify files. Review the primary agent's work for: {input}\nReport only concrete correctness, security, and testing issues."
         );
         let Some(adapter) = self.adapters.get(&provider) else {
-            let _ = session.finish(SessionStatus::Failed);
             bail!(
                 "{provider} was routed to review this work, but it is not configured, so it cannot be run.\nRun `ducky doctor` to see what this machine has."
             );
@@ -805,6 +834,7 @@ impl Orchestrator {
             .execute(
                 RunRequest::new(&review_prompt, cwd)
                     .review(true)
+                    .approval(crate::provider::approval::ApprovalMode::Plan)
                     .model(Some(&model.id))
                     .trusted(trusted),
                 narration.sink.take(),
@@ -813,43 +843,13 @@ impl Orchestrator {
         narration.finish().await;
         let output = match output {
             Ok(output) => output,
-            Err(error) => {
-                // Review is a separate opinion. Its transport failing must not
-                // throw away work the primary has already completed, or lose
-                // the native session needed for the next turn.
-                let reason = format!("Review failed: {error:#}");
-                notify(
-                    progress,
-                    ChatProgress::Event {
-                        role: RunRole::Reviewer,
-                        event: RunEvent::Text {
-                            path: Default::default(),
-                            chunk: reason.clone(),
-                        },
-                    },
-                );
-                notify(
-                    progress,
-                    ChatProgress::Event {
-                        role: RunRole::Reviewer,
-                        event: RunEvent::Finished {
-                            success: false,
-                            exit_code: None,
-                        },
-                    },
-                );
-                AgentOutput {
-                    provider,
-                    events: vec![crate::provider::AgentEvent::Stderr(reason)],
-                    success: false,
-                    exit_code: None,
-                }
-            }
+            Err(error) => failed_review(provider, error, progress),
         };
         notify(
             progress,
             ChatProgress::RunFinished {
                 role: RunRole::Reviewer,
+                success: output.success,
             },
         );
         Ok((Some(output), Some(model)))
@@ -969,21 +969,20 @@ impl Orchestrator {
                 lead.failure_text()
             );
         }
-        let review = if let Some(reviewer) = decision.reviewer {
-            let review_prompt = format!(
-                "Review the work for this task without modifying files: {prompt}\nReport correctness, security, and missing tests."
-            );
-            let output = self
-                .adapters
-                .get(&reviewer)
-                .context("reviewer adapter missing")?
-                .run(&review_prompt, &lead_dir, true)
-                .await?;
-            print_output(&output);
-            Some(output)
-        } else {
-            None
-        };
+        let (review, _) = self
+            .review(&decision, prompt, &lead_dir, false, &None)
+            .await;
+        if let Some(output) = &review {
+            if output.success {
+                print_output(output);
+            } else {
+                eprintln!(
+                    "Reviewer {} failed:\n{}\nThe primary result is retained.",
+                    output.provider,
+                    output.failure_text()
+                );
+            }
+        }
         let mut integrated = false;
         if let Some(ref manager) = manager {
             let diff = manager.diff(&lead_dir).await?;
@@ -1065,6 +1064,41 @@ fn native_resume_args(
             }
             args
         }
+    }
+}
+
+fn failed_review(
+    provider: ProviderId,
+    error: anyhow::Error,
+    progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
+) -> AgentOutput {
+    // Review is a separate opinion; its failure cannot undo completed work.
+    let reason = format!("Review failed: {error:#}");
+    notify(
+        progress,
+        ChatProgress::Event {
+            role: RunRole::Reviewer,
+            event: RunEvent::Text {
+                path: Default::default(),
+                chunk: reason.clone(),
+            },
+        },
+    );
+    notify(
+        progress,
+        ChatProgress::Event {
+            role: RunRole::Reviewer,
+            event: RunEvent::Finished {
+                success: false,
+                exit_code: None,
+            },
+        },
+    );
+    AgentOutput {
+        provider,
+        events: vec![crate::provider::AgentEvent::Stderr(reason)],
+        success: false,
+        exit_code: None,
     }
 }
 
@@ -1255,6 +1289,12 @@ mod tests {
             request: RunRequest<'_>,
             _events: Option<EventSink>,
         ) -> Result<AgentOutput> {
+            if request.review {
+                assert_eq!(
+                    request.approval,
+                    crate::provider::approval::ApprovalMode::Plan
+                );
+            }
             self.seen.lock().unwrap().push(request.prompt.to_owned());
             if let Some(reason) = &self.failure {
                 bail!("{reason}");
@@ -1340,6 +1380,39 @@ mod tests {
         };
         assert!(error.to_string().contains("belongs to mistral"));
         assert!(claude.prompts().is_empty());
+        assert!(mistral.prompts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restore_with_a_lost_newer_native_identity_never_starts_a_fresh_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let mistral = FakeProvider::new(ProviderId::Mistral, "must not run");
+        let orchestrator = Orchestrator::with_store(
+            Config::default(),
+            true,
+            Store::open_at(temp.path().join("test.db")).unwrap(),
+        )
+        .without_native_usage()
+        .with_adapters(adapters(vec![mistral.clone()]));
+        let mut conversation = answered_by(ProviderId::Mistral);
+        conversation.native_origin = Some(crate::session::NativeOrigin {
+            provider: ProviderId::Mistral,
+            session_id: "older-native-origin".into(),
+        });
+        conversation.record(Turn::new(
+            "later".into(),
+            vec![AgentRun::restored(
+                ProviderId::Mistral,
+                "answer without a native ID".into(),
+            )],
+        ));
+        let Err(error) = orchestrator
+            .chat(ChatRequest::new(&conversation, "continue"))
+            .await
+        else {
+            panic!("a native restore with an unavailable latest identity must not start over");
+        };
+        assert!(error.to_string().contains("cannot resume"));
         assert!(mistral.prompts().is_empty());
     }
 
@@ -1492,6 +1565,30 @@ mod tests {
             }
         }
         assert!(settled_failure, "the failed review must stop spinning");
+
+        let scripted = orchestrator
+            .run(
+                "audit this for security vulnerabilities",
+                Some(ProviderId::Claude),
+                &conversation.cwd,
+            )
+            .await
+            .expect("scripted review failure must also retain the primary result");
+        assert_eq!(scripted.lead.display_text(false), "the fix is complete");
+        assert!(
+            !scripted
+                .review
+                .expect("report failed scripted review")
+                .success
+        );
+        assert!(
+            orchestrator
+                .store
+                .recent_sessions(10)
+                .unwrap()
+                .iter()
+                .all(|session| session.status == SessionStatus::Complete)
+        );
     }
 
     /// The provider that has been serving the conversation keeps it, even when
