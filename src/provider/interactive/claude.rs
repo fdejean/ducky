@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, BufReader, Lines},
     process::{ChildStdin, ChildStdout},
 };
 
@@ -100,10 +100,7 @@ impl Session {
     }
 
     async fn send(&mut self, message: &Value) -> Result<()> {
-        self.stdin.write_all(message.to_string().as_bytes()).await?;
-        self.stdin.write_all(b"\n").await?;
-        self.stdin.flush().await?;
-        Ok(())
+        self.process.send(&mut self.stdin, message).await
     }
 }
 

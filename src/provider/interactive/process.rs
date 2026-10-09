@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::AsyncReadExt,
-    process::{Child, Command},
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStdin, Command},
     task::JoinHandle,
     time::{Duration, timeout},
 };
@@ -67,6 +67,27 @@ impl Process {
             #[cfg(unix)]
             group,
         }
+    }
+
+    /// Frame each request in one buffer. A provider may close stdin between
+    /// requests; retain its stderr explanation instead of exposing only EPIPE.
+    pub(super) async fn send(
+        &mut self,
+        stdin: &mut ChildStdin,
+        message: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let mut frame = serde_json::to_vec(message)?;
+        frame.push(b'\n');
+        let sent = async {
+            stdin.write_all(&frame).await?;
+            stdin.flush().await
+        }
+        .await;
+        if let Err(error) = sent {
+            let closed = self.closed("accepting a protocol message").await;
+            return Err(anyhow::Error::new(error).context(closed));
+        }
+        Ok(())
     }
 
     fn kill_group(&mut self) {
@@ -131,6 +152,45 @@ impl Drop for Process {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sending_to_an_exited_provider_retains_its_stderr() {
+        let mut child = Process::command("/bin/sh")
+            .args(["-c", "printf 'authentication expired\n' >&2; exit 23"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut process = Process::new(child);
+        // Waiting makes EPIPE deterministic rather than relying on scheduler
+        // timing between the protocol's opening request and its next message.
+        assert_eq!(process.child.wait().await.unwrap().code(), Some(23));
+        let error = process
+            .send(
+                &mut stdin,
+                &serde_json::json!({"type":"user","message":"local fixture"}),
+            )
+            .await
+            .unwrap_err();
+        let explanation = format!("{error:#}");
+        assert!(
+            explanation.contains("authentication expired"),
+            "{explanation}"
+        );
+        assert!(explanation.contains("exit:"), "{explanation}");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(
+            process.stderr.is_none(),
+            "failed sends must drain and release the diagnostics task"
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
