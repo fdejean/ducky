@@ -423,6 +423,16 @@ pub async fn run_turn(
         .context("app-server started no thread")?
         .to_owned();
 
+    // The RPC response is authoritative even when thread/started arrived
+    // during the handshake and was consumed by call(). Expose the binding
+    // before starting the turn so a user can safely take over this exact chat.
+    if let Some(events) = &events {
+        let _ = events.send(crate::agent::event::RunEvent::Started {
+            session_id: Some(thread_id.clone()),
+            model: None,
+        });
+    }
+
     let prompt = request.full_prompt();
 
     let mut start = json!({
@@ -809,6 +819,56 @@ mod tests {
         assert_eq!(params["cwd"], "/work");
         assert_eq!(params["approvalPolicy"], "untrusted");
         assert!(params.get("threadId").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn authoritative_thread_id_is_visible_before_turn_completion() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("fake-app-server");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r initialize
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r thread
+printf '%s\n' '{"method":"thread/started","params":{"thread":{"id":"early-thread"}}}'
+printf '%s\n' '{"id":2,"result":{"thread":{"id":"early-thread"}}}'
+read -r turn
+printf '%s\n' '{"id":3,"result":{"turn":{"id":"active-turn"}}}'
+read -r stop
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let request = run_turn(
+            executable.to_str().unwrap(),
+            RunRequest::new("synthetic prompt", temp.path()).approval(ApprovalMode::AutoApprove),
+            Some(events),
+            None,
+        );
+        tokio::pin!(request);
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                output = &mut request => panic!("synthetic turn unexpectedly ended: {output:?}"),
+                event = received.recv() => event,
+            }
+        })
+        .await
+        .expect("session ID was hidden until completion");
+        assert!(
+            matches!(event, Some(RunEvent::Started { session_id: Some(id), .. }) if id == "early-thread")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut request)
+                .await
+                .is_err(),
+            "the session must be visible while its request is still running"
+        );
     }
 
     /// This turn's notifications go to the app-server transcoder, and the two

@@ -413,7 +413,13 @@ Ducky stops drawing, the provider takes the screen over a PTY, and on exit Ducky
 inside a synchronized update — the shell underneath is never exposed between the two
 interfaces.
 
-Key: `Ctrl+O` · Command: `/session` · `provider/handoff.rs` · `ui/session.rs`
+The active provider is visible before the turn ends. `F3` (or `Down` from the last
+draft line) focuses its session strip; arrows choose, and `Esc` or `Up` returns to
+the draft. Once the provider reports a native ID, `Enter`, `Ctrl+O`, or `/session`
+stops the streaming request, saves its progress, and opens that exact session.
+Before the ID arrives, the turn continues and Ducky explains that it is starting.
+
+Keys: `F3`, `Ctrl+O` · Command: `/session` · `provider/handoff.rs` · `ui/session.rs` · `ui/chat.rs`
 
 ### 5.3 Start clean
 `/new` clears the conversation, the resume target, and the session token counters.

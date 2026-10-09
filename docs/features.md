@@ -136,7 +136,7 @@ features: `/exit` and `/q` for `/quit`; `/clear` for `/new`; `/keys` and `/?` fo
 |---|---|
 | `Shift+Tab` | Cycle how much a turn may do without asking |
 | `F2` | Cycle the effort: Frontier, Balanced, Fast |
-| `F3` | Focus provider sessions between turns, preserving the draft |
+| `F3` | Focus provider sessions, preserving the draft |
 | `Tab` | Complete the command or file being typed |
 | `@` | Name a file in the prompt, and see that it is really there |
 | `F1` | Show this list |
@@ -168,6 +168,11 @@ own the keyboard while they have it, and say so on screen.
 At the bottom of the transcript, `Down` from the last draft line focuses provider
 sessions. `F3` reaches them directly even with a draft or suggestions open; `←`/`→`
 choose a session, `Enter` opens its CLI, and `Up` or `Esc` returns to the draft.
+These keys also work during a turn. The active provider appears immediately as
+starting, then becomes available once it reports its native session ID. `Enter`,
+`Ctrl+O`, or `/session [provider]` stops the streaming request, saves its progress,
+and opens that exact native session. Before an ID arrives, Ducky keeps the turn
+running and explains that the session is still starting.
 
 ---
 

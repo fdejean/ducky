@@ -1391,7 +1391,7 @@ impl<'a> App<'a> {
             frame.render_widget(Paragraph::new(self.footer_text()), metrics);
         }
         if sessions.height > 0 {
-            frame.render_widget(Paragraph::new(self.sessions_line()), sessions);
+            frame.render_widget(Paragraph::new(self.sessions_line(sessions.width)), sessions);
         }
     }
 

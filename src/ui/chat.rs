@@ -30,12 +30,14 @@ enum RunningInput {
     Continue,
     Cancel,
     Restart,
+    Handoff(usize),
 }
 
-enum ChatWait {
+pub(super) enum ChatWait {
     Finished(Box<Result<ChatResult>>),
     Cancelled,
     Restart,
+    Handoff(super::session::ProviderSessionEntry),
 }
 
 /// The message a trust question interrupted, ready to be resent once answered.
@@ -158,46 +160,65 @@ impl<'a> App<'a> {
         // stale waiting.
         self.checkpoint = rewind::checkpoint(&self.cwd).await;
         match self.wait_for_chat(pending.input.clone(), screen).await? {
-            Some(Ok(result)) => {
+            ChatWait::Finished(result) if result.is_ok() => {
+                let result = (*result)?;
                 self.capture_changes().await;
                 self.finish_chat(result, pending.input, first_entry);
                 self.notify_turn_ended(started, "finished");
             }
-            Some(Err(error)) => match error.downcast_ref::<TrustRequest>() {
-                // Not a failure: nothing was spent. Either the user has a
-                // question to answer, or they already answered it and this
-                // provider cannot work here — which is an outcome, not a crash.
-                Some(request) => {
-                    if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
-                        self.status_card("Directory not trusted", request.declined());
-                        self.activity = "Primary: idle".into();
-                        self.status = "nothing was sent".into();
-                    } else {
-                        self.open_trust_dialog(request.clone(), Some(pending));
+            ChatWait::Finished(result) => {
+                let error = result.err().expect("success handled above");
+                match error.downcast_ref::<TrustRequest>() {
+                    // Not a failure: nothing was spent. Either the user has a
+                    // question to answer, or they already answered it and this
+                    // provider cannot work here — which is an outcome, not a crash.
+                    Some(request) => {
+                        if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+                            self.status_card("Directory not trusted", request.declined());
+                            self.activity = "Primary: idle".into();
+                            self.status = "nothing was sent".into();
+                        } else {
+                            self.open_trust_dialog(request.clone(), Some(pending));
+                        }
+                    }
+                    None => {
+                        // The card says what to do about it, not only what went
+                        // wrong. A failure whose only remedy is retyping the prompt
+                        // is a failure that reads as a dead end, and moving the work
+                        // to another subscription is the whole reason Ducky is here.
+                        self.status_card(
+                            "Request failed",
+                            format!(
+                                "{error:#}\n\n\
+                             /retry sends it again · /retry {} sends it to somebody else",
+                                self.other_provider()
+                            ),
+                        );
+                        self.activity =
+                            "Request failed · see the runs below for each agent's outcome".into();
+                        self.status = "failed".into();
+                        self.notify_turn_ended(started, "failed");
                     }
                 }
-                None => {
-                    // The card says what to do about it, not only what went
-                    // wrong. A failure whose only remedy is retyping the prompt
-                    // is a failure that reads as a dead end, and moving the work
-                    // to another subscription is the whole reason Ducky is here.
-                    self.status_card(
-                        "Request failed",
-                        format!(
-                            "{error:#}\n\n\
-                             /retry sends it again · /retry {} sends it to somebody else",
-                            self.other_provider()
-                        ),
-                    );
-                    self.activity =
-                        "Request failed · see the runs below for each agent's outcome".into();
-                    self.status = "failed".into();
-                    self.notify_turn_ended(started, "failed");
+            }
+            ChatWait::Handoff(target) => {
+                // The streaming future (and its process group) has been dropped
+                // before a native CLI is allowed to resume the same writer.
+                self.capture_changes().await;
+                self.record_turn(pending.input, first_entry);
+                self.activity = "Native CLI takeover · streaming request stopped".into();
+                self.status_card("Opening provider CLI", "Stopped the streaming request and saved its progress. Continue the task in the provider CLI; Ctrl-B returns to Ducky.");
+                if let Some(index) = self.provider_sessions().iter().position(|session| {
+                    session.provider == target.provider && session.native_id == target.native_id
+                }) {
+                    self.session_selection = index;
+                    self.open_session_at(index, screen).await;
                 }
-            },
+            }
+            ChatWait::Restart => unreachable!("restarts are handled inside wait_for_chat"),
             // Cancelled turns say nothing: the user stopped this one themselves,
             // so they are at the keyboard and already know.
-            None => {
+            ChatWait::Cancelled => {
                 self.status_card("Request cancelled", "The provider process was stopped.");
                 self.activity = "Request cancelled · active agents stopped".into();
                 self.status = "cancelled".into();
@@ -457,7 +478,7 @@ impl<'a> App<'a> {
         &mut self,
         input: String,
         screen: &mut dyn Screen,
-    ) -> Result<Option<Result<ChatResult>>> {
+    ) -> Result<ChatWait> {
         let mut conversation = self.conversation.clone();
         let mut prompt = input.clone();
         loop {
@@ -467,8 +488,9 @@ impl<'a> App<'a> {
                 .wait_for_chat_attempt(&conversation, &prompt, screen)
                 .await?
             {
-                ChatWait::Finished(result) => return Ok(Some(*result)),
-                ChatWait::Cancelled => return Ok(None),
+                outcome @ (ChatWait::Finished(_) | ChatWait::Cancelled | ChatWait::Handoff(_)) => {
+                    return Ok(outcome);
+                }
                 ChatWait::Restart => {
                     // Preserve the interrupted provider session and its work in
                     // the request snapshot. It is still one user turn on screen.
@@ -553,12 +575,20 @@ impl<'a> App<'a> {
                 _ = ticker.tick() => {
                     let input = self.running_cancel_requested(screen).await?;
                     if !matches!(input, RunningInput::Continue) {
+                        let handoff = match input {
+                            RunningInput::Handoff(index) => self.provider_sessions().get(index).cloned(),
+                            _ => None,
+                        };
+                        if matches!(input, RunningInput::Handoff(_)) && handoff.is_none() {
+                            continue;
+                        }
                         self.cancel_active_runs();
                         self.active_run = None;
                         self.interaction_dialog = None;
                         self.interaction_responses = None;
                         return Ok(match input {
                             RunningInput::Restart => ChatWait::Restart,
+                            RunningInput::Handoff(_) => ChatWait::Handoff(handoff.expect("validated session")),
                             RunningInput::Cancel => ChatWait::Cancelled,
                             RunningInput::Continue => unreachable!("handled above"),
                         });
@@ -813,6 +843,50 @@ impl<'a> App<'a> {
                             self.diff_key(key);
                             continue;
                         }
+                        if key.code == KeyCode::F(3) {
+                            self.focus_sessions();
+                            continue;
+                        }
+                        if key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL
+                        {
+                            let sessions = self.provider_sessions();
+                            let index = sessions
+                                .iter()
+                                .position(|session| Some(session.provider) == self.active_provider)
+                                .unwrap_or_else(|| sessions.len().saturating_sub(1));
+                            let input = self.running_handoff(index);
+                            if !matches!(input, RunningInput::Continue) {
+                                return Ok(input);
+                            }
+                            continue;
+                        }
+                        if self.composer_focus == ComposerFocus::Sessions {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Up => {
+                                    self.composer_focus = ComposerFocus::Input;
+                                    continue;
+                                }
+                                KeyCode::Left => {
+                                    self.session_selection =
+                                        self.session_selection.saturating_sub(1);
+                                    continue;
+                                }
+                                KeyCode::Right | KeyCode::Down => {
+                                    self.session_selection = (self.session_selection + 1)
+                                        .min(self.provider_sessions().len().saturating_sub(1));
+                                    continue;
+                                }
+                                KeyCode::Enter if key.modifiers.is_empty() => {
+                                    let input = self.running_handoff(self.session_selection);
+                                    if !matches!(input, RunningInput::Continue) {
+                                        return Ok(input);
+                                    }
+                                    continue;
+                                }
+                                // Editing returns to the draft in the same keypress.
+                                _ => self.composer_focus = ComposerFocus::Input,
+                            }
+                        }
                     }
                     if self.interaction_dialog.is_none()
                         && self.composer_focus != ComposerFocus::Queued
@@ -849,7 +923,11 @@ impl<'a> App<'a> {
                         RunningKey::Dialog => self.interaction_key(key),
                         RunningKey::Edit => self.edit_composer(key),
                         RunningKey::Queued => self.queued_key(key),
-                        RunningKey::Queue => self.submit_running(screen).await,
+                        RunningKey::Queue => {
+                            if let Some(index) = self.submit_running(screen).await {
+                                return Ok(RunningInput::Handoff(index));
+                            }
+                        }
                         RunningKey::CycleApproval => {
                             self.cycle_approval();
                             // The old question belongs to the request being
@@ -868,8 +946,10 @@ impl<'a> App<'a> {
                 // screen without a redraw here.
                 Event::Resize(columns, rows) => self.resize((columns, rows)),
                 Event::Mouse(mouse) => {
-                    if let super::mouse::MouseAction::SubmitModel = self.mouse(mouse) {
-                        self.submit_running(screen).await;
+                    if let super::mouse::MouseAction::SubmitModel = self.mouse(mouse)
+                        && let Some(index) = self.submit_running(screen).await
+                    {
+                        return Ok(RunningInput::Handoff(index));
                     }
                 }
                 _ => {}
@@ -913,6 +993,21 @@ impl<'a> App<'a> {
             (KeyCode::Down, modifiers) if modifiers.contains(KeyModifiers::ALT) => {
                 self.focus_next_message()
             }
+            (KeyCode::Up, KeyModifiers::NONE) if self.is_multiline() => self.move_line_up(),
+            (KeyCode::Down, KeyModifiers::NONE)
+                if self
+                    .input
+                    .chars()
+                    .skip(self.cursor)
+                    .any(|character| character == '\n') =>
+            {
+                self.move_line_down()
+            }
+            (KeyCode::Down, KeyModifiers::NONE)
+                if self.scroll == ScrollState::Follow && !self.provider_sessions().is_empty() =>
+            {
+                self.focus_sessions();
+            }
             (KeyCode::Up, modifiers) => self.scroll_by_hand(self.scroll_up(
                 if modifiers.contains(KeyModifiers::CONTROL) {
                     1
@@ -935,20 +1030,69 @@ impl<'a> App<'a> {
         }
     }
 
-    pub(super) async fn submit_running(&mut self, screen: &mut dyn Screen) {
+    fn running_handoff(&mut self, index: usize) -> RunningInput {
+        if self
+            .provider_sessions()
+            .get(index)
+            .is_some_and(|session| session.native_id.is_some())
+        {
+            RunningInput::Handoff(index)
+        } else {
+            self.status_card(
+                "Provider session starting",
+                "The provider has not exposed a resumable session ID yet. Keep working here and try again once it has started.",
+            );
+            RunningInput::Continue
+        }
+    }
+
+    pub(super) async fn submit_running(&mut self, screen: &mut dyn Screen) -> Option<usize> {
         let completions = self.completions();
         if !self.accept_model_completion(&completions) && self.enter_completes(&completions) {
             self.apply_completion(&completions);
-            return;
+            return None;
         }
         let input = self.input.trim().to_owned();
-        // Inspection can run beside a provider; new turns and terminal handoff wait.
+        let mut parts = input.split_whitespace();
+        if matches!(parts.next(), Some("/session" | "/enter")) {
+            let requested = match parts.next().map(str::parse::<ProviderId>) {
+                Some(Err(_)) => {
+                    self.reset_draft();
+                    self.status_card("Native session", "Choose claude, codex, or mistral.");
+                    return None;
+                }
+                Some(Ok(provider)) => Some(provider),
+                None => None,
+            };
+            self.reset_draft();
+            let sessions = self.provider_sessions();
+            if let Some(index) = sessions
+                .iter()
+                .rposition(|session| requested.is_none_or(|provider| session.provider == provider))
+            {
+                if sessions[index].native_id.is_some() {
+                    return Some(index);
+                }
+                self.status_card(
+                    "Provider session starting",
+                    "Waiting for the provider to report its session ID. The turn is still running.",
+                );
+            } else {
+                self.status_card(
+                    "Provider session unavailable",
+                    "No matching provider session is available yet. The turn is still running.",
+                );
+            }
+            return None;
+        }
+        // Inspection runs alongside the provider; new turns wait in the queue.
         if command_runs_during_turn(&input) {
             self.reset_draft();
             self.command(&input, screen).await;
         } else {
             self.queue_input();
         }
+        None
     }
 
     /// Send the drafted message anyway, mid-turn, by queueing it. A turn owns

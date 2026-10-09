@@ -625,3 +625,314 @@ async fn a_model_selected_mid_turn_applies_to_the_next_prompt() {
     assert_eq!(claude.prompts().len(), 1);
     assert_eq!(mistral.models(), vec![Some("devstral-small".into())]);
 }
+
+#[tokio::test]
+async fn f3_reaches_sessions_during_a_turn_and_escape_keeps_it_running() {
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "completed", SLOW);
+    let mut ducky = fixture.harness_sized(140, 40);
+    ducky.type_text("first request").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("second request").await;
+    for character in "/model".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::F(3), KeyModifiers::NONE);
+    ducky.queue_key_after(2, KeyCode::Esc, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky
+            .frames()
+            .iter()
+            .any(|frame| frame.contains("←/→ choose") && frame.contains("/model")),
+        "sessions never received focus during the turn"
+    );
+    assert_eq!(provider.prompts().len(), 2);
+    assert!(ducky.text().contains("completed"));
+    assert_eq!(ducky.composer(), "/model");
+}
+
+#[tokio::test]
+async fn down_from_a_multiline_draft_reaches_sessions_during_a_turn() {
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "completed", SLOW);
+    let mut ducky = fixture.harness_sized(140, 40);
+    ducky.type_text("first request").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("second request").await;
+    for character in "draft".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::ALT);
+    for character in "second line".chars() {
+        ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    ducky.queue_key_after(1, KeyCode::Up, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Down, KeyModifiers::NONE);
+    ducky.queue_key_after(2, KeyCode::Down, KeyModifiers::NONE);
+    ducky.queue_key_after(3, KeyCode::Up, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky
+            .frames()
+            .iter()
+            .any(|frame| frame.contains("←/→ choose")),
+        "last-line Down did not focus sessions during the turn"
+    );
+    assert_eq!(provider.prompts().len(), 2);
+    assert_eq!(ducky.composer(), "draft\nsecond line");
+    assert!(ducky.text().contains("completed"));
+}
+
+#[tokio::test]
+async fn keyboard_takeover_opens_the_active_native_session_before_its_answer() {
+    use ducky_cli::agent::event::RunEvent;
+    for action in ["shortcut", "strip", "/session", "/enter claude"] {
+        let (fixture, provider) = Fixture::new().answering_slowly(
+            ProviderId::Claude,
+            "late answer must not arrive",
+            SLOW,
+        );
+        provider.narrate([RunEvent::Started {
+            session_id: Some("active-native-session".into()),
+            model: None,
+        }]);
+        let mut ducky = fixture.harness_sized(140, 40);
+        ducky.type_text("working request").await;
+        if action == "shortcut" {
+            ducky.queue_key_after(1, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        } else if action == "strip" {
+            for character in "draft preserved".chars() {
+                ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+            }
+            ducky.queue_key_after(1, KeyCode::F(3), KeyModifiers::NONE);
+            ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+        } else {
+            for character in action.chars() {
+                ducky.queue_key_after(1, KeyCode::Char(character), KeyModifiers::NONE);
+            }
+            ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        ducky.press(KeyCode::Enter).await;
+        assert_eq!(
+            ducky.native_handoffs(),
+            &[(ProviderId::Claude, "active-native-session".to_owned())]
+        );
+        assert!(!ducky.text().contains("late answer must not arrive"));
+        assert_eq!(provider.prompts().len(), 1);
+        let saved = fixture
+            .store()
+            .recent_conversations(None, 1)
+            .unwrap()
+            .pop()
+            .expect("interrupted session saved");
+        let saved = fixture.store().load_conversation(&saved.id).unwrap();
+        assert_eq!(
+            saved.native_session(ProviderId::Claude),
+            Some("active-native-session")
+        );
+        if action == "strip" {
+            assert_eq!(ducky.composer(), "draft preserved");
+        }
+    }
+}
+
+#[tokio::test]
+async fn trying_a_native_takeover_before_the_session_id_arrives_keeps_work_running() {
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "answer arrived normally", SLOW);
+    let mut ducky = fixture.harness_sized(140, 40);
+    ducky.type_text("working request").await;
+    ducky.queue_key_after(1, KeyCode::F(3), KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    ducky.queue_key_after(2, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    ducky.press(KeyCode::Enter).await;
+    assert!(ducky.native_handoffs().is_empty());
+    assert!(
+        ducky
+            .frames()
+            .iter()
+            .any(|frame| frame.contains("Provider session starting"))
+    );
+    assert!(ducky.text().contains("answer arrived normally"));
+    assert_eq!(provider.prompts().len(), 1);
+}
+
+#[tokio::test]
+async fn session_arrows_choose_an_older_provider_while_another_is_running() {
+    use ducky_cli::agent::event::RunEvent;
+    let (fixture, claude) = Fixture::new().answering(ProviderId::Claude, "first answer");
+    claude.narrate([RunEvent::Started {
+        session_id: Some("claude-session".into()),
+        model: None,
+    }]);
+    let (fixture, codex) = fixture.answering_slowly(ProviderId::Codex, "late codex answer", SLOW);
+    codex.narrate([RunEvent::Started {
+        session_id: Some("codex-session".into()),
+        model: None,
+    }]);
+    let mut ducky = fixture.harness_sized(140, 40);
+    ducky.type_text("/use claude").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("first request").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("/use codex").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("second request").await;
+    ducky.queue_key_after(1, KeyCode::F(3), KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Left, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Right, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Left, KeyModifiers::NONE);
+    ducky.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+    ducky.press(KeyCode::Enter).await;
+    assert_eq!(
+        ducky.native_handoffs(),
+        &[(ProviderId::Claude, "claude-session".to_owned())]
+    );
+    assert!(!ducky.text().contains("late codex answer"));
+    assert_eq!(codex.prompts().len(), 1);
+}
+
+fn seed_two_provider_history(fixture: &Fixture) {
+    use ducky_cli::{
+        agent::tree::AgentRun,
+        session::{Conversation, Turn},
+    };
+    let mut conversation = Conversation::new(fixture.working_directory().to_path_buf());
+    conversation.name = Some("Previous provider exchanges".into());
+    for (provider, native_id) in [
+        (ProviderId::Claude, "old-claude"),
+        (ProviderId::Codex, "old-codex"),
+    ] {
+        let mut run = AgentRun::restored(provider, format!("previous {provider} answer"));
+        run.session_id = Some(native_id.into());
+        conversation.record(Turn::new(format!("previous {provider} request"), vec![run]));
+    }
+    fixture.store().save_conversation(&conversation).unwrap();
+}
+
+async fn restore_previous_provider_history(ui: &mut ducky_cli::ui::harness::Harness<'_>) {
+    ui.type_text("/resume").await;
+    ui.press(KeyCode::Enter).await;
+    ui.wait_for_history().await;
+    ui.type_text("Previous provider exchanges").await;
+    ui.press(KeyCode::Enter).await;
+    ui.type_text("/use claude").await;
+    ui.press(KeyCode::Enter).await;
+}
+
+#[tokio::test]
+async fn native_takeover_defaults_to_active_primary_after_returning_to_an_earlier_provider() {
+    use ducky_cli::agent::event::RunEvent;
+    for shortcut in [true, false] {
+        let (fixture, provider) =
+            Fixture::new().answering_slowly(ProviderId::Claude, "too late", SLOW);
+        provider.narrate([RunEvent::Started {
+            session_id: Some("fresh-claude".into()),
+            model: None,
+        }]);
+        seed_two_provider_history(&fixture);
+        let mut ui = fixture.harness_sized(160, 40);
+        restore_previous_provider_history(&mut ui).await;
+        ui.type_text("return to the first provider").await;
+        if shortcut {
+            ui.queue_key_after(1, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        } else {
+            ui.queue_key_after(1, KeyCode::F(3), KeyModifiers::NONE);
+            ui.queue_key_after(1, KeyCode::Enter, KeyModifiers::NONE);
+        }
+        ui.press(KeyCode::Enter).await;
+        assert_eq!(
+            ui.native_handoffs(),
+            &[(ProviderId::Claude, "fresh-claude".to_owned())]
+        );
+        assert!(!ui.text().contains("too late"));
+    }
+}
+
+#[tokio::test]
+async fn a_new_active_run_cannot_offer_an_older_providers_native_id_before_started() {
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "new answer completed", SLOW);
+    seed_two_provider_history(&fixture);
+    let mut ui = fixture.harness_sized(160, 40);
+    restore_previous_provider_history(&mut ui).await;
+    ui.type_text("new context for claude").await;
+    ui.queue_key_after(1, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    ui.press(KeyCode::Enter).await;
+    assert!(
+        ui.native_handoffs().is_empty(),
+        "an old session was exposed as the current request"
+    );
+    assert!(
+        ui.frames()
+            .iter()
+            .any(|frame| frame.contains("Provider session starting"))
+    );
+    assert!(ui.text().contains("new answer completed"));
+    assert_eq!(
+        provider.resumes(),
+        vec![None],
+        "this request was a fresh context handoff"
+    );
+}
+
+#[tokio::test]
+async fn native_takeover_during_review_opens_the_primary_conversation() {
+    use ducky_cli::agent::event::RunEvent;
+    let (fixture, primary) = Fixture::new().answering(ProviderId::Claude, "primary work completed");
+    primary.narrate([RunEvent::Started {
+        session_id: Some("primary-native".into()),
+        model: None,
+    }]);
+    let (fixture, reviewer) =
+        fixture.answering_slowly(ProviderId::Codex, "review should be interrupted", SLOW);
+    reviewer.narrate([RunEvent::Started {
+        session_id: Some("review-native".into()),
+        model: None,
+    }]);
+    let mut ui = fixture.harness_sized(160, 40);
+    for command in ["/use claude", "/review"] {
+        ui.type_text(command).await;
+        ui.press(KeyCode::Enter).await;
+    }
+    ui.type_text("review this task").await;
+    ui.queue_key_after(1, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    ui.press(KeyCode::Enter).await;
+    assert_eq!(
+        reviewer.prompts().len(),
+        1,
+        "the takeover must occur during review"
+    );
+    assert_eq!(
+        ui.native_handoffs(),
+        &[(ProviderId::Claude, "primary-native".to_owned())]
+    );
+    assert!(ui.text().contains("primary work completed"));
+    assert!(!ui.text().contains("review should be interrupted"));
+}
+
+#[tokio::test]
+async fn narrow_session_strip_keeps_the_live_takeover_key_visible() {
+    use ducky_cli::agent::event::RunEvent;
+    let (fixture, provider) =
+        Fixture::new().answering_slowly(ProviderId::Claude, "completed", SLOW);
+    provider.narrate([RunEvent::Started {
+        session_id: Some("live-session".into()),
+        model: None,
+    }]);
+    let mut ui = fixture.harness_sized(80, 24);
+    ui.type_text("a long prompt whose title would otherwise push the action off the screen")
+        .await;
+    ui.queue_key_after(1, KeyCode::F(3), KeyModifiers::NONE);
+    ui.press(KeyCode::Enter).await;
+    assert!(
+        ui.frames().iter().any(|frame| frame.lines().any(|line| {
+            line.contains("running")
+                && line.contains("Enter takes over")
+                && line.contains("Ctrl-B returns")
+        })),
+        "the native action must be visible at 80 columns"
+    );
+    assert!(ui.text().contains("completed"));
+}

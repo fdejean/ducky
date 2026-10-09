@@ -82,10 +82,7 @@ pub(super) fn command_runs_during_turn(input: &str) -> bool {
 pub(super) const KEYS: &[(&str, &str)] = &[
     ("Shift+Tab", "Cycle how much a turn may do without asking"),
     ("F2", "Cycle the effort: Frontier, Balanced, Fast"),
-    (
-        "F3",
-        "Focus provider sessions between turns, preserving the draft",
-    ),
+    ("F3", "Focus provider sessions, preserving the draft"),
     ("Tab", "Complete the command or file being typed"),
     (
         "@",

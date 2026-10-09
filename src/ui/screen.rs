@@ -48,6 +48,12 @@ pub(crate) trait Screen {
     /// takes stdin.
     fn suspend(&mut self);
 
+    /// A test screen records native launches without opening a process or TTY.
+    /// Real screens return false, leaving the native PTY in charge of I/O.
+    fn capture_native_handoff(&mut self, _provider: crate::ProviderId, _native_id: &str) -> bool {
+        false
+    }
+
     /// Every input event waiting right now, without blocking.
     ///
     /// The keyboard is part of the terminal, and it needs a seam for the same
@@ -116,6 +122,7 @@ pub struct TestScreen {
     /// How many times the screen was handed to another program and taken back.
     pub suspends: usize,
     pub resumes: usize,
+    pub native_handoffs: Vec<(crate::ProviderId, String)>,
     /// Painted frames, including those produced inside a running turn.
     pub frames: Vec<String>,
     /// Input a test has queued for a turn in flight to pick up, each with the
@@ -131,6 +138,7 @@ impl TestScreen {
                 .expect("a TestBackend cannot fail to initialise"),
             suspends: 0,
             resumes: 0,
+            native_handoffs: Vec::new(),
             frames: Vec::new(),
             pending: Vec::new(),
         }
@@ -191,6 +199,10 @@ impl TestScreen {
 
 #[cfg(any(test, feature = "harness"))]
 impl Screen for TestScreen {
+    fn capture_native_handoff(&mut self, provider: crate::ProviderId, native_id: &str) -> bool {
+        self.native_handoffs.push((provider, native_id.to_owned()));
+        true
+    }
     fn render(&mut self, draw: &mut dyn FnMut(&mut Frame)) -> std::io::Result<()> {
         // `TestBackend`'s error type is `Infallible`: painting into memory
         // cannot fail, so there is nothing here to convert into an `io::Error`.

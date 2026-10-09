@@ -457,6 +457,11 @@ pub struct Harness<'a> {
 }
 
 impl Harness<'_> {
+    /// Native CLI offers recorded without launching a provider or touching a TTY.
+    pub fn native_handoffs(&self) -> &[(crate::ProviderId, String)] {
+        &self.screen.native_handoffs
+    }
+
     /// Clipboard requests recorded by this isolated interface; never the desktop clipboard.
     pub fn clipboard_offers(&self) -> &[String] {
         &self.app.clipboard_offers

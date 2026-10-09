@@ -36,8 +36,8 @@ impl<'a> App<'a> {
             self.status_card(
                 "Provider session",
                 requested.map_or_else(
-                    || "No completed provider session is available yet.".into(),
-                    |provider| format!("No completed {provider} session is available yet."),
+                    || "No provider session is available yet.".into(),
+                    |provider| format!("No {provider} session is available yet."),
                 ),
             );
             return;
@@ -75,6 +75,11 @@ impl<'a> App<'a> {
                 return;
             }
         };
+        if screen.capture_native_handoff(session.provider, native_id) {
+            self.status = format!("resuming {} session", session.provider);
+            let _ = screen.render(&mut |frame| self.draw(frame));
+            return;
+        }
         let detached_matches = self
             .detached_session
             .as_ref()
@@ -241,6 +246,9 @@ impl<'a> App<'a> {
     }
 
     pub(super) fn prewarm_session(&mut self, index: usize) {
+        if self.active_run.is_some() {
+            return;
+        }
         let Some(session) = self.provider_sessions().get(index).cloned() else {
             return;
         };
@@ -306,13 +314,14 @@ impl<'a> App<'a> {
             })
     }
 
-    /// The provider sessions behind this conversation, oldest first.
+    /// The provider sessions behind this conversation, with the active primary last.
     ///
     /// Derived from the conversation rather than kept beside it: a conversation
     /// that failed over has two, and which providers have served it is something
     /// the conversation already knows. Nothing here is a second copy of that.
     pub(super) fn provider_sessions(&self) -> Vec<ProviderSessionEntry> {
-        self.conversation
+        let mut sessions: Vec<_> = self
+            .conversation
             .providers()
             .into_iter()
             .map(|provider| {
@@ -335,10 +344,55 @@ impl<'a> App<'a> {
                         .unwrap_or_else(|| self.restored_model(provider)),
                 }
             })
-            .collect()
+            .collect();
+        // Active runs already own the provider-reported identity. Expose it as
+        // soon as it arrives, without inventing a second conversation record.
+        if let Some(active) = &self.active_run
+            && let Some(index) = active.primary
+            && let Some(Entry::Run(run)) = self.entries.get(index)
+        {
+            let native_id = run.session_id.clone();
+            let title = if self.conversation.is_empty() {
+                self.entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        Entry::User { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.conversation.title())
+            } else {
+                self.conversation.title()
+            };
+            let session = ProviderSessionEntry {
+                provider: run.provider,
+                native_id: native_id.clone(),
+                title: compact_title(title, 28),
+                status: if native_id.is_some() {
+                    "running"
+                } else {
+                    "starting"
+                }
+                .into(),
+                effort: self.effort_label(),
+                model: run
+                    .root
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| self.restored_model(run.provider)),
+            };
+            if let Some(index) = sessions
+                .iter()
+                .position(|entry| entry.provider == run.provider)
+            {
+                sessions.remove(index);
+            }
+            sessions.push(session);
+        }
+        sessions
     }
 
-    pub(super) fn sessions_line(&self) -> Line<'static> {
+    pub(super) fn sessions_line(&self, width: u16) -> Line<'static> {
         let sessions = self.provider_sessions();
         if sessions.is_empty() {
             return Line::styled(
@@ -389,6 +443,28 @@ impl<'a> App<'a> {
                     if prepared.ready() { "ready" } else { "warming" }
                 })
         };
+        if width < 90 {
+            let hint = if self.composer_focus != ComposerFocus::Sessions {
+                " · F3 choose".into()
+            } else if session.status == "running" {
+                format!(" · Enter takes over · {DETACH_KEY} returns")
+            } else if session.status == "starting" {
+                " · waiting for session ID".into()
+            } else if is_detached {
+                format!(" · Enter returns · {DETACH_KEY} detaches")
+            } else {
+                format!(" · Enter resume · {DETACH_KEY} returns")
+            };
+            spans.extend([
+                Span::styled(
+                    format!(" {}", provider_title(session.provider)),
+                    Style::default().fg(theme().primary),
+                ),
+                Span::raw(format!(" · {session_status}")),
+                Span::styled(hint, Style::default().fg(theme().text_subtle)),
+            ]);
+            return Line::from(spans);
+        }
         spans.extend([
             Span::styled(
                 format!(" {}", session.title),
@@ -403,6 +479,10 @@ impl<'a> App<'a> {
             Span::styled(
                 if self.composer_focus != ComposerFocus::Sessions {
                     "   F3 choose".into()
+                } else if session.status == "running" {
+                    format!("   ←/→ choose · Enter takes over · {DETACH_KEY} returns")
+                } else if session.status == "starting" {
+                    "   ←/→ choose · waiting for session ID".into()
                 } else if is_detached {
                     format!("   ←/→ choose · Enter returns · {DETACH_KEY} detaches")
                 } else {
