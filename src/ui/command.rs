@@ -45,7 +45,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("/timestamps", "Show when each message happened"),
     (
         "/animations",
-        "Stop the startup duck, spinner, and ten-a-second repaints",
+        "Toggle startup, surface, and spinner animations",
     ),
     ("/new", "Start a new conversation"),
     ("/help", "Show commands and keys"),

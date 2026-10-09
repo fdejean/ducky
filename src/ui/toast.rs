@@ -143,6 +143,7 @@ impl<'a> App<'a> {
             Paragraph::new(lines).block(
                 Block::default()
                     .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(theme().border))
                     .style(Style::default().bg(theme().background_element))
                     .padding(Padding::horizontal(1)),

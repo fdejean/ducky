@@ -15,6 +15,7 @@ pub mod harness;
 pub mod interaction;
 mod markdown;
 mod mention;
+mod motion;
 mod mouse;
 mod notify;
 pub mod pages;
@@ -82,8 +83,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
+        Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
     },
 };
 use std::{
@@ -420,6 +421,7 @@ struct App<'a> {
     animations: bool,
     /// The welcome duck gets a brief hello before it settles into its resting pose.
     startup_started_at: Instant,
+    motion: Cell<motion::Motion>,
     activity: String,
     status: String,
     scroll: ScrollState,
@@ -664,6 +666,7 @@ impl<'a> App<'a> {
             timestamps: false,
             animations: orchestrator.config().interface.animations,
             startup_started_at: Instant::now(),
+            motion: Cell::new(motion::Motion::default()),
             activity: "Primary: idle  ·  Sub-agents: enabled".into(),
             status: "ready".into(),
             scroll: ScrollState::Follow,
@@ -761,6 +764,7 @@ impl<'a> App<'a> {
         self.refresh_status();
         screen.render(&mut |frame| self.draw(frame))?;
         let mut startup_frame = self.startup_animation_frame();
+        let mut motion_frame = self.motion.get().frame(self.animations, Instant::now());
         while !self.quit {
             let mut redraw = self.finish_status_refresh().await;
             redraw |= self.finish_history_scan().await;
@@ -773,6 +777,9 @@ impl<'a> App<'a> {
             let next_startup_frame = self.startup_animation_frame();
             redraw |= next_startup_frame != startup_frame;
             startup_frame = next_startup_frame;
+            let next_motion_frame = self.motion.get().frame(self.animations, Instant::now());
+            redraw |= next_motion_frame != motion_frame;
+            motion_frame = next_motion_frame;
             // Drain every pending event. A resize must repaint on its own, so it
             // cannot wait for the next keypress to reach `draw`.
             while event::poll(Duration::from_millis(16))? {
@@ -1122,9 +1129,9 @@ impl<'a> App<'a> {
 
     /// A short hello should not keep redrawing an idle terminal indefinitely.
     fn startup_animation_frame(&self) -> Option<usize> {
-        const FRAME_MILLIS: u128 = 150;
+        const FRAME_MILLIS: u128 = 100;
         const FRAMES: usize = 4;
-        const DURATION_MILLIS: u128 = FRAME_MILLIS * FRAMES as u128 * 2;
+        const DURATION_MILLIS: u128 = FRAME_MILLIS * FRAMES as u128;
         self.animations
             .then(|| self.startup_started_at.elapsed().as_millis())
             .filter(|elapsed| *elapsed < DURATION_MILLIS)
@@ -1149,6 +1156,9 @@ impl<'a> App<'a> {
     fn draw(&self, frame: &mut Frame) {
         *self.completion_popup.borrow_mut() = None;
         let area = frame.area();
+        if let Some(panel) = &self.panel {
+            self.observe_surface(motion::Surface::Panel(panel.tab));
+        }
         // Paint every cell: terminal defaults must not bleed through the theme.
         frame.render_widget(
             Block::default().style(Style::default().fg(theme().text).bg(theme().background)),

@@ -114,7 +114,7 @@ terminal text selection in terminals that support it.
 | `/details` | Unfold an agent's thinking, the protocol, or long code |
 | `/timestamps` | Show when each message happened |
 | `/theme` | Switch between the dark and light appearance |
-| `/animations` | Stop the startup duck, spinner, and ten-a-second repaints |
+| `/animations` | Toggle startup, surface, and spinner animations |
 
 ### The rest
 

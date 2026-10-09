@@ -260,7 +260,8 @@ impl<'a> App<'a> {
         }
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme().primary))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.surface_border(theme().border_active)))
             .title(Span::styled(
                 format!(" Ducky v{} ", env!("CARGO_PKG_VERSION")),
                 Style::default()

@@ -1212,6 +1212,11 @@ impl<'a> App<'a> {
         let area = frame.area();
         let completions = self.completions();
         let suggestions = &completions.items;
+        self.observe_surface(if suggestions.is_empty() {
+            motion::Surface::Chat
+        } else {
+            motion::Surface::Completion(completions.kind)
+        });
         // Every row below the transcript is optional. Give them up in order,
         // widest-value-last, rather than letting the composer be clipped.
         let composer_height = self.composer_height(area.width);
@@ -1289,7 +1294,8 @@ impl<'a> App<'a> {
                     .block(
                         Block::default()
                             .borders(Borders::ALL)
-                            .border_style(Style::default().fg(theme().border))
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(self.surface_border(theme().border)))
                             .title(completions.kind.title()),
                     )
                     .highlight_symbol("› ")
@@ -1363,13 +1369,14 @@ impl<'a> App<'a> {
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
                         .border_style(Style::default().fg(theme().border_active))
                         .title(Line::from(input_title))
                         .padding(Padding::horizontal(1)),
                 ),
             input,
         );
-        if self.active_run.is_none() && self.composer_focus == ComposerFocus::Input {
+        if self.composer_focus == ComposerFocus::Input {
             let column = cursor_column as u16;
             let row = (cursor_row - first) as u16;
             frame.set_cursor_position((
@@ -1475,6 +1482,32 @@ mod tests {
         let store = Store::open_at(temp.path().join("test.db")).unwrap();
         let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
         (temp, orchestrator)
+    }
+
+    #[test]
+    fn a_running_turn_keeps_the_draft_caret_until_another_surface_owns_input() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        app.input = "next task".into();
+        app.cursor = 4;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let idle_position = terminal.backend().cursor_position();
+        app.active_run = Some(ActiveRun::new());
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(terminal.backend().cursor_visible());
+        assert_eq!(terminal.backend().cursor_position(), idle_position);
+        app.panel = Some(Panel::new(Tab::Status));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(!terminal.backend().cursor_visible(), "the panel owns input");
+        app.panel = None;
+        app.composer_focus = ComposerFocus::Sessions;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(
+            !terminal.backend().cursor_visible(),
+            "the session strip owns input"
+        );
     }
 
     /// An `App` whose transcript already holds `prompts` as sent messages.

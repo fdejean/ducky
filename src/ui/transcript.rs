@@ -814,7 +814,7 @@ mod tests {
         let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
         let resting = app.startup_duck();
 
-        app.startup_started_at = Instant::now() - Duration::from_millis(200);
+        app.startup_started_at = Instant::now() - Duration::from_millis(150);
         assert_ne!(
             app.startup_duck(),
             resting,
