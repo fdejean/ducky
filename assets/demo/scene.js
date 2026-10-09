@@ -52,24 +52,26 @@ const MAMA = [
 // Four ducklings, each drawn after the CLI it stands for, so the label under it
 // is confirming a guess rather than supplying one.
 
-// Claude: the Claude Code mascot, hatched. The block, the tall eyes, the stubs
-// for arms and the four legs are its own; the bill and the tuft are the duck.
-// It faces you, because it always does.
+// Claude: the Claude Code mascot's block, clay and tall eyes on a duckling's
+// frame. It swims in profile behind mama like the rest; its head is turned a
+// little, so both eyes show, and the stub for a tail and the four legs under
+// the water are the mascot's.
 const CLAUDE = [
-  "........B......",
-  ".......BB......",
-  "..BBBBBBBBBBB..",
-  "..BBBBBBBBBBB..",
-  "..BBKBBBBBKBB..",
-  "..BBKBOOOBKBB..",
-  "BBBBBBDDDBBBBBB",
-  "BBBBBBBBBBBBBBB",
-  "..BBBBBBBBBBB..",
-  "..SSSSSSSSSSS..",
-  "...B.B...B.B...",
-  "...B.B...B.B...",
+  ".........B.....",
+  "......BBBBBB...",
+  "......BBBBBB...",
+  "......BBKBKBOO.",
+  "......BBKBKBDD.",
+  "......BBBBBB...",
+  "..BBBBBBBBBB...",
+  "BBBBBBBBBBBB...",
+  "BBBBBWWWBBBB...",
+  "..BBBWWWBBBB...",
+  "..SSSSSSSSSS...",
+  "...B.B..B.B....",
+  "...B.B..B.B....",
 ];
-const CLAUDE_ASLEEP = CLAUDE.map((row, at) => (at === 4 ? "..BBBBBBBBBBB.." : at === 5 ? "..BKKBOOOBKKB.." : row));
+const CLAUDE_ASLEEP = CLAUDE.map((row, at) => (at === 3 ? "......BBBBBBOO." : at === 4 ? "......BKKBKKDD." : row));
 
 // Codex: its cloud, lavender down to blue, with the prompt on its side.
 const CODEX = [
@@ -173,10 +175,10 @@ const DUCKS = [
     ink: "#e58e70",
     sprite: CLAUDE,
     asleep: CLAUDE_ASLEEP,
-    pal: { B: "#d97757", S: "#b9603f", H: "#f0a58a", O: "#ffcf4a", D: "#efa63a" },
-    crown: 7.5,
+    pal: { B: "#d97757", S: "#b9603f", W: "#c4633f", H: "#f0a58a", O: "#ffcf4a", D: "#efa63a" },
+    crown: 9,
     sunk: 2,
-    lean: 0,
+    lean: 1.5,
   },
   {
     id: "codex",
