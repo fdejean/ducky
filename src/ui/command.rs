@@ -34,7 +34,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/retry", "Send the last prompt again, here or elsewhere"),
     ("/stash", "Park the draft; Ctrl+Q brings it back"),
-    ("/copy", "Copy the marked message, or the whole transcript"),
+    (
+        "/copy",
+        "Copy selected text, the marked message, or the transcript",
+    ),
     ("/export", "Write the conversation to a file"),
     ("/diff", "Review what this conversation changed"),
     (
@@ -79,6 +82,10 @@ pub(super) fn command_runs_during_turn(input: &str) -> bool {
 pub(super) const KEYS: &[(&str, &str)] = &[
     ("Shift+Tab", "Cycle how much a turn may do without asking"),
     ("F2", "Cycle the effort: Frontier, Balanced, Fast"),
+    (
+        "F3",
+        "Focus provider sessions between turns, preserving the draft",
+    ),
     ("Tab", "Complete the command or file being typed"),
     (
         "@",
@@ -87,6 +94,10 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("F1", "Show this list"),
     ("Ctrl+P", "Browse every command, from an empty composer"),
     ("Ctrl+O", "Open the latest chat in its provider CLI"),
+    (
+        "Mouse drag",
+        "Select transcript text; Ctrl+C copies, Esc clears",
+    ),
     ("Ctrl+X", "Write the prompt in $VISUAL / $EDITOR"),
     ("Ctrl+Q", "Manage the messages queued behind a running turn"),
     ("Alt+Enter", "Add a line to the prompt without sending it"),
@@ -210,7 +221,8 @@ impl<'a> App<'a> {
                 self.checkpoint = None;
                 self.changed = None;
                 self.focused = None;
-                self.scroll = ScrollState::Follow;
+                self.transcript_selection.borrow_mut().take();
+        self.scroll = ScrollState::Follow;
                 self.entries.clear();
                 self.active_provider = None;
                 self.active_model = None;
@@ -800,6 +812,7 @@ impl<'a> App<'a> {
         self.save_conversation();
         self.set_draft(text);
         self.focused = None;
+        self.transcript_selection.borrow_mut().take();
         self.scroll = ScrollState::Follow;
         self.status = format!("forked at turn {}", turn + 1);
         self.status_card(
@@ -1210,6 +1223,7 @@ impl<'a> App<'a> {
         let title = title.into();
         let body = body.into();
         self.entries.push(Entry::Status(format!("{title}\n{body}")));
+        self.transcript_selection.borrow_mut().take();
         self.scroll = ScrollState::Follow;
     }
 
@@ -1220,6 +1234,9 @@ impl<'a> App<'a> {
     /// error — and `/copy` could not offer it until §3.1 gave the transcript an
     /// addressable message to point at.
     pub(super) fn copy_focused_or_transcript(&mut self) {
+        if self.copy_selected_text() {
+            return;
+        }
         let Some(focused) = self.focused else {
             self.copy_transcript();
             return;
@@ -1294,7 +1311,7 @@ impl<'a> App<'a> {
     ///
     /// `what` names it for the toast, so copying one message does not claim the
     /// conversation went with it.
-    fn copy_text(&mut self, text: &str, what: &str) {
+    pub(super) fn copy_text(&mut self, text: &str, what: &str) {
         if text.trim().is_empty() {
             self.status_card("Nothing to copy", format!("The {what} is empty."));
             return;
@@ -1302,8 +1319,18 @@ impl<'a> App<'a> {
         // Routine success is a toast; anything the user has to act on stays a
         // card, because a line that vanishes in four seconds is a line they may
         // never have read.
+        #[cfg(any(test, feature = "harness"))]
+        if !self.clipboard_writes {
+            self.clipboard_offers.push(text.to_owned());
+            self.toast(ToastLevel::Success, format!("Copied {what}"));
+            return;
+        }
         match clipboard::copy(text) {
-            Ok(sent) if clipboard::is_oversized(sent) => {
+            Ok(clipboard::CopyOutcome::Native) => {
+                self.status = "clipboard: copied".into();
+                self.toast(ToastLevel::Success, format!("Copied {what}"));
+            }
+            Ok(clipboard::CopyOutcome::Terminal { sent }) if clipboard::is_oversized(sent) => {
                 self.status = "clipboard: sent, may be too large".into();
                 self.status_card(
                     "Sent to the clipboard, but it is large",
@@ -1314,7 +1341,7 @@ impl<'a> App<'a> {
                     ),
                 );
             }
-            Ok(_) => {
+            Ok(clipboard::CopyOutcome::Terminal { .. }) => {
                 self.status = "clipboard: sent".into();
                 self.toast(
                     ToastLevel::Success,

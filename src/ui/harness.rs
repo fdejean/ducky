@@ -252,6 +252,7 @@ impl Fixture {
         // make opening and closing a modal change an otherwise identical frame.
         harness.app.startup_started_at =
             std::time::Instant::now() - std::time::Duration::from_secs(2);
+        harness.app.clipboard_writes = false;
         harness.app.quota = self.quota.clone();
         harness.app.native_history = self.history.clone();
         // The geometry the scroll and jump keys read is measured during a draw,
@@ -456,6 +457,11 @@ pub struct Harness<'a> {
 }
 
 impl Harness<'_> {
+    /// Clipboard requests recorded by this isolated interface; never the desktop clipboard.
+    pub fn clipboard_offers(&self) -> &[String] {
+        &self.app.clipboard_offers
+    }
+
     /// Press a key, let the interface settle, and repaint.
     pub async fn key(&mut self, key: KeyEvent) {
         self.app

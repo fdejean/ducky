@@ -62,6 +62,7 @@ harness = []
 
 [dependencies]
 anyhow = "1.0"
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
 async-trait = "0.1.92"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }

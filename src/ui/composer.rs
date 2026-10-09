@@ -1234,7 +1234,8 @@ impl<'a> App<'a> {
         let popup_budget = area
             .height
             .saturating_sub(fixed + MINIMUM_TRANSCRIPT_HEIGHT);
-        let popup_height = if suggestions.is_empty() {
+        let popup_height = if suggestions.is_empty() || self.composer_focus != ComposerFocus::Input
+        {
             0
         } else {
             ((suggestions.len().min(5) + 2) as u16).min(popup_budget)
@@ -1376,7 +1377,9 @@ impl<'a> App<'a> {
                 ),
             input,
         );
-        if self.composer_focus == ComposerFocus::Input {
+        if self.composer_focus == ComposerFocus::Input
+            && self.transcript_selection.borrow().is_none()
+        {
             let column = cursor_column as u16;
             let row = (cursor_row - first) as u16;
             frame.set_cursor_position((

@@ -99,7 +99,7 @@ terminal text selection in terminals that support it.
 
 | Command | Does |
 |---|---|
-| `/copy` | Copy the marked message, or the whole transcript |
+| `/copy` | Copy selected text, the marked message, or the transcript |
 | `/export` | Write the conversation to a file |
 | `/diff` | Review what this conversation changed |
 
@@ -136,11 +136,13 @@ features: `/exit` and `/q` for `/quit`; `/clear` for `/new`; `/keys` and `/?` fo
 |---|---|
 | `Shift+Tab` | Cycle how much a turn may do without asking |
 | `F2` | Cycle the effort: Frontier, Balanced, Fast |
+| `F3` | Focus provider sessions between turns, preserving the draft |
 | `Tab` | Complete the command or file being typed |
 | `@` | Name a file in the prompt, and see that it is really there |
 | `F1` | Show this list |
 | `Ctrl+P` | Browse every command, from an empty composer |
 | `Ctrl+O` | Open the latest chat in its provider CLI |
+| `Mouse drag` | Select transcript text; Ctrl+C copies, Esc clears |
 | `Ctrl+X` | Write the prompt in $VISUAL / $EDITOR |
 | `Ctrl+Q` | Manage the messages queued behind a running turn |
 | `Alt+Enter` | Add a line to the prompt without sending it |
@@ -163,6 +165,9 @@ Ducky: `Enter` sends (or queues, mid-turn); `Up`/`Down` mean five things resolve
 (completion list → history walk → multi-line draft → history from an empty box →
 transcript scroll); the diff viewer, the panel, the resume picker and the queued strip each
 own the keyboard while they have it, and say so on screen.
+At the bottom of the transcript, `Down` from the last draft line focuses provider
+sessions. `F3` reaches them directly even with a draft or suggestions open; `←`/`→`
+choose a session, `Enter` opens its CLI, and `Up` or `Esc` returns to the draft.
 
 ---
 
@@ -230,3 +235,5 @@ rather than guessing.
 Listed in full, with reasons, in [user-stories.md](user-stories.md#not-built). In short: no
 direct paid API access; no second copy of your transcript; no quota Ducky cannot honestly
 source; and Ducky never asks a question on a provider's behalf.
+
+Drag over transcript text to select it, then press Ctrl+C or use `/copy`. Local desktop sessions use the system clipboard; SSH and terminal multiplexers use OSC 52. Shift-drag remains available for the terminal’s native selection and copy shortcut.

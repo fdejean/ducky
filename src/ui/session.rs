@@ -14,6 +14,15 @@ pub(super) struct ProviderSessionEntry {
 }
 
 impl<'a> App<'a> {
+    pub(super) fn focus_sessions(&mut self) {
+        self.transcript_selection.borrow_mut().take();
+        let sessions = self.provider_sessions();
+        if !sessions.is_empty() {
+            self.session_selection = sessions.len() - 1;
+            self.composer_focus = ComposerFocus::Sessions;
+        }
+    }
+
     pub(super) async fn open_latest_session(
         &mut self,
         requested: Option<ProviderId>,
@@ -393,7 +402,7 @@ impl<'a> App<'a> {
             )),
             Span::styled(
                 if self.composer_focus != ComposerFocus::Sessions {
-                    String::new()
+                    "   F3 choose".into()
                 } else if is_detached {
                     format!("   ←/→ choose · Enter returns · {DETACH_KEY} detaches")
                 } else {

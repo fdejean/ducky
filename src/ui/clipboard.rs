@@ -1,40 +1,87 @@
-//! Putting text on the user's clipboard, from inside a full-screen terminal.
+//! Copy locally through the desktop clipboard, remotely through the terminal.
 //!
-//! Ducky asks the *terminal* to do it, with OSC 52, rather than talking to a
-//! clipboard daemon. A clipboard library reaches the X11 or Wayland socket of
-//! the machine Ducky is running on, which is the wrong machine the moment
-//! someone runs Ducky over SSH — the clipboard they mean is the one on the
-//! laptop in front of them, and the terminal is the only thing that spans both.
-//!
-//! The cost is that this is a request, not a call: the terminal grants it, and
-//! it may not.
-//!
-//! * xterm needs `allowWindowOps`, and caps the payload near 74 KB.
-//! * tmux needs `set-clipboard on`; screen needs its own passthrough.
-//! * Some terminals refuse writes outright, as a security position — a program
-//!   that can silently rewrite your clipboard is a program that can swap the
-//!   command you are about to paste into a shell.
-//!
-//! Nothing comes back either way, so [`copy`] reports what it *sent*. Saying
-//! "copied" would be a claim Ducky is not in a position to make.
+//! Native ownership stays alive for the UI thread's lifetime so Linux paste
+//! requests can still retrieve the text after `copy` returns. SSH and terminal
+//! multiplexers use OSC 52 to reach the user's terminal instead of this host's
+//! desktop. OSC 52 is also the fallback when no desktop clipboard is available;
+//! its success means the request was written, never that a terminal accepted it.
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::io::Write;
+use std::{cell::RefCell, io::Write};
+
+thread_local! {
+    static DESKTOP: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyOutcome {
+    Native,
+    Terminal { sent: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Desktop,
+    Terminal,
+}
+
+/// Remote sessions and multiplexers must target the terminal's clipboard.
+/// The lookup is injected so routing tests never inspect or mutate host state.
+fn destination(mut present: impl FnMut(&str) -> bool) -> Destination {
+    if ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY"]
+        .into_iter()
+        .any(&mut present)
+    {
+        Destination::Terminal
+    } else {
+        Destination::Desktop
+    }
+}
+
+fn copy_desktop(text: &str) -> Result<()> {
+    DESKTOP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(arboard::Clipboard::new()?);
+        }
+        if let Some(clipboard) = slot.as_mut()
+            && let Err(error) = clipboard.set_text(text)
+        {
+            // A desktop connection can disappear. Retry initialization on
+            // the next user copy instead of retaining a failed connection.
+            *slot = None;
+            return Err(error.into());
+        }
+        Ok(())
+    })
+}
+
+/// Copy text, distinguishing a confirmed native write from an OSC 52 request.
+pub(super) fn copy(text: &str) -> Result<CopyOutcome> {
+    let destination =
+        destination(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    copy_with(text, destination, copy_desktop, &mut std::io::stdout())
+}
+
+/// Inject both I/O boundaries: normal tests never open a display or a terminal.
+fn copy_with(
+    text: &str,
+    destination: Destination,
+    mut native: impl FnMut(&str) -> Result<()>,
+    terminal: &mut impl Write,
+) -> Result<CopyOutcome> {
+    if destination == Destination::Desktop && native(text).is_ok() {
+        return Ok(CopyOutcome::Native);
+    }
+    write_osc52(terminal, text).map(|sent| CopyOutcome::Terminal { sent })
+}
 
 /// The payload size past which the common terminals start refusing. Reported
 /// rather than enforced: a terminal that accepts more should be allowed to.
 const LIKELY_LIMIT: usize = 74_994;
 
-/// Ask the terminal to put `text` on the system clipboard.
-///
-/// Returns the number of base64 bytes sent, which is the only fact Ducky has.
-pub(super) fn copy(text: &str) -> Result<usize> {
-    write_osc52(&mut std::io::stdout(), text)
-}
-
-/// Split from [`copy`] so the escape can be tested: the terminal it is normally
-/// written to is not something a test can read back.
+/// Terminal fallback, separated so its exact escape can be tested.
 fn write_osc52(out: &mut impl Write, text: &str) -> Result<usize> {
     let encoded = STANDARD.encode(text);
     // `c` is the selection: the clipboard proper, rather than the X primary.
@@ -56,6 +103,72 @@ mod tests {
         let mut out = Vec::new();
         write_osc52(&mut out, text).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn local_copy_is_confirmed_without_writing_terminal_sequences() {
+        let mut offered = Vec::new();
+        let mut terminal = Vec::new();
+        let result = copy_with(
+            "hello 資料",
+            Destination::Desktop,
+            |text| {
+                offered.push(text.to_owned());
+                Ok(())
+            },
+            &mut terminal,
+        )
+        .unwrap();
+        assert_eq!(result, CopyOutcome::Native);
+        assert_eq!(offered, ["hello 資料"]);
+        assert!(terminal.is_empty());
+    }
+
+    #[test]
+    fn every_remote_or_multiplexer_marker_targets_the_terminal_only() {
+        for marker in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "TMUX", "STY"] {
+            let target = destination(|name| name == marker);
+            assert_eq!(target, Destination::Terminal);
+            let mut terminal = Vec::new();
+            let result = copy_with(
+                "hi",
+                target,
+                |_| panic!("must not open a remote display"),
+                &mut terminal,
+            )
+            .unwrap();
+            assert_eq!(result, CopyOutcome::Terminal { sent: 4 });
+            assert_eq!(terminal, sent("hi").as_bytes());
+        }
+        assert_eq!(destination(|_| false), Destination::Desktop);
+    }
+
+    #[test]
+    fn unavailable_desktop_falls_back_to_an_honest_terminal_request() {
+        let mut terminal = Vec::new();
+        let result = copy_with(
+            "hi",
+            Destination::Desktop,
+            |_| anyhow::bail!("display unavailable"),
+            &mut terminal,
+        )
+        .unwrap();
+        assert_eq!(result, CopyOutcome::Terminal { sent: 4 });
+        assert_eq!(terminal, sent("hi").as_bytes());
+    }
+
+    #[test]
+    fn terminal_write_failures_are_reported() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(copy_with("hi", Destination::Terminal, |_| Ok(()), &mut Broken).is_err());
     }
 
     /// The escape *is* the feature — there is no reply to check it against, and

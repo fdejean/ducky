@@ -271,6 +271,7 @@ impl<'a> App<'a> {
 
     /// Step to the message before the focused one, starting from the newest.
     fn focus_previous_message(&mut self) {
+        self.transcript_selection.borrow_mut().take();
         let messages = self.messages();
         let position = match self.focused {
             Some(focused) => messages.iter().position(|entry| *entry == focused),
@@ -295,6 +296,7 @@ impl<'a> App<'a> {
     /// Step to the message after the focused one, and off the end back into
     /// following the conversation.
     fn focus_next_message(&mut self) {
+        self.transcript_selection.borrow_mut().take();
         let messages = self.messages();
         let Some(focused) = self.focused else {
             return; // not walking: Down is the transcript's, as it always was
@@ -364,6 +366,7 @@ impl<'a> App<'a> {
     }
 
     fn scroll_by_hand(&mut self, scroll: ScrollState) {
+        self.transcript_selection.borrow_mut().take();
         self.focused = None;
         self.scroll = scroll;
     }
@@ -396,6 +399,12 @@ struct App<'a> {
     entries: Vec<Entry>,
     input: String,
     cursor: usize,
+    transcript_view: RefCell<Option<mouse::TranscriptView>>,
+    transcript_selection: RefCell<Option<mouse::TextSelection>>,
+    #[cfg(any(test, feature = "harness"))]
+    clipboard_writes: bool,
+    #[cfg(any(test, feature = "harness"))]
+    clipboard_offers: Vec<String>,
     /// Where a selection was started from, while one is being made. The selected
     /// range is `anchor..cursor`, in whichever order they fall.
     anchor: Option<usize>,
@@ -655,6 +664,12 @@ impl<'a> App<'a> {
             input: String::new(),
             cursor: 0,
             anchor: None,
+            transcript_view: RefCell::new(None),
+            transcript_selection: RefCell::new(None),
+            #[cfg(any(test, feature = "harness"))]
+            clipboard_writes: !cfg!(test),
+            #[cfg(any(test, feature = "harness"))]
+            clipboard_offers: Vec::new(),
             history: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -722,6 +737,10 @@ impl<'a> App<'a> {
     /// already an editing key (see `composer.rs`), and the only thing this adds
     /// is what a *repeated* one means.
     pub(super) fn ctrl_c(&mut self, key: KeyEvent) -> bool {
+        if self.copy_selected_text() {
+            self.ctrl_c_armed = None;
+            return false;
+        }
         if self
             .ctrl_c_armed
             .is_some_and(|first| first.elapsed() < DOUBLE_CTRL_C_TIMEOUT)
@@ -840,6 +859,8 @@ impl<'a> App<'a> {
     /// provider PTY has to be told separately so its first attached frame is
     /// already laid out for the new size.
     fn resize(&mut self, size: (u16, u16)) {
+        self.transcript_selection.borrow_mut().take();
+        *self.transcript_view.borrow_mut() = None;
         *self.completion_popup.borrow_mut() = None;
         if let Some(prepared) = self.prepared_session.as_ref() {
             prepared.resize(size);
@@ -917,6 +938,11 @@ impl<'a> App<'a> {
             self.open_editor(screen);
             return Ok(());
         }
+        // An explicit way out of any draft or completion list, below modals.
+        if key.code == KeyCode::F(3) {
+            self.focus_sessions();
+            return Ok(());
+        }
         // Ctrl+Q reaches the queued strip, and the strip owns the keyboard once
         // it has focus.
         if self.composer_focus == ComposerFocus::Queued
@@ -927,7 +953,10 @@ impl<'a> App<'a> {
         }
         if self.composer_focus == ComposerFocus::Sessions {
             match key.code {
-                KeyCode::Esc | KeyCode::Up => self.composer_focus = ComposerFocus::Input,
+                KeyCode::Esc | KeyCode::Up => {
+                    self.composer_focus = ComposerFocus::Input;
+                    return Ok(());
+                }
                 KeyCode::Left => {
                     self.session_selection = self.session_selection.saturating_sub(1);
                 }
@@ -955,6 +984,9 @@ impl<'a> App<'a> {
             if self.composer_focus == ComposerFocus::Sessions {
                 return Ok(());
             }
+        }
+        if self.dismiss_text_selection(key) {
+            return Ok(());
         }
         let completions = self.completions();
         match (key.code, key.modifiers) {
@@ -1038,7 +1070,15 @@ impl<'a> App<'a> {
             (KeyCode::Up, _) if self.browsing_history() => self.history_previous(),
             (KeyCode::Down, _) if self.browsing_history() => self.history_next(),
             (KeyCode::Up, _) if self.is_multiline() => self.move_line_up(),
-            (KeyCode::Down, _) if self.is_multiline() => self.move_line_down(),
+            (KeyCode::Down, _)
+                if self
+                    .input
+                    .chars()
+                    .skip(self.cursor)
+                    .any(|character| character == '\n') =>
+            {
+                self.move_line_down()
+            }
             (KeyCode::Up, _)
                 if self.input.is_empty()
                     && self.has_history()
@@ -1056,8 +1096,7 @@ impl<'a> App<'a> {
             (KeyCode::Down, _)
                 if self.scroll == ScrollState::Follow && !self.provider_sessions().is_empty() =>
             {
-                self.session_selection = self.provider_sessions().len() - 1;
-                self.composer_focus = ComposerFocus::Sessions;
+                self.focus_sessions();
             }
             (KeyCode::Down, _) => self.scroll_by_hand(self.scroll_down(2)),
             // A page of the terminal the user actually has, rather than the flat

@@ -239,6 +239,7 @@ impl<'a> App<'a> {
         self.checkpoint = None;
         self.changed = None;
         self.focused = None;
+        self.transcript_selection.borrow_mut().take();
         self.scroll = ScrollState::Follow;
         // A prewarmed process — and any session the user detached from — belongs
         // to whichever chat was selected before, so neither survives the switch.
@@ -351,6 +352,7 @@ impl<'a> App<'a> {
         self.checkpoint = None;
         self.changed = None;
         self.focused = None;
+        self.transcript_selection.borrow_mut().take();
         self.scroll = ScrollState::Follow;
         self.reset_draft();
         // A prewarmed process — and any session the user detached from — belongs

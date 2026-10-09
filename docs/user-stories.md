@@ -516,7 +516,7 @@ file; the provider does, which is the right place for it.
 
 There is no attach-an-image. A terminal does not hand a program image data, and reading the
 system clipboard instead would assume Ducky is running on the same machine as the user —
-the exact assumption `/copy` refuses to make so that it works over SSH.
+so clipboard images cannot be assumed to be available over SSH.
 
 `ui/mention.rs` · Key: `@`, then `Tab`
 
@@ -633,9 +633,10 @@ cancel you press twice.
 `ui/mod.rs` (`spinner`, `repaint_every`) · Command: `/animations`
 
 ### 6.14 Get the conversation out
-`/copy` offers the transcript to the terminal's clipboard over OSC 52, so it works over
-SSH. It reports what was *sent*: the escape gets no reply, so "copied" is not something
-Ducky is in a position to claim.
+Drag over transcript text, then press Ctrl+C or use `/copy` to copy the selection.
+Without a selection, `/copy` copies the marked message or the transcript. Local sessions
+write to the desktop clipboard; SSH and terminal multiplexers use OSC 52 and report
+only that the request was sent. Esc clears a selection without discarding the draft.
 
 Command: `/copy` · `ui/clipboard.rs`
 

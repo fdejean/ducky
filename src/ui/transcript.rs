@@ -584,6 +584,7 @@ impl<'a> App<'a> {
         let height = wrapped_height(&transcript, area.width);
         let scroll_offset = self.measured.borrow().offset(self.scroll);
         frame.render_widget(transcript.scroll((scroll_offset, 0)), area);
+        self.draw_text_selection(frame, area);
         self.draw_scrollbar(frame, outer, height, scroll_offset);
         self.draw_focus_mark(frame, outer, area, scroll_offset);
     }

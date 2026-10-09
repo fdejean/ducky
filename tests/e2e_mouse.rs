@@ -132,3 +132,118 @@ async fn clicking_a_model_during_a_turn_changes_the_next_request_immediately() {
         "the click must never queue a prompt"
     );
 }
+
+#[tokio::test]
+async fn dragging_transcript_text_copies_only_the_selection_and_preserves_the_draft() {
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "select this answer");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("hello").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("keep this draft").await;
+    let (x, y) = cell(&ducky.text(), "select this answer");
+    ducky
+        .mouse(MouseEventKind::Down(MouseButton::Left), x, y)
+        .await;
+    ducky
+        .mouse(MouseEventKind::Drag(MouseButton::Left), x + 5, y)
+        .await;
+    ducky
+        .mouse(MouseEventKind::Up(MouseButton::Left), x + 5, y)
+        .await;
+    let buffer = ducky.screen().buffer();
+    assert_ne!(
+        buffer[(x, y)].bg,
+        buffer[(x + 7, y)].bg,
+        "the selected text is visible"
+    );
+    ducky
+        .press_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        .await;
+    assert_eq!(ducky.clipboard_offers(), &["select"]);
+    assert_eq!(ducky.composer(), "keep this draft");
+    assert!(!ducky.quit_requested());
+    ducky
+        .press_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        .await;
+    assert_eq!(ducky.clipboard_offers(), &["select", "select"]);
+    assert!(!ducky.quit_requested());
+}
+
+#[tokio::test]
+async fn reverse_multiline_selection_preserves_unicode_and_can_be_copied_with_the_command() {
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "first 資料 line\nsecond line");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("hello").await;
+    ducky.press(KeyCode::Enter).await;
+    let (x, y) = cell(&ducky.text(), "first");
+    let (end_x, end_y) = cell(&ducky.text(), "second line");
+    ducky
+        .mouse(MouseEventKind::Down(MouseButton::Left), end_x + 10, end_y)
+        .await;
+    ducky
+        .mouse(MouseEventKind::Drag(MouseButton::Left), x, y)
+        .await;
+    ducky
+        .mouse(MouseEventKind::Up(MouseButton::Left), x, y)
+        .await;
+    ducky.type_text("/copy").await;
+    ducky.press(KeyCode::Enter).await;
+    assert_eq!(
+        ducky.clipboard_offers(),
+        &["first 資料 line\n  second line"]
+    );
+}
+
+#[tokio::test]
+async fn selection_can_start_inside_a_wide_glyph_and_escape_clears_it() {
+    let (fixture, _) = Fixture::new().answering(ProviderId::Claude, "first 資料 line");
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("hello").await;
+    ducky.press(KeyCode::Enter).await;
+    let (x, y) = cell(&ducky.text(), "first");
+    ducky
+        .mouse(MouseEventKind::Down(MouseButton::Left), x + 7, y)
+        .await;
+    ducky
+        .mouse(MouseEventKind::Drag(MouseButton::Left), x + 9, y)
+        .await;
+    ducky
+        .press_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        .await;
+    assert_eq!(ducky.clipboard_offers(), &["資料"]);
+    ducky.press(KeyCode::Esc).await;
+    ducky.type_text("draft").await;
+    ducky
+        .press_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        .await;
+    assert_eq!(ducky.clipboard_offers(), &["資料"]);
+    assert_eq!(ducky.composer(), "");
+    assert!(!ducky.quit_requested());
+}
+
+#[tokio::test]
+async fn copying_a_selection_mid_turn_does_not_interrupt_the_provider() {
+    let (fixture, _) = Fixture::new().answering_slowly(
+        ProviderId::Claude,
+        "finished normally",
+        Duration::from_millis(400),
+    );
+    let mut ducky = fixture.harness_sized(100, 40);
+    ducky.type_text("wait").await;
+    for (kind, x) in [
+        (MouseEventKind::Down(MouseButton::Left), 1),
+        (MouseEventKind::Drag(MouseButton::Left), 4),
+        (MouseEventKind::Up(MouseButton::Left), 4),
+    ] {
+        ducky.queue_mouse_after(1, kind, x, 10);
+    }
+    ducky.queue_key_after(1, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    ducky.press(KeyCode::Enter).await;
+    assert_eq!(ducky.clipboard_offers(), &["wait"]);
+    assert!(
+        ducky.text().contains("finished normally"),
+        "{}",
+        ducky.text()
+    );
+    assert!(!ducky.quit_requested());
+}

@@ -92,6 +92,7 @@ impl<'a> App<'a> {
         // where they were — the turn streams in below the screen, the transcript
         // sits frozen on old text for the whole run, and it only snaps to the
         // answer once the turn ends and the scroll resets.
+        self.transcript_selection.borrow_mut().take();
         self.scroll = ScrollState::Follow;
         self.entries.push(Entry::sent(input.clone()));
         // The prompt itself is not built here. Whether the lead is resumed or
@@ -812,6 +813,12 @@ impl<'a> App<'a> {
                             self.diff_key(key);
                             continue;
                         }
+                    }
+                    if self.interaction_dialog.is_none()
+                        && self.composer_focus != ComposerFocus::Queued
+                        && self.dismiss_text_selection(key)
+                    {
+                        continue;
                     }
                     if self.interaction_dialog.is_none()
                         && self.composer_focus != ComposerFocus::Queued

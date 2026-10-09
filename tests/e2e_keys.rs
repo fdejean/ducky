@@ -136,3 +136,54 @@ async fn page_keys_move_the_transcript_and_come_back() {
         "PageDown came back to exactly where PageUp started"
     );
 }
+
+#[tokio::test]
+async fn down_from_the_last_draft_line_reaches_provider_sessions() {
+    let (fixture, _) = Fixture::new().answering(ducky_cli::ProviderId::Claude, "answered");
+    let mut ducky = fixture.harness_sized(140, 32);
+    ducky.type_text("first request").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("first draft line").await;
+    ducky
+        .press_with(KeyCode::Enter, crossterm::event::KeyModifiers::ALT)
+        .await;
+    ducky.type_text("second draft line").await;
+    ducky.press(KeyCode::Up).await;
+    ducky.press(KeyCode::Down).await;
+    assert!(
+        !ducky.text().contains("←/→ choose"),
+        "Down within the draft must keep editing it"
+    );
+    ducky.press(KeyCode::Down).await;
+    assert!(
+        ducky.text().contains("←/→ choose"),
+        "last-line Down must focus sessions: {}",
+        ducky.text()
+    );
+    assert_eq!(ducky.composer(), "first draft line\nsecond draft line");
+    ducky.press(KeyCode::Enter).await;
+    assert!(
+        ducky.text().contains("Provider session unavailable"),
+        "Enter should target the provider session, not submit the draft: {}",
+        ducky.text()
+    );
+    assert_eq!(ducky.composer(), "first draft line\nsecond draft line");
+}
+
+#[tokio::test]
+async fn f3_reaches_sessions_with_completion_open_and_escape_restores_the_draft() {
+    let (fixture, _) = Fixture::new().answering(ducky_cli::ProviderId::Claude, "answered");
+    let mut ducky = fixture.harness_sized(140, 32);
+    ducky.type_text("first request").await;
+    ducky.press(KeyCode::Enter).await;
+    ducky.type_text("/model").await;
+    ducky.press(KeyCode::F(3)).await;
+    assert!(
+        ducky.text().contains("←/→ choose"),
+        "F3 must bypass completion focus: {}",
+        ducky.text()
+    );
+    ducky.press(KeyCode::Esc).await;
+    assert!(!ducky.text().contains("←/→ choose"));
+    assert_eq!(ducky.composer(), "/model");
+}
