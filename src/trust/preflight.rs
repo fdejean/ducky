@@ -106,6 +106,7 @@ fn provider_name(provider: ProviderId) -> &'static str {
         ProviderId::Claude => "Claude Code",
         ProviderId::Codex => "Codex",
         ProviderId::Mistral => "Vibe",
+        ProviderId::OpenCode => "OpenCode",
     }
 }
 

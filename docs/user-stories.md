@@ -10,16 +10,14 @@ work — see [Not built](#not-built) at the end for the boundary.
 For the *list* rather than the reasons — every command, key, flag and setting, in one
 place and checked against the code — see [features.md](features.md).
 
-**The one-line premise:** the user already pays for Claude Code, Codex, and
-Mistral Vibe. Ducky is one interface over all three that spends those subscriptions
-deliberately instead of guessing.
+**The one-line premise:** the user already has coding-agent accounts. Ducky puts Claude Code, Codex, Mistral Vibe and OpenCode behind one interface, reusing each CLI's authentication and preserving the conversation when switching.
 
 ---
 
 ## 1. Running a turn
 
 ### 1.1 Send a prompt without choosing a provider
-**As** a developer with four coding-agent subscriptions,
+**As** a developer with multiple coding-agent accounts,
 **I want** to type a prompt and have Ducky pick the provider,
 **so that** I don't have to keep a mental model of who is good at what and who has quota left.
 
@@ -142,11 +140,15 @@ conversation there: somebody who has just watched one provider fail is unlikely 
 the next message going back to it. The failure card says so, and names a provider that did
 *not* just fail — naming the one that did would be advice to do the same thing again.
 
-This is the thing four subscriptions behind one interface buys you, and it costs no new
+This is the thing multiple providers behind one interface buys you, and it costs no new
 state: the prompt comes back out of the transcript, which already holds every one that was
 sent, including the failed ones.
 
 Command: `/retry` · `ui/command.rs` (`retry`)
+
+OpenCode is selected with `/provider opencode` or an exact `/model opencode/openai/gpt-6.1-sol`. Its models include a backend prefix; availability depends on its configured authentication. Native handoff resumes that same session using standalone mode. Subscription quota remains unknown, and sharing an OpenAI account with Codex does not create a second quota pool.
+
+`provider/catalog.rs` · `provider/mod.rs` (`native_resume_args`) · `provider/interactive/acp.rs`
 
 ### 2.6 Branch from before it went wrong
 **As** a user whose agent went off the rails at a known point,
@@ -279,8 +281,8 @@ takes two deliberate keys of its own.
 
 This only works where the provider's transport can carry a question back — **Codex** over
 its `app-server` JSON-RPC session, **Claude** over its stream-json control protocol, and
-**Vibe** over ACP. Each also has a one-shot mode (`codex exec --json`, `claude --print`,
-`vibe -p`) which is a plain pipe with nowhere to put a question, so Ducky uses the
+**Vibe** and **OpenCode** over ACP. Each also has a one-shot mode (`codex exec --json`, `claude --print`,
+`vibe -p`, `opencode run --standalone --format json`) which is a plain pipe with nowhere to put a question, so Ducky uses the
 interactive transport exactly when somebody is there to answer, and the ordinary path
 otherwise.
 
@@ -352,7 +354,7 @@ terminal would corrupt the frame.
 ## 4. Knowing what it cost
 
 ### 4.1 See what's actually left
-**As** a user on four subscriptions,
+**As** a user with multiple coding-agent accounts,
 **I want** one panel showing each provider's remaining quota,
 **so that** I stop discovering a limit by hitting it.
 
@@ -523,8 +525,8 @@ Backspace/Delete removes the chip as one edit; Ctrl+Z/Ctrl+Y undo and redo it. A
 can be sent on its own or with a question, and remains attached when queued or stashed.
 Only intact chips send images, so deleting or editing one removes its attachment.
 
-Claude and Codex receive structured image inputs. Modern Vibe ACP supports images when
-its handshake advertises that capability; unsupported versions fail clearly before the
+Claude and Codex receive structured image inputs. Vibe and OpenCode ACP support images when
+their handshake advertises that capability; unsupported versions fail clearly before the
 prompt is sent. Attachments are recorded with conversation turns for future provider
 handover. Clipboard reads do not reach the user's desktop over SSH or terminal
 multiplexers, so Ducky reports that limitation instead of reading another machine's
@@ -692,11 +694,10 @@ real unified diff, but only through the interactive transport the TUI uses; the 
 under `ducky run` reports nothing. **Claude** hands over the fragment it replaced and
 nothing about where it landed, so its hunks are drawn with no line-number gutter and
 headed `@@ position not reported @@` rather than with numbers Ducky worked out for itself.
-**Vibe** reports no edits at all yet.
+**Vibe** and **OpenCode** report no edits to the viewer yet.
 
-Four transcoders are missing their extraction, and all four are blocked on the same thing:
-nobody has captured what those providers emit when they edit a file, and guessing at a
-format fails silently rather than loudly. See
+The remaining edit extraction needs recorded streams: guessing what a provider emits
+when it edits a file fails silently rather than loudly. See
 [capturing-provider-edits.md](capturing-provider-edits.md).
 
 `ui/diff/` · `agent/event.rs` (`FileChange`) · Command: `/diff`

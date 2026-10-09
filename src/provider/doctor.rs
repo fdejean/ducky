@@ -168,13 +168,14 @@ impl<L: ReleaseLookup> Doctor<L> {
     }
 
     pub async fn check(&self, statuses: BTreeMap<ProviderId, ProviderStatus>) -> DoctorReport {
-        let (claude, codex, mistral) = tokio::join!(
+        let (claude, codex, mistral, opencode) = tokio::join!(
             self.check_provider(ProviderId::Claude, statuses.get(&ProviderId::Claude)),
             self.check_provider(ProviderId::Codex, statuses.get(&ProviderId::Codex)),
             self.check_provider(ProviderId::Mistral, statuses.get(&ProviderId::Mistral)),
+            self.check_provider(ProviderId::OpenCode, statuses.get(&ProviderId::OpenCode)),
         );
         DoctorReport {
-            providers: vec![claude, codex, mistral],
+            providers: vec![claude, codex, mistral, opencode],
         }
     }
 
@@ -234,6 +235,7 @@ fn minimum_version(provider: ProviderId) -> Version {
         ProviderId::Claude => Version::new(1, 0, 0),
         ProviderId::Codex => Version::new(0, 1, 0),
         ProviderId::Mistral => Version::new(0, 1, 0),
+        ProviderId::OpenCode => Version::new(2, 0, 0),
     }
 }
 
@@ -270,6 +272,7 @@ impl ReleaseLookup for RegistryLookup {
             ProviderId::Claude => npm(&self.client, "@anthropic-ai%2Fclaude-code").await?,
             ProviderId::Codex => npm(&self.client, "@openai%2Fcodex").await?,
             ProviderId::Mistral => pypi(&self.client).await?,
+            ProviderId::OpenCode => npm(&self.client, "@opencode%2Fcli").await?,
         };
         Version::parse(&version).ok_or(())
     }
@@ -334,6 +337,37 @@ mod tests {
         );
         assert_eq!(Version::parse("v2.4"), Some(Version::new(2, 4, 0)));
         assert_eq!(Version::parse("version unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn doctor_includes_opencode_and_checks_the_verified_major_version() {
+        let doctor = Doctor::with_lookup(StaticLookup(Ok(Version::new(2, 0, 26))));
+        let report = doctor
+            .check(BTreeMap::from([(
+                ProviderId::OpenCode,
+                status(ProviderId::OpenCode, "opencode v2.0.26"),
+            )]))
+            .await;
+        assert_eq!(report.providers.len(), ProviderId::ALL.len());
+        let opencode = report
+            .providers
+            .iter()
+            .find(|item| item.provider == ProviderId::OpenCode)
+            .unwrap();
+        assert!(matches!(
+            opencode.compatibility,
+            Compatibility::Supported { .. }
+        ));
+        let old = doctor
+            .check_provider(
+                ProviderId::OpenCode,
+                Some(&status(ProviderId::OpenCode, "1.3.13")),
+            )
+            .await;
+        assert!(matches!(
+            old.compatibility,
+            Compatibility::Unsupported { .. }
+        ));
     }
 
     /// The two things `check_provider` is for: a CLI too old to drive, and a

@@ -13,10 +13,12 @@
 
 pub mod claude;
 pub mod codex;
+pub mod opencode;
 pub mod vibe;
 
 pub use claude::ClaudeHistory;
 pub use codex::CodexHistory;
+pub use opencode::OpenCodeHistory;
 pub use vibe::VibeHistory;
 
 use crate::provider::ProviderId;
@@ -117,6 +119,17 @@ impl HistoryIndex {
     /// Readers rooted at the locations the installed CLIs use by default.
     pub fn from_home() -> Self {
         let home = dirs::home_dir();
+        // OpenCode follows XDG_DATA_HOME, as reported by `opencode debug paths`.
+        let opencode_database = dirs::data_dir().and_then(|data| {
+            let configured = std::env::var_os("OPENCODE_DB").map(PathBuf::from);
+            if configured.as_deref() == Some(Path::new(":memory:")) {
+                return None;
+            }
+            Some(
+                data.join("opencode")
+                    .join(configured.unwrap_or_else(|| "opencode.db".into())),
+            )
+        });
         let mut readers: Vec<Box<dyn ProviderHistory>> = Vec::new();
         if let Some(home) = home.as_ref() {
             readers.push(Box::new(ClaudeHistory::new(
@@ -131,6 +144,9 @@ impl HistoryIndex {
             .or_else(|| home.map(|home| home.join(".vibe")));
         if let Some(vibe_home) = vibe_home {
             readers.push(Box::new(VibeHistory::new(vibe_home.join("logs/session"))));
+        }
+        if let Some(database) = opencode_database {
+            readers.push(Box::new(OpenCodeHistory::new(database)));
         }
         Self { readers }
     }

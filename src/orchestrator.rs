@@ -1113,6 +1113,7 @@ fn native_resume_args(
     cli_version: Option<&str>,
 ) -> Vec<String> {
     match provider {
+        ProviderId::OpenCode => vec!["--standalone".into(), "--session".into(), session_id.into()],
         ProviderId::Claude | ProviderId::Mistral => {
             vec!["--resume".into(), session_id.into()]
         }
@@ -1822,6 +1823,10 @@ mod tests {
         assert_eq!(
             native_resume_args(ProviderId::Mistral, id, None),
             vec!["--resume", id]
+        );
+        assert_eq!(
+            native_resume_args(ProviderId::OpenCode, id, Some("opencode v2.0.26")),
+            vec!["--standalone", "--session", id]
         );
     }
 

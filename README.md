@@ -6,7 +6,7 @@
 
 **One mama duck for all your coding agents.**
 
-Claude Code, Codex and Mistral Vibe are the ducklings.<br>
+Claude Code, Codex, Mistral Vibe and OpenCode are the ducklings.<br>
 Ducky is who they follow: one terminal, one conversation, and the subscriptions you already pay for.
 
 [![CI](https://github.com/fdejean/ducky/actions/workflows/ci.yml/badge.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
@@ -22,7 +22,7 @@ Ducky is who they follow: one terminal, one conversation, and the subscriptions 
 ## Why
 
 You pay for more than one coding agent because each is good at something different, and
-because each one runs out. So the afternoon goes to three terminals, three
+because each one runs out. So the afternoon goes to separate terminals and
 half-conversations, and pasting context out of the one that just hit its limit into the
 one that hasn't.
 
@@ -33,7 +33,7 @@ it does it, and keeps the conversation alive when a provider can't.
 ## What it does
 
 - **Spends the subscriptions you already have.** Ducky drives the installed `claude`,
-  `codex` and `vibe` CLIs. No API keys, no second bill, no telemetry: your prompts and
+  `codex`, `vibe` and `opencode` CLIs using their existing authentication. Ducky adds no direct paid API integration or telemetry: your prompts and
   your code only ever travel through the provider CLIs you already use.
 - **Picks the agent for the task.** A prompt is classified — debugging, review,
   implementation, research — and matched against what each provider is good at. `/use`
@@ -61,7 +61,7 @@ it does it, and keeps the conversation alive when a provider can't.
 
 ## Quick start
 
-Ducky needs Rust, and at least one of Claude Code, Codex, or Mistral Vibe installed and
+Ducky needs Rust, and at least one of Claude Code, Codex, Mistral Vibe, or OpenCode installed and
 logged in. Linux is the currently verified platform for builds and live provider sessions.
 
 ```sh
@@ -93,11 +93,7 @@ test harness. The providers are scripted, so no model was called and no quota wa
 making it; the ducks are drawn. [assets/demo](assets/demo) has the recorder, the scene, and
 the commands that rebuild it.
 
-Each duckling is drawn after the CLI it stands for: Claude Code's mascot with a bill,
-Codex's blue cloud and prompt, Mistral's bands. Ducky drives those three today. The fourth,
-Cursor, wears a *soon* tag because it has no adapter yet: a provider is an adapter, a
-transcoder for its wire format, and a config entry, and [AGENTS.md](AGENTS.md) describes
-that boundary.
+The demo shows Claude Code, Codex and Mistral Vibe. The current build also supports OpenCode. The Cursor artwork remains a preview; Cursor has no adapter. [AGENTS.md](AGENTS.md) describes the provider boundary.
 
 ---
 
@@ -119,9 +115,9 @@ catch rather than the agent's to report back.
 
 In a local desktop terminal, **Ctrl+V** attaches a clipboard image as a visible draft chip,
 with text as the fallback. Backspace removes the image; Ctrl+Z and Ctrl+Y undo and redo.
-Images stay with stashed or queued drafts and saved conversations. Claude, Codex and
-modern Vibe ACP receive image inputs; older Vibe versions that do not advertise image
-support report an error. Clipboard reads are unavailable over SSH or inside tmux/screen;
+Images stay with stashed or queued drafts and saved conversations. Claude, Codex,
+Vibe and OpenCode receive image inputs when their transport advertises image
+support; unsupported versions report an error before sending the prompt. Clipboard reads are unavailable over SSH or inside tmux/screen;
 use terminal text paste there. Private PNG attachments are stored beside Ducky's ledger.
 Images over 5 MiB or the decoded-memory limit are rejected before a provider request.
 Returning to the terminal window repaints the current input surface and restores its
@@ -242,7 +238,7 @@ Restoring replaces the transcript with the stored conversation and pins the next
 
 Only what the two parties said is restored. Tool calls, tool results, sub-agent sidechains, and locally handled slash commands are left out, and a restored answer is not labeled with a model, because the provider stores do not record which model wrote each turn. A very long chat restores its most recent turns and says so; the provider still holds the whole conversation.
 
-Continuing a restored chat from the composer works with Claude Code, Codex, and Mistral Vibe.
+Continuing a restored chat from the composer works with Claude Code, Codex, Mistral Vibe, and OpenCode.
 
 ## Native provider sessions
 
@@ -250,7 +246,7 @@ After Ducky receives an answer, it captures that CLI's native session/thread ID 
 
 `Ctrl-B` returns to Ducky **without ending the session**. Quitting the provider CLI itself (its own `Ctrl-C` twice, `/exit`, and so on) closes the agent as usual; the detach key instead steps back to Ducky and leaves the provider process running. `Ctrl-C` is passed straight through so it still interrupts the provider's own work. A detached session reads as `detached` in the session strip and re-attaches with Enter, replaying whatever it printed while you were away. Sending a new Ducky prompt closes that CLI process before resuming the same conversation, releasing its writer lock. Switching conversations (`/new`, `/resume`) ends a detached session, as it belongs to the chat you left.
 
-Exact-ID handoff is supported for Claude Code, Codex, and Mistral Vibe.
+Exact-ID handoff is supported for Claude Code, Codex, Mistral Vibe, and OpenCode. OpenCode runs in standalone mode and resumes the same native session ID.
 
 Provider resume capability is probed in the background. Selecting and entering a session never waits for a version or help command. Ducky keeps its current screen visible during native CLI initialization; the provider replaces it on its first render, so the underlying shell does not flash between the two interfaces.
 
@@ -260,13 +256,17 @@ The PTY bridge contains the provider's alternate-screen enter/leave controls so 
 
 Model tiers currently map to replaceable provider suggestions:
 
-| Tier | Claude | Codex | Mistral Vibe |
-|---|---|---|---|
-| Frontier | Opus | GPT-6 Astra | Medium 3.5 |
-| Balanced | Sonnet | GPT-6.1 Sol | Medium 3.5 |
-| Fast | Haiku | GPT-6 Luna | Devstral Small |
+| Tier | Claude | Codex | Mistral Vibe | OpenCode |
+|---|---|---|---|---|
+| Frontier | Opus | GPT-6 Astra | Medium 3.5 | `openai/gpt-6-astra` |
+| Balanced | Sonnet | GPT-6.1 Sol | Medium 3.5 | `openai/gpt-6.1-sol` |
+| Fast | Haiku | GPT-6 Luna | Devstral Small | `openai/gpt-6-luna` |
 
 Availability depends on the installed CLI, subscription, region, and rollout. Direct `/model` selection accepts newer provider model IDs before Ducky's catalog is updated.
+
+Older Ducky configs gain the OpenCode default automatically; an explicit disabled or customized OpenCode entry is preserved.
+
+OpenCode 2.x is supported (verified with [2.0.26](https://github.com/anomalyco/opencode/tree/v2.0.26/packages/cli/src/acp)). `/provider opencode` locks it, and `/model opencode/openai/gpt-6.1-sol` selects an exact provider-qualified model. Authenticate through OpenCode itself; Ducky reuses that account and does not import credentials. These suggestions do not prove account access. OpenCode can use the same OpenAI account as Codex, so the two CLIs are not necessarily separate quota pools. OpenCode’s existing native saved tool permissions still apply in Ask mode. Ducky never chooses OpenCode’s permanent “Always allow” response; its approval dialog offers allow once or reject.
 
 These defaults were checked on October 9, 2026 against the [official Codex model recommendations](https://learn.chatgpt.com/docs/models) and the installed CLI's model list. Claude's `opus`, `sonnet`, and `haiku` aliases follow the [current Claude Code versions](https://code.claude.com/docs/en/model-config). Vibe uses configured aliases (`mistral-medium-3.5` and `devstral-small`), rather than substituting [Mistral API model IDs](https://docs.mistral.ai/vibe/code/cli/configuration).
 
@@ -318,6 +318,7 @@ The status page refreshes provider-specific usage in the background and lists ea
 - Claude uses the OAuth usage service behind `/usage` for current-session and weekly limits.
 - Codex uses app-server `account/rateLimits/read`.
 - Vibe uses ACP `usage_update` during a session and persisted `/status` statistics for latest-session context usage.
+- OpenCode subscription quota stays `unknown`: Ducky has no account-level quota surface for it. `/usage` still shows observed activity.
 
 `/usage` separately reports requests and tokens observed through Ducky. Percentages from incompatible provider windows are never averaged into a misleading global percentage.
 
@@ -371,6 +372,7 @@ they do not report the same things:
 | Codex, in the TUI | A real unified diff | Full diffs, with line numbers |
 | Codex, under `ducky run` | Nothing yet | Its changes do not appear |
 | Vibe | Nothing yet | Its changes do not appear |
+| OpenCode | Nothing yet | Its changes do not appear |
 
 Where a provider did not say where a change landed, Ducky draws no line-number gutter and
 heads the hunk `@@ position not reported @@` rather than working the numbers out for

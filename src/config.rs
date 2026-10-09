@@ -179,7 +179,19 @@ impl Config {
                 "removing the obsolete Mistral `fast` strength; choose speed with the Fast tier",
             );
         }
-        Ok((value.try_into()?, notices))
+        let mut config: Self = value.try_into()?;
+        // Older saved configurations name every provider explicitly. Introduce
+        // the new CLI without replacing a user's disabled or customized entry.
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            config.providers.entry(ProviderId::OpenCode)
+        {
+            entry.insert(
+                default_providers()
+                    .remove(&ProviderId::OpenCode)
+                    .expect("OpenCode ships a default"),
+            );
+        }
+        Ok((config, notices))
     }
 
     /// Checks what parses cleanly but cannot work.
@@ -276,6 +288,23 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                 daily_request_limit: None,
             },
         ),
+        (
+            OpenCode,
+            ProviderConfig {
+                enabled: true,
+                command: "opencode".into(),
+                args: vec![
+                    "run".into(),
+                    "--standalone".into(),
+                    "--format".into(),
+                    "json".into(),
+                    "{prompt}".into(),
+                ],
+                review_args: vec![],
+                strengths: vec!["implementation".into(), "debugging".into(), "review".into()],
+                daily_request_limit: None,
+            },
+        ),
     ]
     .into_iter()
     .collect()
@@ -337,7 +366,11 @@ mod tests {
         )
         .unwrap();
         config.validate().unwrap();
-        assert_eq!(notices.len(), 1);
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("obsolete Mistral"))
+        );
         assert_eq!(
             config.providers[&ProviderId::Mistral].strengths,
             ["implementation"]
@@ -419,6 +452,26 @@ mod tests {
         let built = Config::default();
         assert_eq!(loaded.interface.notify, built.interface.notify);
         assert_eq!(loaded.interface.appearance, built.interface.appearance);
+    }
+
+    #[test]
+    fn saved_configs_gain_opencode_without_overwriting_explicit_settings() {
+        let (old, notices) = Config::parse_saved("[providers.claude]\ncommand = 'claude'").unwrap();
+        assert_eq!(old.providers[&ProviderId::OpenCode].command, "opencode");
+        assert!(
+            notices.is_empty(),
+            "new provider defaults should not warn on every launch"
+        );
+        let (custom, notices) = Config::parse_saved(
+            "[providers.opencode]\ncommand = 'custom-opencode'\nenabled = false",
+        )
+        .unwrap();
+        assert_eq!(
+            custom.providers[&ProviderId::OpenCode].command,
+            "custom-opencode"
+        );
+        assert!(!custom.providers[&ProviderId::OpenCode].enabled);
+        assert!(notices.is_empty());
     }
 
     /// Every provider Ducky knows about needs an invocation, or it can never run.

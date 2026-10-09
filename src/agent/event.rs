@@ -148,6 +148,10 @@ pub enum RunEvent {
     AgentFinished {
         path: AgentPath,
     },
+    /// A child agent failed or was interrupted while its caller may continue.
+    AgentFailed {
+        path: AgentPath,
+    },
     /// An agent changed a file.
     ///
     /// Separate from the tool call that did it: one call may touch several
@@ -181,6 +185,7 @@ impl RunEvent {
             | Self::ToolFinished { path, .. }
             | Self::InteractionRequested { path, .. }
             | Self::AgentFinished { path }
+            | Self::AgentFailed { path }
             | Self::FileEdited { path, .. }
             | Self::Usage { path, .. } => Some(path),
             Self::Started { .. } | Self::Finished { .. } | Self::Note(_) => None,

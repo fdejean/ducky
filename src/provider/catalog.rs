@@ -210,7 +210,7 @@ impl ModelCatalog {
     /// intentionally easy to override through `replace_provider` or `upsert`.
     pub fn suggested() -> Self {
         use ModelTier::{Balanced, Fast, Frontier};
-        use ProviderId::{Claude, Codex, Mistral};
+        use ProviderId::{Claude, Codex, Mistral, OpenCode};
 
         let mut catalog = Self::empty();
         for spec in [
@@ -222,6 +222,11 @@ impl ModelCatalog {
             suggested(Codex, "gpt-6-astra", "GPT-6 Astra", Frontier),
             suggested(Codex, "gpt-6.1-sol", "GPT-6.1 Sol", Balanced),
             suggested(Codex, "gpt-6-luna", "GPT-6 Luna", Fast),
+            // Installed OpenCode 2.0.26 lists these provider-qualified IDs.
+            // Suggestions remain distinct from verified account availability.
+            suggested(OpenCode, "openai/gpt-6-astra", "GPT-6 Astra", Frontier),
+            suggested(OpenCode, "openai/gpt-6.1-sol", "GPT-6.1 Sol", Balanced),
+            suggested(OpenCode, "openai/gpt-6-luna", "GPT-6 Luna", Fast),
             // Vibe resolves `VIBE_ACTIVE_MODEL` against the `alias` field of its
             // own `[[models]]` config, and rejects anything else outright with
             // "Active model not found in configuration". These are aliases, not
@@ -412,6 +417,7 @@ pub fn display_model_name(provider: ProviderId, raw: &str) -> String {
         ProviderId::Claude => claude_display_name(raw),
         ProviderId::Codex => codex_display_name(raw),
         ProviderId::Mistral => generic_display_name(raw),
+        ProviderId::OpenCode => generic_display_name(raw),
     }
 }
 

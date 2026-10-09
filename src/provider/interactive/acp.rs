@@ -2,7 +2,7 @@
 //!
 //! ACP <https://agentclientprotocol.com> is a standard, not one vendor's idea,
 //! so this is an ACP *client* rather than a Vibe transport that happens to use
-//! JSON-RPC. Vibe is currently the only agent bound to it.
+//! JSON-RPC. Vibe and OpenCode are bound to it.
 //!
 //! The shape of a turn: `initialize`, `session/new`, then `session/prompt`,
 //! which does not return until the agent has finished. While it runs, the agent
@@ -48,6 +48,29 @@ impl InteractiveTransport for Vibe {
         run_turn(
             &acp_command(command),
             ProviderId::Mistral,
+            request,
+            events,
+            Some(interactions),
+        )
+        .await
+    }
+}
+
+/// OpenCode v2, over its standard ACP command.
+pub struct OpenCode;
+
+#[async_trait]
+impl InteractiveTransport for OpenCode {
+    async fn run_turn(
+        &self,
+        command: &str,
+        request: RunRequest<'_>,
+        events: Option<EventSink>,
+        interactions: InteractionReceiver,
+    ) -> Result<AgentOutput> {
+        run_turn(
+            command,
+            ProviderId::OpenCode,
             request,
             events,
             Some(interactions),
@@ -188,11 +211,23 @@ impl Session {
                     process.env("VIBE_ACTIVE_MODEL", model);
                 }
             }
+            ProviderId::OpenCode => {
+                process.arg("acp");
+                // v2 ACP owns a private server that inherits this invocation's
+                // environment; it never reconfigures the background service.
+                process.env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    crate::provider::approval::opencode_config(
+                        request.approval,
+                        std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+                    )?,
+                );
+            }
             ProviderId::Claude | ProviderId::Codex => {}
         }
-        let mut child = process.spawn().with_context(|| {
-            format!("launching `{command}`. Vibe ships ACP as a separate binary next to `vibe`")
-        })?;
+        let mut child = process
+            .spawn()
+            .with_context(|| format!("launching `{command}` for {provider} ACP"))?;
         let stdin = child.stdin.take().context("acp stdin")?;
         let stdout = child.stdout.take().context("acp stdout")?;
         Ok(Self {
@@ -288,7 +323,10 @@ pub async fn run_turn(
                 // Ducky does not lend the agent its own filesystem access: the
                 // agent already has the directory, and the user vouched for that
                 // directory and not for Ducky acting as its proxy.
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}}
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "_meta": {"opencode/child-session-updates": provider == ProviderId::OpenCode}
+                }
             }),
         )
         .await?;
@@ -356,61 +394,76 @@ pub async fn run_turn(
     // `default_agent` for every turn, so "auto approve" on the composer sat over
     // a turn that still stopped to ask, and "ask each time" over one that might
     // not have.
-    match mode_call(request.approval, &modes) {
-        ModeCall::Set(mode_id) => {
-            session
-                .call(
-                    "session/set_mode",
-                    json!({"sessionId": session_id, "modeId": mode_id}),
-                )
-                .await?;
+    if provider == ProviderId::OpenCode {
+        let mode = if request.approval == ApprovalMode::Plan {
+            "plan"
+        } else {
+            "build"
+        };
+        select_config(
+            &mut session,
+            &session_id,
+            &mut opened,
+            "mode",
+            mode,
+            provider,
+        )
+        .await?;
+    } else {
+        match mode_call(request.approval, &modes) {
+            ModeCall::Set(mode_id) => {
+                session
+                    .call(
+                        "session/set_mode",
+                        json!({"sessionId": session_id, "modeId": mode_id}),
+                    )
+                    .await?;
+            }
+            ModeCall::Unsupported => {}
+            ModeCall::Missing(mode_id) => bail!(
+                "{provider} has no “{mode_id}” mode, so this turn cannot run under {}. Choose another mode with Shift+Tab.",
+                request.approval.label()
+            ),
         }
-        ModeCall::Unsupported => {}
-        ModeCall::Missing(mode_id) => bail!(
-            "{provider} has no “{mode_id}” mode, so this turn cannot run under {}. \
-             Choose another mode with Shift+Tab.",
-            request.approval.label()
-        ),
     }
 
-    // Vibe pins a model to a saved session, which can outrank the startup
-    // environment on resume. Its modern ACP configuration surface explicitly
-    // selects the requested alias, and rejects an unavailable lock before any
-    // model prompt rather than silently falling back to the session default.
-    if provider == ProviderId::Mistral
-        && let Some(model) = request.model
-        && let Some(option) = opened
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .and_then(|options| {
-                options
-                    .iter()
-                    .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
-            })
-    {
-        let offered = option
-            .get("options")
-            .and_then(Value::as_array)
-            .is_some_and(|options| {
-                options
-                    .iter()
-                    .any(|option| option.get("value").and_then(Value::as_str) == Some(model))
-            });
-        if !offered {
-            bail!(
-                "Vibe does not advertise the selected model alias “{model}”. Choose a configured alias with /model; this turn was not sent."
-            );
-        }
-        let configured = session
-            .call(
-                "session/set_config_option",
-                json!({
-                    "sessionId": session_id, "configId": "model", "value": model,
-                }),
+    // The requested model outranks a saved session's default. Check advertised
+    // values and explicitly select it before any prompt is sent.
+    if let Some(model) = request.model {
+        if provider == ProviderId::OpenCode {
+            let (model, effort) = model
+                .split_once('#')
+                .map_or((model, None), |(base, effort)| (base, Some(effort)));
+            select_config(
+                &mut session,
+                &session_id,
+                &mut opened,
+                "model",
+                model,
+                provider,
             )
             .await?;
-        if let Some(options) = configured.get("configOptions") {
-            opened["configOptions"] = options.clone();
+            if let Some(effort) = effort {
+                select_config(
+                    &mut session,
+                    &session_id,
+                    &mut opened,
+                    "effort",
+                    effort,
+                    provider,
+                )
+                .await?;
+            }
+        } else if config_option(&opened, "model").is_some() {
+            select_config(
+                &mut session,
+                &session_id,
+                &mut opened,
+                "model",
+                model,
+                provider,
+            )
+            .await?;
         }
     }
 
@@ -448,6 +501,58 @@ pub async fn run_turn(
         interactions,
     )
     .await
+}
+
+fn config_option<'a>(opened: &'a Value, id: &str) -> Option<&'a Value> {
+    opened
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|option| option.get("id").and_then(Value::as_str) == Some(id))
+}
+
+fn offers(option: &Value, value: &str) -> bool {
+    option
+        .get("options")
+        .and_then(Value::as_array)
+        .is_some_and(|options| {
+            options
+                .iter()
+                .any(|option| option.get("value").and_then(Value::as_str) == Some(value))
+        })
+}
+
+async fn select_config(
+    session: &mut Session,
+    session_id: &str,
+    opened: &mut Value,
+    id: &str,
+    value: &str,
+    provider: ProviderId,
+) -> Result<()> {
+    let offered = config_option(opened, id).is_some_and(|option| offers(option, value));
+    anyhow::ensure!(
+        offered,
+        "{provider} does not advertise the selected {id} “{value}”. Choose an available value; this turn was not sent."
+    );
+    let configured = session
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": id, "value": value}),
+        )
+        .await?;
+    let options = configured
+        .get("configOptions")
+        .context("ACP configuration reply omitted configOptions")?;
+    opened["configOptions"] = options.clone();
+    anyhow::ensure!(
+        config_option(opened, id)
+            .and_then(|option| option.get("currentValue"))
+            .and_then(Value::as_str)
+            == Some(value),
+        "{provider} did not confirm the requested {id} “{value}”; this turn was not sent."
+    );
+    Ok(())
 }
 
 /// The turn itself: narration out, permission requests in, until `session/prompt`
@@ -617,7 +722,7 @@ fn session_scoped(options: &[Value]) -> Option<String> {
         .iter()
         .filter(|option| option.get("kind").and_then(Value::as_str) == Some("allow_always"))
         .filter_map(|option| option.get("optionId").and_then(Value::as_str))
-        .find(|id| !id.contains("permanent"))
+        .find(|id| *id == "allow_always")
         .map(str::to_owned)
 }
 

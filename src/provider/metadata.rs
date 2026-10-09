@@ -59,6 +59,7 @@ pub fn extract_model_metadata(
             ProviderId::Mistral => {
                 collect_mistral(value, &mut primary_candidates, &mut observed_models)
             }
+            ProviderId::OpenCode => {}
         }
     }
 
@@ -97,6 +98,13 @@ pub fn extract_session_id(output: &AgentOutput) -> Option<String> {
             "/sessionId",
             "/params/session_id",
             "/params/sessionId",
+        ],
+        ProviderId::OpenCode => &[
+            "/sessionID",
+            "/session_id",
+            "/params/sessionId",
+            "/params/sessionID",
+            "/result/sessionId",
         ],
         ProviderId::Codex => &[
             "/thread_id",
@@ -204,6 +212,7 @@ pub fn friendly_model_name(provider: ProviderId, id: &str) -> String {
         ProviderId::Claude => friendly_claude(id),
         ProviderId::Codex => friendly_codex(id),
         ProviderId::Mistral => friendly_mistral(id),
+        ProviderId::OpenCode => id.to_owned(),
     }
 }
 

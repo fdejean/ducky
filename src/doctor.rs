@@ -276,6 +276,7 @@ fn install_command(provider: ProviderId) -> &'static str {
         ProviderId::Claude => "npm install -g @anthropic-ai/claude-code",
         ProviderId::Codex => "npm install -g @openai/codex",
         ProviderId::Mistral => "pip install --upgrade mistral-vibe",
+        ProviderId::OpenCode => "npm install -g @opencode/cli",
     }
 }
 

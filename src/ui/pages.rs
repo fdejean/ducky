@@ -375,7 +375,7 @@ impl<'a> App<'a> {
         let mut lines = vec![Line::from(vec![
             Span::styled("● ", Style::default().fg(dot)),
             Span::styled(
-                format!("{:<8}", provider_title(provider)),
+                format!("{:<9}", provider_title(provider)),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!("{health:<14}"), Style::default().fg(dot)),
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(app.freshness(), "not refreshed yet");
         let text = plain(&app.providers_text(80));
         assert!(
-            text.contains("0/3 providers report live quota"),
+            text.contains("0/4 providers report live quota"),
             "an unrefreshed panel did not say nobody had reported:\n{text}"
         );
     }

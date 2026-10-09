@@ -168,6 +168,7 @@ pub fn transport_for(provider: ProviderId) -> Option<&'static dyn InteractiveTra
         ProviderId::Claude => Some(&claude::Claude),
         ProviderId::Codex => Some(&codex::Codex),
         ProviderId::Mistral => Some(&acp::Vibe),
+        ProviderId::OpenCode => Some(&acp::OpenCode),
     }
 }
 

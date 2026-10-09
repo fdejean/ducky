@@ -109,6 +109,20 @@ pub(super) fn apply(provider: ProviderId, mode: ApprovalMode, args: &mut Vec<Str
         // turn approving everything, and a mode that lies about autonomy is
         // worse than no mode at all.
         (Mistral, mode) => args.extend(["--agent".to_owned(), vibe_agent(mode).to_owned()]),
+        // Permission policy is supplied through opencode_config at the process
+        // boundary; never use --auto, which would override individual asks.
+        (OpenCode, mode) => {
+            // A saved invocation must not silently override the current badge.
+            args.retain(|arg| arg != "--auto");
+            while let Some(index) = args.iter().position(|arg| arg == "--agent") {
+                let end = (index + 2).min(args.len());
+                args.drain(index..end);
+            }
+            args.extend([
+                "--agent".to_owned(),
+                if mode == Plan { "plan" } else { "build" }.to_owned(),
+            ]);
+        }
         (_, Ask) => {}
         (Claude, mode) => args.extend([
             "--permission-mode".to_owned(),
@@ -135,6 +149,83 @@ pub(super) fn apply(provider: ProviderId, mode: ApprovalMode, args: &mut Vec<Str
             },
         ),
     }
+}
+
+/// OpenCode 2 uses native permission rules, independent of the agent selected
+/// through ACP. Keep unrelated invocation configuration and explicit denials;
+/// replace permissive rules with the autonomy the composer actually granted.
+/// Managed provider policies still evaluate after these authored rules.
+pub(crate) fn opencode_config(
+    mode: ApprovalMode,
+    existing: Option<&str>,
+) -> anyhow::Result<String> {
+    use serde_json::{Value, json};
+    let mut config: Value = match existing {
+        Some(existing) => serde_json::from_str(existing)?,
+        None => json!({}),
+    };
+    let object = config
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("OPENCODE_CONFIG_CONTENT must be a JSON object"))?;
+    let default = match mode {
+        ApprovalMode::Plan => "deny",
+        ApprovalMode::Ask | ApprovalMode::AcceptEdits => "ask",
+        ApprovalMode::AutoApprove => "allow",
+    };
+    let mut rules = vec![json!({"action":"*", "resource":"*", "effect":default})];
+    if mode == ApprovalMode::Plan {
+        for action in ["read", "glob", "grep", "list"] {
+            rules.push(json!({"action":action,"resource":"*","effect":"allow"}));
+        }
+    } else if mode == ApprovalMode::AcceptEdits {
+        rules.push(json!({"action":"edit","resource":"*","effect":"allow"}));
+    }
+    fn replace_rules(
+        target: &mut serde_json::Map<String, Value>,
+        rules: &[Value],
+    ) -> anyhow::Result<()> {
+        let mut policy = rules.to_vec();
+        if let Some(previous) = target.get("permissions") {
+            let previous = previous.as_array().ok_or_else(|| {
+                anyhow::anyhow!("OpenCode permissions must be an array of native rules")
+            })?;
+            policy.extend(
+                previous
+                    .iter()
+                    .filter(|rule| rule.get("effect").and_then(Value::as_str) == Some("deny"))
+                    .cloned(),
+            );
+        }
+        target.insert("permissions".into(), Value::Array(policy));
+        Ok(())
+    }
+    let global_denials = object
+        .get("permissions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rule| rule.get("effect").and_then(Value::as_str) == Some("deny"))
+        .cloned()
+        .collect::<Vec<_>>();
+    replace_rules(object, &rules)?;
+    // Agent rules have later precedence than global rules. Carry global
+    // denials into the agent override too, so a wildcard grant cannot erase one.
+    rules.extend(global_denials);
+    let agents = object
+        .entry("agents")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("OpenCode agents must be an object"))?;
+    for name in ["build", "plan"] {
+        agents.entry(name).or_insert_with(|| json!({}));
+    }
+    for agent in agents.values_mut() {
+        let agent = agent
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("OpenCode agent settings must be an object"))?;
+        replace_rules(agent, &rules)?;
+    }
+    Ok(serde_json::to_string(&config)?)
 }
 
 /// Point an existing `--sandbox` at `value`, or add the pair if the configured
@@ -164,6 +255,89 @@ fn sandbox_flag(args: &[String]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_policy_tracks_all_modes_preserving_config_and_explicit_denials() {
+        use serde_json::{Value, json};
+        for (mode, default) in [
+            (ApprovalMode::Ask, "ask"),
+            (ApprovalMode::Plan, "deny"),
+            (ApprovalMode::AcceptEdits, "ask"),
+            (ApprovalMode::AutoApprove, "allow"),
+        ] {
+            let existing = json!({"model":"custom/model", "permissions":[{"action":"bash","resource":"rm *","effect":"deny"}], "agents":{"build":{"description":"mine","permissions":[{"action":"edit","resource":"protected/*","effect":"deny"}]}}});
+            let config: Value =
+                serde_json::from_str(&opencode_config(mode, Some(&existing.to_string())).unwrap())
+                    .unwrap();
+            assert_eq!(config["model"], "custom/model");
+            assert_eq!(config["permissions"][0]["effect"], default);
+            assert_eq!(
+                config["permissions"].as_array().unwrap().last().unwrap()["effect"],
+                "deny"
+            );
+            assert_eq!(config["agents"]["build"]["description"], "mine");
+            assert_eq!(
+                config["agents"]["build"]["permissions"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["resource"],
+                "protected/*"
+            );
+            let plan = config["agents"]["plan"]["permissions"].as_array().unwrap();
+            assert_eq!(plan[0]["effect"], default);
+            assert_eq!(
+                plan.last().unwrap(),
+                &json!({"action":"bash","resource":"rm *","effect":"deny"})
+            );
+            if mode == ApprovalMode::Plan {
+                assert_eq!(plan.len(), 6);
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|rule| rule["action"] == "bash" && rule["effect"] == "allow")
+                );
+            }
+            if mode == ApprovalMode::AcceptEdits {
+                assert_eq!(
+                    plan[1],
+                    json!({"action":"edit","resource":"*","effect":"allow"})
+                );
+            }
+        }
+        for invalid in [
+            "invalid",
+            "null",
+            "[]",
+            r#"{"agents":[]}"#,
+            r#"{"permissions":"allow"}"#,
+        ] {
+            assert!(
+                opencode_config(ApprovalMode::Ask, Some(invalid)).is_err(),
+                "invalid existing config must not silently disappear: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_saved_auto_flag_cannot_override_the_current_mode() {
+        assert_eq!(
+            applied(
+                ProviderId::OpenCode,
+                ApprovalMode::Plan,
+                &["run", "--auto", "--agent", "build", "prompt"]
+            ),
+            ["run", "prompt", "--agent", "plan"]
+        );
+        assert_eq!(
+            applied(
+                ProviderId::OpenCode,
+                ApprovalMode::Ask,
+                &["run", "--auto", "prompt"]
+            ),
+            ["run", "prompt", "--agent", "build"]
+        );
+    }
 
     fn applied(provider: ProviderId, mode: ApprovalMode, args: &[&str]) -> Vec<String> {
         let mut args = args.iter().map(|arg| (*arg).to_owned()).collect();

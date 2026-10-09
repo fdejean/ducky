@@ -764,6 +764,7 @@ mod tests {
             (ProviderId::Claude, 99.0),
             (ProviderId::Codex, 97.0),
             (ProviderId::Mistral, 98.0),
+            (ProviderId::OpenCode, 99.0),
         ] {
             fixture.quota.record(provider, used);
         }

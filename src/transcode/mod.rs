@@ -9,6 +9,7 @@ mod acp;
 mod claude;
 mod codex;
 mod codex_app_server;
+mod opencode;
 mod vibe;
 
 use crate::{agent::event::RunEvent, provider::ProviderId};
@@ -37,6 +38,7 @@ pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
         ProviderId::Claude => Box::new(claude::Claude::default()),
         ProviderId::Codex => Box::new(codex::Codex),
         ProviderId::Mistral => Box::new(vibe::Vibe),
+        ProviderId::OpenCode => Box::new(opencode::OpenCode::default()),
     }
 }
 
@@ -48,7 +50,7 @@ pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
 /// so which transcoder a Vibe turn needs depends on how it was run, and that is
 /// the transport's business rather than the provider's.
 pub fn acp() -> Box<dyn Transcoder> {
-    Box::new(acp::Acp)
+    Box::new(acp::Acp::default())
 }
 
 /// The transcoder for `codex app-server`'s JSON-RPC notifications.
@@ -65,6 +67,27 @@ pub fn codex_app_server() -> Box<dyn Transcoder> {
 
 /// Collect every event a recorded stream produces. Used by the fixture tests and
 /// by any caller that wants a whole run rather than a live feed.
+/// Replay OpenCode's recorded wire format through the same stream parser used
+/// live. Its CLI stdout and ACP output are different protocols.
+pub(crate) fn opencode_output(events: &[crate::provider::AgentEvent]) -> Vec<RunEvent> {
+    use crate::provider::AgentEvent;
+    let is_acp = events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Json(value) if value.get("jsonrpc").is_some()));
+    let mut transcoder = if is_acp {
+        acp()
+    } else {
+        for_provider(ProviderId::OpenCode)
+    };
+    let mut normalized = Vec::new();
+    for event in events {
+        if let AgentEvent::Json(value) = event {
+            transcoder.line(&value.to_string(), &mut normalized);
+        }
+    }
+    normalized
+}
+
 #[cfg(test)]
 pub fn transcode_all(provider: ProviderId, stream: &str) -> Vec<RunEvent> {
     let mut transcoder = for_provider(provider);

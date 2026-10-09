@@ -70,6 +70,26 @@ pub fn capture_at(
 /// searched for recursively and a provider restates its running totals as the
 /// turn goes: adding them up counts the same tokens once per event.
 fn sample(output: &AgentOutput) -> UsageSample {
+    // OpenCode's one-shot counters describe individual model steps, not running
+    // totals. Reuse its transcoder rather than another parser or recursive max.
+    if output.provider == ProviderId::OpenCode {
+        let events = crate::transcode::opencode_output(&output.events);
+        let mut total = UsageSample::default();
+        let mut observed = false;
+        for event in events {
+            if let crate::agent::event::RunEvent::Usage { sample, .. } = event {
+                observed = true;
+                total.input_tokens = total.input_tokens.saturating_add(sample.input_tokens);
+                total.output_tokens = total.output_tokens.saturating_add(sample.output_tokens);
+                total.cache_tokens = total.cache_tokens.saturating_add(sample.cache_tokens);
+                total.cost_usd += sample.cost_usd;
+            }
+        }
+        if observed {
+            return total;
+        }
+        // ACP prompt replies expose turn totals through the common names below.
+    }
     let mut sample = UsageSample::default();
     for event in &output.events {
         let AgentEvent::Json(value) = event else {
@@ -343,6 +363,20 @@ mod tests {
     /// A provider restates its running totals as a turn goes, so the same tokens
     /// arrive several times. Summing them bills the user once per event: the
     /// final `input_tokens` here is 100, and a sum would call it 180.
+    #[test]
+    fn opencode_step_usage_adds_distinct_steps_without_recounting_duplicates() {
+        let mut output = run(vec![
+            json!({"type":"step_finish","part":{"id":"one","tokens":{"input":10,"output":3},"cost":0.01}}),
+            json!({"type":"step_finish","part":{"id":"one","tokens":{"input":10,"output":3},"cost":0.01}}),
+            json!({"type":"step_finish","part":{"id":"two","tokens":{"input":15,"output":5,"cache":{"read":2}},"cost":0.02}}),
+        ]);
+        output.provider = ProviderId::OpenCode;
+        let sample = sample(&output);
+        assert_eq!(sample.input_tokens, 25);
+        assert_eq!(sample.output_tokens, 8);
+        assert_eq!(sample.cache_tokens, 2);
+        assert!((sample.cost_usd - 0.03).abs() < f64::EPSILON);
+    }
     #[test]
     fn a_running_total_restated_is_not_spent_twice() {
         let sample = sample(&run(vec![

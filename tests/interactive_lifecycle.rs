@@ -32,7 +32,9 @@ async fn turn(
     match provider {
         ProviderId::Claude => claude::run_turn(command, request, Some(sink), None).await,
         ProviderId::Codex => codex::run_turn(command, request, Some(sink), None).await,
-        ProviderId::Mistral => acp::run_turn(command, provider, request, Some(sink), None).await,
+        ProviderId::Mistral | ProviderId::OpenCode => {
+            acp::run_turn(command, provider, request, Some(sink), None).await
+        }
     }
 }
 

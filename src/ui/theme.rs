@@ -305,6 +305,7 @@ impl Theme {
             ProviderId::Claude => self.provider_claude,
             ProviderId::Codex => self.provider_codex,
             ProviderId::Mistral => self.provider_mistral,
+            ProviderId::OpenCode => self.text,
         }
     }
 }
@@ -508,7 +509,7 @@ mod tests {
         }
     }
 
-    const PROVIDERS: [ProviderId; 3] = [ProviderId::Claude, ProviderId::Codex, ProviderId::Mistral];
+    const PROVIDERS: [ProviderId; 4] = ProviderId::ALL;
 
     #[test]
     fn providers_stay_distinguishable() {

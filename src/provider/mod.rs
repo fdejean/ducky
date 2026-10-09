@@ -50,9 +50,10 @@ pub enum ProviderId {
     Claude,
     Codex,
     Mistral,
+    OpenCode,
 }
 impl ProviderId {
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Mistral];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Mistral, Self::OpenCode];
 
     /// The canonical name: what the user types, what `serde` writes, what the
     /// ledger stores. This is the only table of provider names in the crate —
@@ -63,6 +64,7 @@ impl ProviderId {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Mistral => "mistral",
+            Self::OpenCode => "opencode",
         }
     }
 }
@@ -374,10 +376,13 @@ impl CommandAdapter {
             args = resume_args(self.id, args, session_id)?;
         }
         approval::apply(self.id, request.approval, &mut args);
-        if let Some(model) = request.model
-            && self.id != ProviderId::Mistral
-        {
-            args.extend(["--model".into(), model.into()]);
+        if let Some(model) = request.model {
+            match self.id {
+                ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => {
+                    args.extend(["--model".into(), model.into()]);
+                }
+                ProviderId::Mistral => {}
+            }
         }
         // The user vouched for this directory, so tell the provider. Each spells
         // it differently, and neither flag is persisted by the provider: Codex
@@ -398,7 +403,7 @@ fn trust_flag(provider: ProviderId) -> Option<&'static str> {
     match provider {
         ProviderId::Codex => Some("--skip-git-repo-check"),
         ProviderId::Mistral => Some("--trust"),
-        ProviderId::Claude => None,
+        ProviderId::Claude | ProviderId::OpenCode => None,
     }
 }
 
@@ -417,6 +422,10 @@ fn resume_args(
                 .position(|arg| arg == "exec")
                 .context("resuming codex requires an `exec` command; check its configured args")?;
             args.splice(exec + 1..exec + 1, ["resume".into(), session_id.to_owned()]);
+            Ok(args)
+        }
+        ProviderId::OpenCode => {
+            args.extend(["--session".into(), session_id.to_owned()]);
             Ok(args)
         }
         ProviderId::Claude | ProviderId::Mistral => {
@@ -511,10 +520,20 @@ impl AgentAdapter for CommandAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if self.id == ProviderId::Mistral
-            && let Some(model) = request.model
-        {
-            command.env("VIBE_ACTIVE_MODEL", model);
+        match self.id {
+            ProviderId::Mistral => {
+                if let Some(model) = request.model {
+                    command.env("VIBE_ACTIVE_MODEL", model);
+                }
+            }
+            ProviderId::OpenCode => {
+                let existing = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+                command.env(
+                    "OPENCODE_CONFIG_CONTENT",
+                    approval::opencode_config(request.approval, existing.as_deref())?,
+                );
+            }
+            ProviderId::Claude | ProviderId::Codex => {}
         }
         for image in request.images {
             command.arg("--image").arg(&image.path);
@@ -687,6 +706,33 @@ mod tests {
             vec!["--json", "hi", "--model", "opus"]
         );
     }
+    #[test]
+    fn opencode_run_preserves_provider_qualified_model_and_session() {
+        let provider = crate::config::Config::default().providers[&ProviderId::OpenCode].clone();
+        let adapter = CommandAdapter::new(ProviderId::OpenCode, provider);
+        let request = RunRequest::new("hi", Path::new("."))
+            .model(Some("openai/gpt-6.1-sol"))
+            .resume(Some("ses_exact_123"));
+        let args = adapter.rendered_args(&request).unwrap();
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "hi",
+                "--session",
+                "ses_exact_123",
+                "--agent",
+                "build",
+                "--model",
+                "openai/gpt-6.1-sol"
+            ]
+        );
+        assert_eq!(trust_flag(ProviderId::OpenCode), None);
+    }
+
     /// A guard is waived only once the user has answered, and only in the way
     /// that provider spells it. Nothing reaches a provider's command line on its
     /// own.

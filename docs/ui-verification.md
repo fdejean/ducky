@@ -57,3 +57,22 @@ the automated suite uses isolated clipboard and provider fixtures.
 Native clipboard image access requires a local desktop connection. SSH and terminal
 multiplexers must not read an unrelated clipboard on the remote host. The README
 records provider support and alternatives for those environments.
+
+## OpenCode 2
+
+- [ ] Authenticate in OpenCode, then run `ducky doctor`. OpenCode 2.x appears
+      alongside the other installed CLIs.
+- [ ] Select `/model opencode/openai/gpt-6-luna` and send a short prompt. The
+      answer streams under OpenCode and the footer names the selected model.
+- [ ] Request a small file change in Ask mode. Allow once or reject; rejection
+      leaves the file unchanged. Existing native saved permissions still apply.
+- [ ] Switch to Plan mode and request a change. Files stay unchanged.
+- [ ] Ask OpenCode to delegate a small task. Expand the child agent; its output
+      and tools stay under that child and settle when it finishes.
+- [ ] Enter the session's native CLI and send a short prompt there. Return with
+      Ctrl+B; the native prompt and answer appear in Ducky's transcript.
+- [ ] Continue in Ducky, then quit and use the printed `ducky --resume ID` command.
+      The same native OpenCode conversation remains resumable.
+- [ ] Paste an image and ask about its contents. The chosen model describes it.
+- [ ] Repeat model selection and native return in an 80-column terminal. OpenCode
+      account quota remains unknown, never an invented percentage.

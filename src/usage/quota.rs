@@ -29,6 +29,8 @@ pub fn extract(output: &AgentOutput) -> ProviderMetadata {
         ProviderId::Claude => claude(output),
         ProviderId::Codex => codex(output),
         ProviderId::Mistral => mistral(output),
+        // OpenCode is a multi-backend CLI; observed tokens are not account quota.
+        ProviderId::OpenCode => ProviderMetadata::default(),
     }
 }
 fn values(output: &AgentOutput) -> impl Iterator<Item = &Value> {
@@ -177,6 +179,17 @@ mod tests {
             success: true,
             exit_code: Some(0),
         }
+    }
+    #[test]
+    fn opencode_observed_usage_never_becomes_subscription_quota() {
+        let metadata = extract(&output(
+            ProviderId::OpenCode,
+            vec![serde_json::json!({
+                "type":"step_finish", "part":{"tokens":{"input":100,"output":20}},
+                "usage":{"usedPercent":50}, "allowed":true
+            })],
+        ));
+        assert!(metadata.quota_windows.is_empty());
     }
     #[test]
     fn claude_model_and_unknown_percent() {

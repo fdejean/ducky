@@ -430,6 +430,11 @@ impl AgentRun {
                     agent.finish(State::Done);
                 }
             }
+            RunEvent::AgentFailed { path } => {
+                if let Some(agent) = self.root.agent_mut(&path) {
+                    agent.finish(State::Failed);
+                }
+            }
             RunEvent::FileEdited { path, edit } => {
                 if let Some(agent) = self.root.agent_mut(&path) {
                     agent.nodes.push(Node::Edit(edit));

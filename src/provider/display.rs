@@ -4,11 +4,22 @@
 //! understand. Anything Ducky renders *normally* goes through
 //! [`crate::transcode`] instead, which knows what it is reading.
 
-use crate::provider::{AgentEvent, AgentOutput};
+use crate::provider::{AgentEvent, AgentOutput, ProviderId};
 use std::collections::HashSet;
 
 impl AgentOutput {
     pub fn display_text(&self, details: bool) -> String {
+        if self.provider == ProviderId::OpenCode && !details {
+            let mut run = crate::agent::tree::AgentRun::new(
+                crate::agent::tree::RunRole::Primary,
+                self.provider,
+                None,
+            );
+            for event in crate::transcode::opencode_output(&self.events) {
+                run.apply(event);
+            }
+            return run.root.text();
+        }
         let mut lines = Vec::new();
         let mut seen = HashSet::new();
         for event in &self.events {
@@ -67,6 +78,9 @@ fn json_text(value: &serde_json::Value) -> Option<String> {
         return None;
     }
     [
+        "/part/text",
+        "/error/data/message",
+        "/error/message",
         "/delta/text",
         "/delta",
         "/item/text",
@@ -117,6 +131,40 @@ fn collapse_duplicates(lines: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::provider::ProviderId;
+
+    #[test]
+    fn opencode_acp_answers_keep_deltas_and_exclude_child_prose() {
+        let events = include_str!("../../tests/fixtures/streams/opencode_child_acp.jsonl")
+            .lines()
+            .map(|line| AgentEvent::Json(serde_json::from_str(line).unwrap()))
+            .collect();
+        let output = AgentOutput {
+            provider: ProviderId::OpenCode,
+            events,
+            success: true,
+            exit_code: Some(0),
+        };
+        assert_eq!(output.display_text(false).trim(), "DUCKY_CHILD_5319");
+    }
+
+    #[test]
+    fn opencode_cli_answers_use_the_cli_transcoder() {
+        let events = vec![
+            AgentEvent::Json(
+                serde_json::json!({"type":"text", "sessionID":"native", "part":{"id":"one", "text":"Hello "}}),
+            ),
+            AgentEvent::Json(
+                serde_json::json!({"type":"text", "sessionID":"native", "part":{"id":"two", "text":"there"}}),
+            ),
+        ];
+        let output = AgentOutput {
+            provider: ProviderId::OpenCode,
+            events,
+            success: true,
+            exit_code: Some(0),
+        };
+        assert_eq!(output.display_text(false), "Hello there");
+    }
 
     #[test]
     fn hides_claude_protocol_and_keeps_answer() {
