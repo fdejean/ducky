@@ -431,6 +431,8 @@ and authenticate the provider CLIs you intend to use. Packaging creates
 [MIT licensed](LICENSE), with upstream theme attribution in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+The supported provider config keys are `claude`, `codex`, and `mistral`. Remove retired provider sections from existing config files; unknown provider keys are rejected. Use `/tier fast` to choose speed, rather than adding `fast` to a provider’s task strengths.
+
 `ducky providers doctor` checks every configured CLI version against Ducky's
 supported minimum and consults its public release registry for an available newer
 version. It never installs or updates anything; unavailable release data is

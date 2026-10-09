@@ -165,24 +165,19 @@ impl Config {
     fn parse_saved(input: &str) -> Result<(Self, Vec<&'static str>)> {
         let mut value: toml::Value = toml::from_str(input)?;
         let mut notices = Vec::new();
-        if let Some(providers) = value
+        if let Some(strengths) = value
             .get_mut("providers")
-            .and_then(toml::Value::as_table_mut)
+            .and_then(|providers| providers.get_mut("mistral"))
+            .and_then(|provider| provider.get_mut("strengths"))
+            .and_then(toml::Value::as_array_mut)
+            && strengths
+                .iter()
+                .any(|strength| strength.as_str() == Some("fast"))
         {
-            if providers.remove("gemini").is_some() {
-                notices.push("ignoring retired provider `gemini`");
-            }
-            if let Some(strengths) = providers
-                .get_mut("mistral")
-                .and_then(|provider| provider.get_mut("strengths"))
-                .and_then(toml::Value::as_array_mut)
-                && strengths
-                    .iter()
-                    .any(|strength| strength.as_str() == Some("fast"))
-            {
-                strengths.retain(|strength| strength.as_str() != Some("fast"));
-                notices.push("removing the obsolete Mistral `fast` strength; choose speed with the Fast tier");
-            }
+            strengths.retain(|strength| strength.as_str() != Some("fast"));
+            notices.push(
+                "removing the obsolete Mistral `fast` strength; choose speed with the Fast tier",
+            );
         }
         Ok((value.try_into()?, notices))
     }
@@ -338,15 +333,15 @@ mod tests {
     #[test]
     fn saved_legacy_defaults_migrate_without_accepting_typos() {
         let (config, notices) = Config::parse_saved(
-            "[providers.gemini]\ncommand = 'gemini'\n[providers.mistral]\ncommand = 'vibe'\nstrengths = ['implementation', 'fast']\n"
-        ).unwrap();
+            "[providers.mistral]\ncommand = 'vibe'\nstrengths = ['implementation', 'fast']\n",
+        )
+        .unwrap();
         config.validate().unwrap();
-        assert_eq!(notices.len(), 2);
+        assert_eq!(notices.len(), 1);
         assert_eq!(
             config.providers[&ProviderId::Mistral].strengths,
             ["implementation"]
         );
-        assert!(!toml::to_string(&config).unwrap().contains("gemini"));
         assert!(Config::parse_saved("[providers.claudd]\ncommand = 'claude'").is_err());
         let (config, _) =
             Config::parse_saved("[providers.mistral]\ncommand = 'vibe'\nstrengths = ['fats']")

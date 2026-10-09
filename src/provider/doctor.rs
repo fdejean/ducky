@@ -338,13 +338,6 @@ mod tests {
 
     /// The two things `check_provider` is for: a CLI too old to drive, and a
     /// newer one worth having.
-    ///
-    /// This was once `identifies_unsupported_gemini_and_an_update`, and it went
-    /// out with Gemini — but it was only *named* after Gemini. What it checks is
-    /// every provider's story: `minimum_version` still holds a real floor for
-    /// each of the three, so `Unsupported` is reachable for all of them and was
-    /// left with nothing testing it. A test named after the example that happens
-    /// to exercise it is a test that leaves when the example does.
     #[tokio::test]
     async fn identifies_an_unsupported_cli_and_an_update() {
         // Claude's floor is 1.0.0, so 0.11.0 is below it — and 0.13.0 is on

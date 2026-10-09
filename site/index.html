@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Ducky — one CLI to rule them all</title>
-<meta name="description" content="One terminal for Claude Code, Codex, Gemini CLI and Mistral Vibe. Routes by quota. Ejects into the native CLI." />
+<meta name="description" content="One terminal for Claude Code, Codex and Mistral Vibe. Routes by quota. Ejects into the native CLI." />
 <meta property="og:title" content="Ducky — one CLI to rule them all" />
 <meta property="og:description" content="Sick of switching agents?" />
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🦆</text></svg>" />
@@ -12,7 +12,7 @@
   :root{
     --bg:#0a0b0d; --fg:#eef2f7; --dim:#5f6875; --line:#1b1f26;
     --duck:#f5c542; --pond:#3ec3d5; --ok:#4ec9a0; --warn:#e8b04b; --bad:#e2685f;
-    --claude:#d97757; --codex:#c9d1dc; --gemini:#6ea8fe; --mistral:#ff8205;
+    --claude:#d97757; --codex:#c9d1dc; --mistral:#ff8205;
     --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
     --sans:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
   }
@@ -173,11 +173,6 @@
         <div class="wire"><span class="fill"></span></div>
         <div class="verdict"></div>
       </div>
-      <div class="lane" data-p="gemini">
-        <div class="who"><svg class="gauge" viewBox="0 0 32 32"><circle class="bgc" cx="16" cy="16" r="13"/><circle class="fgc" cx="16" cy="16" r="13" stroke-dasharray="81.7" stroke-dashoffset="81.7"/></svg><i style="background:var(--gemini)"></i>gemini</div>
-        <div class="wire"><span class="fill"></span></div>
-        <div class="verdict"></div>
-      </div>
       <div class="lane" data-p="vibe">
         <div class="who"><svg class="gauge" viewBox="0 0 32 32"><circle class="bgc" cx="16" cy="16" r="13"/><circle class="fgc" cx="16" cy="16" r="13" stroke-dasharray="81.7" stroke-dashoffset="81.7"/></svg><i style="background:var(--mistral)"></i>vibe</div>
         <div class="wire"><span class="fill"></span></div>
@@ -201,7 +196,7 @@
 <div class="row"><span class="d">│</span> <span class="y">›</span>                                            <span class="d">│</span></div>
 <div class="row"><span class="d">└──────────────────────────────────────────────┘</span></div>
 <div class="row">&nbsp;</div>
-<div class="row"><span class="y">  ●</span> claude <span class="g">ready</span>   <span class="d">○ codex   ○ gemini   ○ vibe</span></div>
+<div class="row"><span class="y">  ●</span> claude <span class="g">ready</span>   <span class="d">○ codex   ○ vibe</span></div>
 <div class="row"><span class="d">  session 9f3c…21ab</span></div>
 <div class="row">&nbsp;</div>
 <div class="row"><span class="d">  ←/→ select</span>   <span class="o">⏎</span> <span class="d">open in native cli</span></div>
@@ -234,11 +229,11 @@
     <div class="tag rv">ask for capability <b>→</b> not a model id</div>
     <div class="grid rv">
       <table>
-        <thead><tr><th></th><th>claude</th><th>codex</th><th>gemini</th><th>vibe</th></tr></thead>
+        <thead><tr><th></th><th>claude</th><th>codex</th><th>vibe</th></tr></thead>
         <tbody>
-          <tr><td class="t">/tier frontier</td><td>Opus</td><td>GPT-5.6 Sol</td><td>Pro</td><td>Medium</td></tr>
-          <tr><td class="t">/tier balanced</td><td>Sonnet</td><td>GPT-5.6 Terra</td><td>Flash</td><td>Medium</td></tr>
-          <tr><td class="t">/tier fast</td><td>Haiku</td><td>GPT-5.6 Luna</td><td>Flash Lite</td><td>Devstral Small</td></tr>
+          <tr><td class="t">/tier frontier</td><td>Opus</td><td>GPT-5.6 Sol</td><td>Medium</td></tr>
+          <tr><td class="t">/tier balanced</td><td>Sonnet</td><td>GPT-5.6 Terra</td><td>Medium</td></tr>
+          <tr><td class="t">/tier fast</td><td>Haiku</td><td>GPT-5.6 Luna</td><td>Devstral Small</td></tr>
         </tbody>
       </table>
     </div>
@@ -267,7 +262,7 @@
 <div><span class="p">$</span> ducky</div>
 <div style="height:10px"></div>
 <div class="c"># bring your own subscriptions:</div>
-<div class="c"># claude · codex · gemini · vibe</div>
+<div class="c"># claude · codex · vibe</div>
     </div>
   </div>
 </section>
@@ -310,22 +305,18 @@
     { ask:'refactor the payment retry logic',
       s:{ claude:{q:39,v:'implementation · picked',pick:1},
           codex :{q:84,v:'84% used · over limit',block:1},
-          gemini:{q:23,v:'no frontier model'},
           vibe  :{q:null,v:'quota unknown'} } },
     { ask:'audit auth for injection paths',
       s:{ claude:{q:71,v:'preserving quota',hot:1},
           codex :{q:18,v:'review · picked',pick:1},
-          gemini:{q:23,v:'weaker task fit'},
           vibe  :{q:null,v:'quota unknown'} } },
     { ask:'compare these two schema designs',
       s:{ claude:{q:88,v:'88% used · over limit',block:1},
           codex :{q:62,v:'weaker task fit',hot:1},
-          gemini:{q:23,v:'research · picked',pick:1},
-          vibe  :{q:null,v:'quota unknown'} } },
+          vibe  :{q:null,v:'analysis · picked',pick:1} } },
     { ask:'/provider vibe',
       s:{ claude:{q:88,v:'locked out by you',block:1},
           codex :{q:62,v:'locked out by you',block:1},
-          gemini:{q:23,v:'locked out by you',block:1},
           vibe  :{q:null,v:'your lock always wins',pick:1} } }
   ];
 
