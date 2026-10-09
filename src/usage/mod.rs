@@ -72,8 +72,8 @@ pub fn capture_at(
 fn sample(output: &AgentOutput) -> UsageSample {
     // OpenCode's one-shot counters describe individual model steps, not running
     // totals. Reuse its transcoder rather than another parser or recursive max.
-    if output.provider == ProviderId::OpenCode {
-        let events = crate::transcode::opencode_output(&output.events);
+    if matches!(output.provider, ProviderId::OpenCode | ProviderId::Cursor) {
+        let events = crate::transcode::normalized_output(output.provider, &output.events);
         let mut total = UsageSample::default();
         let mut observed = false;
         for event in events {
@@ -85,7 +85,7 @@ fn sample(output: &AgentOutput) -> UsageSample {
                 total.cost_usd += sample.cost_usd;
             }
         }
-        if observed {
+        if observed || output.provider == ProviderId::Cursor {
             return total;
         }
         // ACP prompt replies expose turn totals through the common names below.
@@ -377,6 +377,17 @@ mod tests {
         assert_eq!(sample.cache_tokens, 2);
         assert!((sample.cost_usd - 0.03).abs() < f64::EPSILON);
     }
+    #[test]
+    fn cursor_context_and_tool_fields_are_not_token_usage() {
+        let mut output = run(vec![
+            json!({"jsonrpc":"2.0", "method":"session/update", "params":{"sessionId":"cursor-fixture", "update":{"sessionUpdate":"usage_update", "used":42,"size":100,"input_tokens":900}}}),
+        ]);
+        output.provider = ProviderId::Cursor;
+        let usage = sample(&output);
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
+    }
+
     #[test]
     fn a_running_total_restated_is_not_spent_twice() {
         let sample = sample(&run(vec![

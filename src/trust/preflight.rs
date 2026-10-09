@@ -107,6 +107,7 @@ fn provider_name(provider: ProviderId) -> &'static str {
         ProviderId::Codex => "Codex",
         ProviderId::Mistral => "Vibe",
         ProviderId::OpenCode => "OpenCode",
+        ProviderId::Cursor => "Cursor",
     }
 }
 
@@ -116,6 +117,7 @@ fn provider_name(provider: ProviderId) -> &'static str {
 /// inside a git repository, Vibe in a folder it already trusts.
 pub fn trust_need(provider: ProviderId, cwd: &Path) -> Option<TrustNeed> {
     match provider {
+        ProviderId::Cursor => Some(TrustNeed::Workspace),
         ProviderId::Codex if !is_version_controlled(cwd) => Some(TrustNeed::Refuses),
         ProviderId::Mistral if !vibe_trusts(cwd) => Some(TrustNeed::Degrades),
         _ => None,
@@ -293,6 +295,19 @@ mod tests {
         };
         assert_eq!(vibe.need, TrustNeed::Degrades);
         assert!(vibe.body().contains("AGENTS.md"));
+    }
+
+    #[test]
+    fn cursor_preflight_discloses_workspace_consent_before_headless_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = request(ProviderId::Cursor, dir.path()).unwrap();
+        assert_eq!(request.need, TrustNeed::Workspace);
+        assert!(request.body().contains("provider may remember consent"));
+        assert!(
+            request
+                .body()
+                .contains("Tool permissions and sandbox settings do not change")
+        );
     }
 
     #[test]

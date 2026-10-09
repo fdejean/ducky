@@ -59,6 +59,13 @@ pub fn extract_model_metadata(
             ProviderId::Mistral => {
                 collect_mistral(value, &mut primary_candidates, &mut observed_models)
             }
+            ProviderId::Cursor => {
+                if value.get("type").and_then(Value::as_str) == Some("system")
+                    && value.get("subtype").and_then(Value::as_str) == Some("init")
+                {
+                    push_pointer(value, "/model", &mut primary_candidates);
+                }
+            }
             ProviderId::OpenCode => {}
         }
     }
@@ -93,7 +100,7 @@ pub fn extract_model_metadata(
 /// exact CLI session in an interactive terminal.
 pub fn extract_session_id(output: &AgentOutput) -> Option<String> {
     let paths: &[&str] = match output.provider {
-        ProviderId::Claude | ProviderId::Mistral => &[
+        ProviderId::Claude | ProviderId::Mistral | ProviderId::Cursor => &[
             "/session_id",
             "/sessionId",
             "/params/session_id",
@@ -212,7 +219,7 @@ pub fn friendly_model_name(provider: ProviderId, id: &str) -> String {
         ProviderId::Claude => friendly_claude(id),
         ProviderId::Codex => friendly_codex(id),
         ProviderId::Mistral => friendly_mistral(id),
-        ProviderId::OpenCode => id.to_owned(),
+        ProviderId::OpenCode | ProviderId::Cursor => id.to_owned(),
     }
 }
 

@@ -46,6 +46,22 @@ impl<'a> App<'a> {
         self.open_session_at(index, screen).await;
     }
 
+    pub(super) fn native_session_error(&self, session: &ProviderSessionEntry) -> Option<String> {
+        let native_id = session.native_id.as_deref()?;
+        self.orchestrator
+            .resume_session(
+                session.provider,
+                native_id,
+                &session.model.id,
+                &session.model.display_name,
+                self.provider_statuses
+                    .get(&session.provider)
+                    .and_then(|status| status.version.as_deref()),
+            )
+            .err()
+            .map(|error| format!("{error:#}"))
+    }
+
     pub(super) async fn open_session_at(&mut self, index: usize, screen: &mut dyn Screen) {
         if !self.native_workspace_allowed(index) {
             return;
@@ -425,7 +441,10 @@ impl<'a> App<'a> {
         // A session the user stepped away from reads as "detached" and takes
         // priority over any prewarm status — it is the live one they can return to.
         let is_detached = self.detached_session.as_ref().is_some_and(matches_slot);
-        let session_status = if is_detached {
+        let native_unavailable = self.native_session_error(session).is_some();
+        let session_status = if native_unavailable {
+            "Ducky only"
+        } else if is_detached {
             "detached"
         } else {
             self.prepared_session
@@ -438,6 +457,8 @@ impl<'a> App<'a> {
         if width < 90 {
             let hint = if self.composer_focus != ComposerFocus::Sessions {
                 " · F3 choose".into()
+            } else if native_unavailable {
+                " · continue in Ducky".into()
             } else if session.status == "running" {
                 format!(" · Enter takes over · {DETACH_KEY} returns")
             } else if session.status == "starting" {
@@ -471,6 +492,8 @@ impl<'a> App<'a> {
             Span::styled(
                 if self.composer_focus != ComposerFocus::Sessions {
                     "   F3 choose".into()
+                } else if native_unavailable {
+                    "   continue in Ducky".into()
                 } else if session.status == "running" {
                     format!("   ←/→ choose · Enter takes over · {DETACH_KEY} returns")
                 } else if session.status == "starting" {

@@ -9,6 +9,7 @@ mod acp;
 mod claude;
 mod codex;
 mod codex_app_server;
+mod cursor;
 mod opencode;
 mod vibe;
 
@@ -39,6 +40,7 @@ pub fn for_provider(provider: ProviderId) -> Box<dyn Transcoder> {
         ProviderId::Codex => Box::new(codex::Codex),
         ProviderId::Mistral => Box::new(vibe::Vibe),
         ProviderId::OpenCode => Box::new(opencode::OpenCode::default()),
+        ProviderId::Cursor => Box::new(cursor::Cursor::default()),
     }
 }
 
@@ -67,9 +69,12 @@ pub fn codex_app_server() -> Box<dyn Transcoder> {
 
 /// Collect every event a recorded stream produces. Used by the fixture tests and
 /// by any caller that wants a whole run rather than a live feed.
-/// Replay OpenCode's recorded wire format through the same stream parser used
+/// Replay a provider's recorded wire format through the same stream parser used
 /// live. Its CLI stdout and ACP output are different protocols.
-pub(crate) fn opencode_output(events: &[crate::provider::AgentEvent]) -> Vec<RunEvent> {
+pub(crate) fn normalized_output(
+    provider: ProviderId,
+    events: &[crate::provider::AgentEvent],
+) -> Vec<RunEvent> {
     use crate::provider::AgentEvent;
     let is_acp = events
         .iter()
@@ -77,7 +82,7 @@ pub(crate) fn opencode_output(events: &[crate::provider::AgentEvent]) -> Vec<Run
     let mut transcoder = if is_acp {
         acp()
     } else {
-        for_provider(ProviderId::OpenCode)
+        for_provider(provider)
     };
     let mut normalized = Vec::new();
     for event in events {

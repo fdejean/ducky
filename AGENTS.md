@@ -4,7 +4,7 @@ This file is the working guide for coding agents contributing to Ducky.
 
 ## Project intent
 
-Ducky is a Rust terminal UI that provides one coding-agent interface over subscription-backed provider CLIs: Claude Code, Codex, Mistral Vibe, and OpenCode. It routes a task to a suitable provider, supports automatic or explicit model selection, and presents provider activity without exposing raw event streams by default.
+Ducky is a Rust terminal UI that provides one coding-agent interface over subscription-backed provider CLIs: Claude Code, Codex, Mistral Vibe, OpenCode, and Cursor. It routes a task to a suitable provider, supports automatic or explicit model selection, and presents provider activity without exposing raw event streams by default.
 
 Keep Ducky local-first. Prefer invoking an installed provider CLI over adding direct paid API integration. Do not claim access to quota information a provider does not expose.
 
@@ -151,7 +151,7 @@ The crate is layered, and the layers only point downwards. Every module carries 
 
   The `ApprovalMode` on a `RunRequest` is the autonomy the turn is granted. Shift+Tab in the composer cycles it, and nothing else may put a permission flag on a command line — the same rule `trust_flag` follows.
 
-- `src/provider/interactive/`: the transports over which a provider can *ask something back*. `mod.rs` holds the `InteractiveTransport` trait and `transport_for`, which is the **only** table of which providers can be asked — nothing else may name a provider to decide this. `codex.rs` (app-server JSON-RPC), `claude.rs` (stream-json control protocol) and `acp.rs` (the Agent Client Protocol, a standard rather than one vendor's, which is why it is named for the protocol) are the three transports; ACP serves Vibe and OpenCode, and each maps its protocol to `agent::interaction` and back.
+- `src/provider/interactive/`: the transports over which a provider can *ask something back*. `mod.rs` holds the `InteractiveTransport` trait and `transport_for`, which is the **only** table of which providers can be asked — nothing else may name a provider to decide this. `codex.rs` (app-server JSON-RPC), `claude.rs` (stream-json control protocol) and `acp.rs` (the Agent Client Protocol, a standard rather than one vendor's, which is why it is named for the protocol) are the three transports; ACP serves Vibe, OpenCode, and Cursor, and each maps its protocol to `agent::interaction` and back.
 
   Who can be asked, and why:
 
@@ -161,6 +161,7 @@ The crate is layered, and the layers only point downwards. Every module carries 
   | Claude | `--input-format stream-json` + `--permission-prompt-tool stdio` | `--verbose` is mandatory alongside `--print`; `claude --print` alone cannot |
   | Vibe | ACP (JSON-RPC) via the **`vibe-acp`** binary | a *separate* executable shipped beside `vibe`, not `vibe acp` — which is swallowed as a prompt |
   | OpenCode | ACP via `opencode acp` | v2 protocol and modes must be verified against the installed CLI and tagged source; model IDs are provider-qualified, such as `openai/gpt-6.1-sol` |
+  | Cursor | ACP via `cursor-agent acp` | Existing CLI login; native Ask is read-only Q&A, while Ducky Ask maps to Agent mode |
 
   A cautionary tale, because it was written into this file as fact: `vibe acp` opening the
   TUI was taken as proof Vibe had no ACP mode, and "do not plan a transport for it" became
@@ -190,8 +191,9 @@ The crate is layered, and the layers only point downwards. Every module carries 
   - **Narrate the end of the turn.** A transport owns its whole turn, so nothing above it knows when the turn is over — call `interactive::finish`, which sends `RunEvent::Finished`. All three transports forgot at once, and nothing failed there either: the runs simply kept their spinner and their "thinking" label forever, and never printed what they cost. `ChatProgress::RunFinished` settles a run the orchestrator knows has ended, but it is a backstop — only the run's own `Finished` knows whether it *succeeded*.
   - Interactive child lifetime is shared by `interactive/process.rs`: each Unix provider owns a process group, cancellation stops its tool descendants, completed requests reap the child before another request can resume its writer, and stderr is drained with a bounded retained tail. An EOF before a protocol completion is a failure, never a successful empty answer. Keep stderr readers owned by the request too.
   - Vibe 2.26 renamed its Ask agent to `ask` and hides Plan from the unified picker while still supporting explicit native Plan. ACP pins `VIBE_DEFAULT_AGENT=plan` for native Plan, then verifies and selects the advertised mode. Other modes are selected from the advertised list, including the older `default` Ask alias. A restored session can pin its old model above the startup environment, so modern ACP selects the requested advertised alias through `session/set_config_option` before prompting. Do not substitute a more permissive mode when one is missing.
+  - Cursor's `cursor/ask_question` and `cursor/create_plan` extensions are blocking requests, not notifications. Map them to typed questions and plan review. Decline malformed or unanswered requests with the extension's valid rejected/cancelled outcome: returning a JSON-RPC method error to `create_plan` can trigger the CLI's local success fallback. `cursor/update_todos`, `cursor/task` and `cursor/generate_image` are notifications. Never select its persistent `allow-always` permission option. Do not call ACP `authenticate` blindly: it opens a browser when logged out; report the CLI's authentication error and let the user run `cursor-agent login`.
   - OpenCode 2.0.26 has provider-qualified model IDs and native `--standalone --session ID` resume. Reuse its existing authentication; never copy credentials or assume its OpenAI quota is independent from Codex. No account quota percentage is exposed to Ducky, so keep it unknown. Ground its ACP mode, model and permission mappings in the tagged v2 source rather than v1 docs.
-  - The providers' asking policies are not degrees of one thing. Codex: `untrusted` asks before running an untrusted command (this is "ask each time"), while `on-request` only asks when the model wants out of the sandbox — a sandboxed turn under it asks nothing. Claude: `--permission-prompt-tool stdio` is what routes decisions to Ducky at all; without it Claude decides for itself.
+  - The providers' asking policies are not degrees of one thing. Cursor Ducky Ask selects editable ACP `agent`, while its native `ask` is read-only Q&A; existing native permission rules can auto-allow actions before Ducky sees a request. Codex: `untrusted` asks before running an untrusted command (this is "ask each time"), while `on-request` only asks when the model wants out of the sandbox — a sandboxed turn under it asks nothing. Claude: `--permission-prompt-tool stdio` is what routes decisions to Ducky at all; without it Claude decides for itself.
   - `ExitPlanMode` is the one tool call that is really a question, and it is why `InteractionKind::PlanReview` exists. Rejecting a plan sends the user's feedback back as the denial message, so Claude re-plans instead of stopping.
 - `src/transcode/`: one state machine per **wire format**, translating it into `RunEvent`. **This is the layer that is supposed to be the only place parsing a provider's JSON** — see the debt note below. Each is tested against a real recorded stream in `tests/fixtures/streams/`; re-record those rather than hand-editing them.
 
@@ -289,6 +291,7 @@ A provider's own safety guard is not Ducky's to waive:
 - Put it to the user as a question, not a failed request: what will happen, why, and what they are agreeing to. Never bypass another tool's guard on the user's behalf, and never quietly. The prompt that raised the question rides on it, so answering resends the turn instead of making the user retype it.
 - An answer applies to the session. It reaches `~/.config/ducky/trust.toml` only when the user ticks "don't ask again": "yes, just this once" must never become "yes, forever". This is the split Vibe draws between `trusted_folders.toml` and `--trust`.
 - Trust is Ducky's own and is only ever passed outward, per invocation — `--skip-git-repo-check` to Codex, `--trust` to Vibe. Never write to a provider's trust file. Read one only to avoid asking a question that provider has already had answered.
+- Cursor `--trust` is provider-persistent, unlike Vibe’s per-invocation flag. Pass it only after explicit Ducky workspace consent with the provider-persistence disclosure; the CLI writes its own marker, never Ducky. Ducky’s unchecked remember box controls only Ducky’s trust store.
 - Default the dialog's focus to "No" and the checkbox to off. A safety question must not be answerable by a reflex Enter.
 
 Quota data must remain honest:
@@ -300,7 +303,7 @@ Quota data must remain honest:
 - Only provider-reported account windows may steer routing. A session-context metric, such as Vibe's, is not subscription quota. A provider that reports nothing stays `unknown`; the routing policy decides how to rank it and must never invent a percentage.
 - Do not combine incompatible windows into a global percentage. A global summary may report how many providers have known data.
 
-OpenCode has no account quota collector; report unknown and keep its observed usage separate. It may share the same OpenAI account as Codex.
+Cursor and OpenCode have no account quota collectors; report unknown and keep their observed usage separate. OpenCode may share the same OpenAI account as Codex.
 
 Live status collectors are in `src/usage/native.rs`: Claude uses the OAuth service behind `/usage`, Codex uses app-server `account/rateLimits/read`, and Vibe uses ACP/persisted session context usage. Keep credentials out of process arguments and logs. Treat Vibe context usage as a session-context metric, not an account subscription quota.
 

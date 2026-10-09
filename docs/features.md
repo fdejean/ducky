@@ -210,24 +210,24 @@ the standing answer, and nothing in the TUI writes to it.
 | `providers.<id>.review_args` | per provider | Arguments for a review run, where it has a native one |
 | `providers.<id>.strengths` | per provider | Task kinds it claims — from `TaskKind::ALL`. A word outside it could never match, so Ducky refuses to start rather than ignore it |
 
-`<id>` is `claude`, `codex`, `mistral`, or `opencode`.
+`<id>` is `claude`, `codex`, `mistral`, `opencode`, or `cursor`.
 
 ---
 
 ## By provider
 
-Ducky drives four CLIs and they are not equally capable. The interface says so rather than
+Ducky drives five CLIs and they are not equally capable. The interface says so rather than
 averaging them.
 
-| | Claude | Codex | Vibe (Mistral) | OpenCode |
-|---|---|---|---|---|
-| Binary | `claude` | `codex` | `vibe` | `opencode` (2.x) |
-| Streamed transcript | ✅ | ✅ | ✅ | ✅ |
-| Answer a question mid-turn | ✅ stream-json control | ✅ `app-server` JSON-RPC | ✅ ACP | ✅ ACP |
-| Resume its own session | ✅ | ✅ | ✅ | ✅ standalone session |
-| Reports file edits for `/diff` | ⚠️ fragments, no line numbers | ✅ real unified diff | ❌ nothing yet | ❌ nothing yet |
-| Subscription quota | Native account windows | Native account windows | Unknown; session context is separate | Unknown |
-| Todo state | Not transcoded | Not transcoded | Not transcoded | Not transcoded |
+| | Claude | Codex | Vibe (Mistral) | OpenCode | Cursor |
+|---|---|---|---|---|---|
+| Binary | `claude` | `codex` | `vibe` | `opencode` (2.x) | `cursor-agent` |
+| Streamed transcript | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Answer a question mid-turn | ✅ stream-json control | ✅ `app-server` JSON-RPC | ✅ ACP | ✅ ACP | ✅ ACP plus question/plan extensions |
+| Resume its own session | ✅ | ✅ | ✅ | ✅ standalone session | ✅ ACP; native takeover unavailable |
+| Reports file edits for `/diff` | ⚠️ fragments, no line numbers | ✅ real unified diff | ❌ nothing yet | ❌ nothing yet | ❌ nothing yet |
+| Subscription quota | Native account windows | Native account windows | Unknown; session context is separate | Unknown | Unknown |
+| Todo state | Not transcoded | Not transcoded | Not transcoded | Not transcoded | Not transcoded |
 
 OpenCode is selected with `/provider opencode`. Exact models retain their backend prefix:
 `/model opencode/openai/gpt-6.1-sol`. Ducky reuses the installed CLI's authentication;
@@ -236,10 +236,16 @@ an OpenAI account, so they must not be treated as independent subscription quota
 OpenCode native chats can be restored from its local SQLite store, and terminal handoff
 resumes the same session with `opencode --standalone --session ID`.
 
+Cursor is selected with `/provider cursor` or `/model cursor/composer-2.5`. Run
+`cursor-agent login` before starting Ducky. Its ACP question and plan-review extensions
+wait for your answer; an unanswered request is declined. Ducky Ask uses editable Agent
+mode, rather than Cursor’s read-only native Ask mode. Existing native permissions apply,
+and Ducky offers allow once or reject without choosing persistent Allow always.
+
 The edit gaps require recorded provider streams — see
 [capturing-provider-edits.md](capturing-provider-edits.md). Until then `/diff` is honest
-about what it does not know (`@@ position not reported @@`, and no files at all from Vibe
-or OpenCode) rather than guessing.
+about what it does not know (`@@ position not reported @@`, and no files at all from Vibe,
+OpenCode or Cursor) rather than guessing.
 
 ---
 

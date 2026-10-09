@@ -76,7 +76,7 @@ async fn opencode_can_be_selected_and_quota_name_remains_separated() {
         ducky.text()
     );
     assert!(
-        ducky.text().contains("0/4 providers report live quota"),
+        ducky.text().contains("0/5 providers report live quota"),
         "{}",
         ducky.text()
     );

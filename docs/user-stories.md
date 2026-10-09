@@ -10,7 +10,7 @@ work — see [Not built](#not-built) at the end for the boundary.
 For the *list* rather than the reasons — every command, key, flag and setting, in one
 place and checked against the code — see [features.md](features.md).
 
-**The one-line premise:** the user already has coding-agent accounts. Ducky puts Claude Code, Codex, Mistral Vibe and OpenCode behind one interface, reusing each CLI's authentication and preserving the conversation when switching.
+**The one-line premise:** the user already has coding-agent accounts. Ducky puts Claude Code, Codex, Mistral Vibe, OpenCode and Cursor behind one interface, reusing each CLI's authentication and preserving the conversation when switching.
 
 ---
 
@@ -150,6 +150,10 @@ OpenCode is selected with `/provider opencode` or an exact `/model opencode/open
 
 `provider/catalog.rs` · `provider/mod.rs` (`native_resume_args`) · `provider/interactive/acp.rs`
 
+Cursor CLI is selected with `/provider cursor` or `/model cursor/composer-2.5`, using the login created by `cursor-agent login`. It can ask multiple-choice questions and present a plan for review while a turn runs. These requests wait for the user; cancellation or a malformed answer never grants permission. Ducky Ask means editable Agent mode with Cursor’s permission defaults, while Cursor’s own Ask mode is read-only Q&A. Subscription quota remains unknown. ACP conversations resume in Ducky; native CLI takeover is unavailable because Cursor keeps ACP sessions in a separate store.
+
+`provider/interactive/acp.rs` · `provider/interactive/cursor.rs` · `provider/catalog.rs`
+
 ### 2.6 Branch from before it went wrong
 **As** a user whose agent went off the rails at a known point,
 **I want** to branch a new conversation from before that message,
@@ -281,8 +285,8 @@ takes two deliberate keys of its own.
 
 This only works where the provider's transport can carry a question back — **Codex** over
 its `app-server` JSON-RPC session, **Claude** over its stream-json control protocol, and
-**Vibe** and **OpenCode** over ACP. Each also has a one-shot mode (`codex exec --json`, `claude --print`,
-`vibe -p`, `opencode run --standalone --format json`) which is a plain pipe with nowhere to put a question, so Ducky uses the
+**Vibe**, **OpenCode** and **Cursor** over ACP. Each also has a one-shot mode (`codex exec --json`, `claude --print`,
+`vibe -p`, `opencode run --standalone --format json`, `cursor-agent --print --output-format stream-json`) which is a plain pipe with nowhere to put a question, so Ducky uses the
 interactive transport exactly when somebody is there to answer, and the ordinary path
 otherwise.
 
@@ -327,7 +331,7 @@ vouched for, and what happens if it isn't:
 
 The TUI asks at startup for the selected workspace, before any provider request or native prewarm. Declining blocks both until `/trust` changes the answer. Consent is exact to the directory, so restoring another location asks again. The default is No, with "Don't ask again" off.
 
-After consent Ducky confirms the native provider's workspace guard, using Vibe's `--trust`, a scoped Codex config override, or the recognized Claude startup dialog. This does not change tool approval or sandbox settings. Ducky persists consent only when the checkbox is ticked; a native provider may remember its own consent for the folder or whole Git repository independently. The dialog discloses that before asking. Old trust records without this disclosure ask once again.
+After consent Ducky confirms the native provider's workspace guard, using Vibe's `--trust`, a scoped Codex config override, or the recognized Claude startup dialog. This does not change tool approval or sandbox settings. Ducky persists consent only when the checkbox is ticked; a native provider may remember its own consent for the folder or whole Git repository independently. The dialog discloses that before asking. Cursor’s headless `--trust` likewise lets Cursor remember that workspace, and is passed only after explicit consent; Ducky never writes Cursor’s marker itself. Old trust records without this disclosure ask once again.
 
 `trust/preflight.rs` (`TrustNeed`, `TrustRequest`) · `trust/mod.rs` (`TrustStore`) · `ui/trust.rs` · Command: `/trust`
 
@@ -525,7 +529,7 @@ Backspace/Delete removes the chip as one edit; Ctrl+Z/Ctrl+Y undo and redo it. A
 can be sent on its own or with a question, and remains attached when queued or stashed.
 Only intact chips send images, so deleting or editing one removes its attachment.
 
-Claude and Codex receive structured image inputs. Vibe and OpenCode ACP support images when
+Claude and Codex receive structured image inputs. Vibe, OpenCode and Cursor ACP support images when
 their handshake advertises that capability; unsupported versions fail clearly before the
 prompt is sent. Attachments are recorded with conversation turns for future provider
 handover. Clipboard reads do not reach the user's desktop over SSH or terminal
@@ -694,7 +698,7 @@ real unified diff, but only through the interactive transport the TUI uses; the 
 under `ducky run` reports nothing. **Claude** hands over the fragment it replaced and
 nothing about where it landed, so its hunks are drawn with no line-number gutter and
 headed `@@ position not reported @@` rather than with numbers Ducky worked out for itself.
-**Vibe** and **OpenCode** report no edits to the viewer yet.
+**Vibe**, **OpenCode** and **Cursor** report no edits to the viewer yet.
 
 The remaining edit extraction needs recorded streams: guessing what a provider emits
 when it edits a file fails silently rather than loudly. See

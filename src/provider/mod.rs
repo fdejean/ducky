@@ -51,9 +51,16 @@ pub enum ProviderId {
     Codex,
     Mistral,
     OpenCode,
+    Cursor,
 }
 impl ProviderId {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Mistral, Self::OpenCode];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Mistral,
+        Self::OpenCode,
+        Self::Cursor,
+    ];
 
     /// The canonical name: what the user types, what `serde` writes, what the
     /// ledger stores. This is the only table of provider names in the crate —
@@ -65,6 +72,7 @@ impl ProviderId {
             Self::Codex => "codex",
             Self::Mistral => "mistral",
             Self::OpenCode => "opencode",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -362,6 +370,10 @@ impl CommandAdapter {
         Self { id, config }
     }
     fn rendered_args(&self, request: &RunRequest<'_>) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            self.id != ProviderId::Cursor || request.approval != ApprovalMode::AcceptEdits,
+            "Cursor accept edits requires Ducky's interactive ACP transport; choose Ask, Plan, or Auto for a headless run"
+        );
         let template = if request.review && !self.config.review_args.is_empty() {
             &self.config.review_args
         } else {
@@ -378,17 +390,19 @@ impl CommandAdapter {
         approval::apply(self.id, request.approval, &mut args);
         if let Some(model) = request.model {
             match self.id {
-                ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => {
+                ProviderId::Claude
+                | ProviderId::Codex
+                | ProviderId::OpenCode
+                | ProviderId::Cursor => {
                     args.extend(["--model".into(), model.into()]);
                 }
                 ProviderId::Mistral => {}
             }
         }
-        // The user vouched for this directory, so tell the provider. Each spells
-        // it differently, and neither flag is persisted by the provider: Codex
-        // waives its git-repository guard for this run, Vibe trusts the folder
-        // for this invocation only. Without the user's answer the run never gets
-        // this far. See `crate::preflight`.
+        // The user vouched for this directory, so tell the provider. Codex's
+        // guard waiver and Vibe's trust are per invocation. Cursor may persist
+        // its own workspace marker; its Workspace preflight discloses that
+        // consequence before accepting consent. Ducky writes no provider file.
         if let Some(flag) = request.trusted.then(|| trust_flag(self.id)).flatten()
             && !args.iter().any(|arg| arg == flag)
         {
@@ -402,7 +416,7 @@ impl CommandAdapter {
 fn trust_flag(provider: ProviderId) -> Option<&'static str> {
     match provider {
         ProviderId::Codex => Some("--skip-git-repo-check"),
-        ProviderId::Mistral => Some("--trust"),
+        ProviderId::Mistral | ProviderId::Cursor => Some("--trust"),
         ProviderId::Claude | ProviderId::OpenCode => None,
     }
 }
@@ -428,7 +442,7 @@ fn resume_args(
             args.extend(["--session".into(), session_id.to_owned()]);
             Ok(args)
         }
-        ProviderId::Claude | ProviderId::Mistral => {
+        ProviderId::Claude | ProviderId::Mistral | ProviderId::Cursor => {
             args.extend(["--resume".into(), session_id.to_owned()]);
             Ok(args)
         }
@@ -533,7 +547,7 @@ impl AgentAdapter for CommandAdapter {
                     approval::opencode_config(request.approval, existing.as_deref())?,
                 );
             }
-            ProviderId::Claude | ProviderId::Codex => {}
+            ProviderId::Claude | ProviderId::Codex | ProviderId::Cursor => {}
         }
         for image in request.images {
             command.arg("--image").arg(&image.path);
@@ -733,6 +747,37 @@ mod tests {
         assert_eq!(trust_flag(ProviderId::OpenCode), None);
     }
 
+    #[test]
+    fn cursor_headless_pins_native_model_and_session_without_granting_force() {
+        let provider = crate::config::Config::default().providers[&ProviderId::Cursor].clone();
+        let adapter = CommandAdapter::new(ProviderId::Cursor, provider);
+        let request = RunRequest::new("hi", Path::new("."))
+            .model(Some("composer-2.5[fast=true]"))
+            .resume(Some("cursor-exact-session"));
+        assert_eq!(
+            adapter.rendered_args(&request).unwrap(),
+            [
+                "--print",
+                "--output-format",
+                "stream-json",
+                "--stream-partial-output",
+                "hi",
+                "--resume",
+                "cursor-exact-session",
+                "--model",
+                "composer-2.5[fast=true]"
+            ]
+        );
+        assert!(
+            adapter
+                .rendered_args(&request.approval(ApprovalMode::AcceptEdits))
+                .unwrap_err()
+                .to_string()
+                .contains("interactive ACP")
+        );
+        assert_eq!(trust_flag(ProviderId::Cursor), Some("--trust"));
+    }
+
     /// A guard is waived only once the user has answered, and only in the way
     /// that provider spells it. Nothing reaches a provider's command line on its
     /// own.
@@ -741,6 +786,7 @@ mod tests {
         for (provider, flag) in [
             (ProviderId::Codex, "--skip-git-repo-check"),
             (ProviderId::Mistral, "--trust"),
+            (ProviderId::Cursor, "--trust"),
         ] {
             let untrusted = args(provider, RunRequest::new("hi", Path::new(".")));
             assert!(

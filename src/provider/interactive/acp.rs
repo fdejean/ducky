@@ -2,7 +2,7 @@
 //!
 //! ACP <https://agentclientprotocol.com> is a standard, not one vendor's idea,
 //! so this is an ACP *client* rather than a Vibe transport that happens to use
-//! JSON-RPC. Vibe and OpenCode are bound to it.
+//! JSON-RPC. Vibe, OpenCode, and Cursor are bound to it.
 //!
 //! The shape of a turn: `initialize`, `session/new`, then `session/prompt`,
 //! which does not return until the agent has finished. While it runs, the agent
@@ -71,6 +71,29 @@ impl InteractiveTransport for OpenCode {
         run_turn(
             command,
             ProviderId::OpenCode,
+            request,
+            events,
+            Some(interactions),
+        )
+        .await
+    }
+}
+
+/// Cursor Agent, over its ACP command.
+pub struct Cursor;
+
+#[async_trait]
+impl InteractiveTransport for Cursor {
+    async fn run_turn(
+        &self,
+        command: &str,
+        request: RunRequest<'_>,
+        events: Option<EventSink>,
+        interactions: InteractionReceiver,
+    ) -> Result<AgentOutput> {
+        run_turn(
+            command,
+            ProviderId::Cursor,
             request,
             events,
             Some(interactions),
@@ -179,7 +202,7 @@ fn mode_call(mode: ApprovalMode, available: &[&str]) -> ModeCall<'static> {
 }
 
 /// A live ACP connection: the child, its pipes, and the JSON-RPC id counter.
-struct Session {
+pub(super) struct Session {
     process: Process,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
@@ -223,6 +246,9 @@ impl Session {
                     )?,
                 );
             }
+            ProviderId::Cursor => {
+                process.arg("acp");
+            }
             ProviderId::Claude | ProviderId::Codex => {}
         }
         let mut child = process
@@ -238,7 +264,7 @@ impl Session {
         })
     }
 
-    async fn send(&mut self, message: &Value) -> Result<()> {
+    pub(super) async fn send(&mut self, message: &Value) -> Result<()> {
         self.process.send(&mut self.stdin, message).await
     }
 
@@ -322,7 +348,8 @@ pub async fn run_turn(
                 // directory and not for Ducky acting as its proxy.
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
-                    "_meta": {"opencode/child-session-updates": provider == ProviderId::OpenCode}
+                    "subagents": provider == ProviderId::Cursor,
+                    "_meta": {"opencode/child-session-updates": provider == ProviderId::OpenCode, "subagents": provider == ProviderId::Cursor}
                 }
             }),
         )
@@ -391,9 +418,11 @@ pub async fn run_turn(
     // `default_agent` for every turn, so "auto approve" on the composer sat over
     // a turn that still stopped to ask, and "ask each time" over one that might
     // not have.
-    if provider == ProviderId::OpenCode {
+    if matches!(provider, ProviderId::OpenCode | ProviderId::Cursor) {
         let mode = if request.approval == ApprovalMode::Plan {
             "plan"
+        } else if provider == ProviderId::Cursor {
+            "agent"
         } else {
             "build"
         };
@@ -427,7 +456,32 @@ pub async fn run_turn(
     // The requested model outranks a saved session's default. Check advertised
     // values and explicitly select it before any prompt is sent.
     if let Some(model) = request.model {
-        if provider == ProviderId::OpenCode {
+        if provider == ProviderId::Cursor {
+            // Cursor advertises parameterized canonical IDs beside CLI aliases.
+            // Resolve only exact names; unknown locks must never fall back.
+            let selected = config_option(&opened, "model")
+                .and_then(|option| option.get("options"))
+                .and_then(Value::as_array)
+                .and_then(|options| {
+                    options.iter().find(|option| {
+                        option.get("value").and_then(Value::as_str) == Some(model)
+                            || option.get("name").and_then(Value::as_str) == Some(model)
+                    })
+                })
+                .and_then(|option| option.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or(model)
+                .to_owned();
+            select_config(
+                &mut session,
+                &session_id,
+                &mut opened,
+                "model",
+                &selected,
+                provider,
+            )
+            .await?;
+        } else if provider == ProviderId::OpenCode {
             let (model, effort) = model
                 .split_once('#')
                 .map_or((model, None), |(base, effort)| (base, Some(effort)));
@@ -491,7 +545,7 @@ pub async fn run_turn(
     pump(
         &mut session,
         transcoder.as_mut(),
-        provider,
+        (provider, request.approval),
         turn,
         &session_id,
         events,
@@ -557,12 +611,13 @@ async fn select_config(
 async fn pump(
     session: &mut Session,
     transcoder: &mut dyn Transcoder,
-    provider: ProviderId,
+    policy: (ProviderId, ApprovalMode),
     turn: i64,
     session_id: &str,
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
+    let (provider, approval) = policy;
     let mut log = Vec::new();
     let mut success = false;
     let mut completed = false;
@@ -575,13 +630,19 @@ async fn pump(
         // A request from the agent: it has a method and an id, and the turn is
         // blocked until it is answered.
         if value.get("method").is_some() && value.get("id").is_some() {
-            answer(session, &value, &events, &interactions).await?;
+            answer(session, &value, &events, &interactions, provider, approval).await?;
             continue;
         }
 
         if value.get("id").and_then(Value::as_i64) == Some(turn) {
             completed = value.get("result").is_some() || value.get("error").is_some();
-            success = value.get("result").is_some();
+            success = value.get("result").is_some()
+                && value.pointer("/result/stopReason").and_then(Value::as_str) != Some("cancelled");
+            if value.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled") {
+                log.push(AgentEvent::Stderr(
+                    "The provider cancelled this turn before completing it.".into(),
+                ));
+            }
             if let Some(error) = value.get("error") {
                 success = false;
                 log.push(AgentEvent::Stderr(error.to_string()));
@@ -640,8 +701,18 @@ async fn answer(
     value: &Value,
     events: &Option<EventSink>,
     interactions: &Option<InteractionReceiver>,
+    provider: ProviderId,
+    approval: ApprovalMode,
 ) -> Result<()> {
     let id = value.get("id").cloned().unwrap_or(Value::Null);
+    if provider == ProviderId::Cursor
+        && matches!(
+            value.get("method").and_then(Value::as_str),
+            Some("cursor/ask_question" | "cursor/create_plan")
+        )
+    {
+        return super::cursor::answer(session, value, events, interactions).await;
+    }
     if value.get("method").and_then(Value::as_str) != Some("session/request_permission") {
         // Something else ACP allows an agent to ask for — reading a file through
         // the client, say. Ducky declines those capabilities at `initialize`, so
@@ -660,6 +731,21 @@ async fn answer(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if provider == ProviderId::Cursor
+        && crate::provider::approval::cursor_permission_auto(
+            approval,
+            value
+                .pointer("/params/toolCall/kind")
+                .and_then(Value::as_str),
+        )
+    {
+        return respond(
+            session,
+            &id,
+            option(&options, "allow_once").or_else(|| reject(&options)),
+        )
+        .await;
+    }
     let Some(request) = permission_request(value) else {
         return respond(session, &id, reject(&options)).await;
     };

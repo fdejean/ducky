@@ -6,7 +6,7 @@
 
 **One mama duck for all your coding agents.**
 
-Claude Code, Codex, Mistral Vibe and OpenCode are the ducklings.<br>
+Claude Code, Codex, Mistral Vibe, OpenCode and Cursor are the ducklings.<br>
 Ducky is who they follow: one terminal, one conversation, and the subscriptions you already pay for.
 
 [![CI](https://github.com/fdejean/ducky/actions/workflows/ci.yml/badge.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
@@ -33,7 +33,7 @@ it does it, and keeps the conversation alive when a provider can't.
 ## What it does
 
 - **Spends the subscriptions you already have.** Ducky drives the installed `claude`,
-  `codex`, `vibe` and `opencode` CLIs using their existing authentication. Ducky adds no direct paid API integration or telemetry: your prompts and
+  `codex`, `vibe`, `opencode` and `cursor-agent` CLIs using their existing authentication. Ducky adds no direct paid API integration or telemetry: your prompts and
   your code only ever travel through the provider CLIs you already use.
 - **Picks the agent for the task.** A prompt is classified — debugging, review,
   implementation, research — and matched against what each provider is good at. `/use`
@@ -61,7 +61,7 @@ it does it, and keeps the conversation alive when a provider can't.
 
 ## Quick start
 
-Ducky needs Rust, and at least one of Claude Code, Codex, Mistral Vibe, or OpenCode installed and
+Ducky needs Rust, and at least one of Claude Code, Codex, Mistral Vibe, OpenCode, or Cursor CLI installed and
 logged in. Linux is the currently verified platform for builds and live provider sessions.
 
 ```sh
@@ -93,7 +93,7 @@ test harness. The providers are scripted, so no model was called and no quota wa
 making it; the ducks are drawn. [assets/demo](assets/demo) has the recorder, the scene, and
 the commands that rebuild it.
 
-The demo shows Claude Code, Codex and Mistral Vibe. The current build also supports OpenCode. The Cursor artwork remains a preview; Cursor has no adapter. [AGENTS.md](AGENTS.md) describes the provider boundary.
+The demo shows Claude Code, Codex and Mistral Vibe. The current build also supports OpenCode and Cursor CLI. [AGENTS.md](AGENTS.md) describes the provider boundary.
 
 ---
 
@@ -204,7 +204,7 @@ Ducky asks whether you trust the selected workspace when it opens, before a prov
 
 Trust includes reading files and loading the workspace's instructions, settings, hooks and tools. Once you approve, Ducky also forwards that consent when opening the provider CLI: Vibe receives its invocation-only `--trust` flag, Codex receives a scoped project trust override, and Claude's recognized workspace guard is confirmed automatically. Tool approval and sandbox modes remain unchanged; unrelated provider questions remain yours to answer.
 
-Ducky remembers the answer in `~/.config/ducky/trust.toml` only when you tick **Don't ask again**. A native provider may independently remember its own consent for the folder or its Git repository, including other worktrees, even when Ducky's checkbox is off. The startup dialog explains that scope before you choose. Ducky never writes directly to a provider's trust file. Older Ducky trust entries ask once again before enabling this native consent forwarding.
+Ducky remembers the answer in `~/.config/ducky/trust.toml` only when you tick **Don't ask again**. A native provider may independently remember its own consent for the folder or its Git repository, including other worktrees, even when Ducky's checkbox is off. The startup dialog explains that scope before you choose. Cursor’s `--trust` also persists workspace consent inside Cursor when used for a headless request; Ducky passes it only after you have vouched for that workspace. Ducky never writes directly to a provider's trust file. Older Ducky trust entries ask once again before enabling this native consent forwarding.
 
 Provider-specific preflight still describes missing protection: Codex refuses an untracked directory without consent, and Vibe may otherwise ignore project instructions. Git can only restore files it already tracks.
 
@@ -256,17 +256,19 @@ The PTY bridge contains the provider's alternate-screen enter/leave controls so 
 
 Model tiers currently map to replaceable provider suggestions:
 
-| Tier | Claude | Codex | Mistral Vibe | OpenCode |
-|---|---|---|---|---|
-| Frontier | Opus | GPT-6 Astra | Medium 3.5 | `openai/gpt-6-astra` |
-| Balanced | Sonnet | GPT-6.1 Sol | Medium 3.5 | `openai/gpt-6.1-sol` |
-| Fast | Haiku | GPT-6 Luna | Devstral Small | `openai/gpt-6-luna` |
+| Tier | Claude | Codex | Mistral Vibe | OpenCode | Cursor |
+|---|---|---|---|---|---|
+| Frontier | Opus | GPT-6 Astra | Medium 3.5 | `openai/gpt-6-astra` | `claude-opus-5-5[context=300k,effort=medium,fast=false]` |
+| Balanced | Sonnet | GPT-6.1 Sol | Medium 3.5 | `openai/gpt-6.1-sol` | `composer-2.5` |
+| Fast | Haiku | GPT-6 Luna | Devstral Small | `openai/gpt-6-luna` | `composer-2.5[fast=true]` |
 
 Availability depends on the installed CLI, subscription, region, and rollout. Direct `/model` selection accepts newer provider model IDs before Ducky's catalog is updated.
 
 Older Ducky configs gain the OpenCode default automatically; an explicit disabled or customized OpenCode entry is preserved.
 
 OpenCode 2.x is supported (verified with [2.0.26](https://github.com/anomalyco/opencode/tree/v2.0.26/packages/cli/src/acp)). `/provider opencode` locks it, and `/model opencode/openai/gpt-6.1-sol` selects an exact provider-qualified model. Authenticate through OpenCode itself; Ducky reuses that account and does not import credentials. These suggestions do not prove account access. OpenCode can use the same OpenAI account as Codex, so the two CLIs are not necessarily separate quota pools. OpenCode’s existing native saved tool permissions still apply in Ask mode. Ducky never chooses OpenCode’s permanent “Always allow” response; its approval dialog offers allow once or reject.
+
+Cursor CLI is supported through [ACP](https://prod.cursor.com/docs/cli/acp) (verified with `2026.10.01-e373342`). Authenticate using `cursor-agent login`, then select `/provider cursor` or `/model cursor/composer-2.5`. Ducky uses that existing login; it does not start a browser login flow during a turn. Cursor models are suggestions, checked against the installed CLI, and account access can vary. Cursor ACP chats resume inside Ducky. Native CLI takeover is unavailable because Cursor stores ACP and native chats separately; Ducky reports that limitation rather than opening an unrelated chat. Cursor’s native `ask` mode is read-only Q&A; Ducky’s Ask approval setting uses Cursor’s editable Agent mode with its ordinary permission prompts. Ducky never selects Cursor’s permanent “Allow always” response.
 
 These defaults were checked on October 9, 2026 against the [official Codex model recommendations](https://learn.chatgpt.com/docs/models) and the installed CLI's model list. Claude's `opus`, `sonnet`, and `haiku` aliases follow the [current Claude Code versions](https://code.claude.com/docs/en/model-config). Vibe uses configured aliases (`mistral-medium-3.5` and `devstral-small`), rather than substituting [Mistral API model IDs](https://docs.mistral.ai/vibe/code/cli/configuration).
 
@@ -318,6 +320,7 @@ The status page refreshes provider-specific usage in the background and lists ea
 - Claude uses the OAuth usage service behind `/usage` for current-session and weekly limits.
 - Codex uses app-server `account/rateLimits/read`.
 - Vibe uses ACP `usage_update` during a session and persisted `/status` statistics for latest-session context usage.
+- Cursor subscription quota stays `unknown`; `/usage` reports only activity Ducky observed.
 - OpenCode subscription quota stays `unknown`: Ducky has no account-level quota surface for it. `/usage` still shows observed activity.
 
 `/usage` separately reports requests and tokens observed through Ducky. Percentages from incompatible provider windows are never averaged into a misleading global percentage.
@@ -373,6 +376,7 @@ they do not report the same things:
 | Codex, under `ducky run` | Nothing yet | Its changes do not appear |
 | Vibe | Nothing yet | Its changes do not appear |
 | OpenCode | Nothing yet | Its changes do not appear |
+| Cursor | Nothing yet | Its changes do not appear |
 
 Where a provider did not say where a change landed, Ducky draws no line-number gutter and
 heads the hunk `@@ position not reported @@` rather than working the numbers out for

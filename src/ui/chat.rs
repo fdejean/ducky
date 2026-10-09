@@ -637,6 +637,12 @@ impl<'a> App<'a> {
                         if matches!(input, RunningInput::Handoff(_)) && handoff.is_none() {
                             continue;
                         }
+                        // Reject an unavailable native route before stopping its
+                        // streaming writer. The request can still finish in Ducky.
+                        if let Some(target) = &handoff && let Some(error) = self.native_session_error(target) {
+                            self.status_card("Provider session unavailable", error);
+                            continue;
+                        }
                         self.cancel_active_runs();
                         self.active_run = None;
                         self.interaction_dialog = None;

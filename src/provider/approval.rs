@@ -123,6 +123,33 @@ pub(super) fn apply(provider: ProviderId, mode: ApprovalMode, args: &mut Vec<Str
                 if mode == Plan { "plan" } else { "build" }.to_owned(),
             ]);
         }
+        (Cursor, mode) => {
+            // Cursor's --mode ask is read-only Q&A, not tool approval. Its
+            // default agent handles Ask; only explicit Auto gets --force.
+            args.retain(|arg| {
+                !matches!(
+                    arg.as_str(),
+                    "--force" | "-f" | "--yolo" | "--auto-review" | "--plan"
+                ) && ![
+                    "--force=",
+                    "--yolo=",
+                    "--auto-review=",
+                    "--plan=",
+                    "--mode=",
+                ]
+                .iter()
+                .any(|flag| arg.starts_with(flag))
+            });
+            while let Some(index) = args.iter().position(|arg| arg == "--mode") {
+                let end = (index + 2).min(args.len());
+                args.drain(index..end);
+            }
+            match mode {
+                Plan => args.extend(["--mode".into(), "plan".into()]),
+                AutoApprove => args.push("--force".into()),
+                Ask | AcceptEdits => {}
+            }
+        }
         (_, Ask) => {}
         (Claude, mode) => args.extend([
             "--permission-mode".to_owned(),
@@ -148,6 +175,16 @@ pub(super) fn apply(provider: ProviderId, mode: ApprovalMode, args: &mut Vec<Str
                 Ask | AutoApprove => unreachable!("handled above"),
             },
         ),
+    }
+}
+
+/// Decide only real ACP permission requests. Cursor has no CLI flag granting
+/// edits alone; ACP can accept an offered edit once while shell tools still ask.
+pub(crate) fn cursor_permission_auto(mode: ApprovalMode, kind: Option<&str>) -> bool {
+    match mode {
+        ApprovalMode::AutoApprove => true,
+        ApprovalMode::AcceptEdits => kind == Some("edit"),
+        ApprovalMode::Ask | ApprovalMode::Plan => false,
     }
 }
 
@@ -337,6 +374,47 @@ mod tests {
             ),
             ["run", "prompt", "--agent", "build"]
         );
+    }
+
+    #[test]
+    fn cursor_flags_and_permission_decisions_match_the_granted_mode() {
+        let configured = [
+            "--print",
+            "--force",
+            "--auto-review",
+            "--mode",
+            "ask",
+            "prompt",
+        ];
+        assert_eq!(
+            applied(ProviderId::Cursor, ApprovalMode::Ask, &configured),
+            ["--print", "prompt"]
+        );
+        assert_eq!(
+            applied(ProviderId::Cursor, ApprovalMode::Plan, &configured),
+            ["--print", "prompt", "--mode", "plan"]
+        );
+        assert_eq!(
+            applied(ProviderId::Cursor, ApprovalMode::AutoApprove, &configured),
+            ["--print", "prompt", "--force"]
+        );
+        assert_eq!(
+            applied(
+                ProviderId::Cursor,
+                ApprovalMode::Ask,
+                &["--force=true", "--mode=plan", "prompt"]
+            ),
+            ["prompt"]
+        );
+        for kind in [None, Some("edit"), Some("execute"), Some("read")] {
+            assert!(!cursor_permission_auto(ApprovalMode::Ask, kind));
+            assert!(!cursor_permission_auto(ApprovalMode::Plan, kind));
+            assert_eq!(
+                cursor_permission_auto(ApprovalMode::AcceptEdits, kind),
+                kind == Some("edit")
+            );
+            assert!(cursor_permission_auto(ApprovalMode::AutoApprove, kind));
+        }
     }
 
     fn applied(provider: ProviderId, mode: ApprovalMode, args: &[&str]) -> Vec<String> {

@@ -36,6 +36,7 @@ pub(super) fn provider_title(provider: ProviderId) -> &'static str {
         ProviderId::Codex => "Codex",
         ProviderId::Mistral => "Vibe",
         ProviderId::OpenCode => "OpenCode",
+        ProviderId::Cursor => "Cursor",
     }
 }
 

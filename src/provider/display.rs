@@ -9,13 +9,13 @@ use std::collections::HashSet;
 
 impl AgentOutput {
     pub fn display_text(&self, details: bool) -> String {
-        if self.provider == ProviderId::OpenCode && !details {
+        if matches!(self.provider, ProviderId::OpenCode | ProviderId::Cursor) && !details {
             let mut run = crate::agent::tree::AgentRun::new(
                 crate::agent::tree::RunRole::Primary,
                 self.provider,
                 None,
             );
-            for event in crate::transcode::opencode_output(&self.events) {
+            for event in crate::transcode::normalized_output(self.provider, &self.events) {
                 run.apply(event);
             }
             return run.root.text();
@@ -131,6 +131,40 @@ fn collapse_duplicates(lines: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::provider::ProviderId;
+
+    #[test]
+    fn cursor_acp_answers_replay_the_protocol_without_losing_deltas() {
+        let output = AgentOutput {
+            provider: ProviderId::Cursor,
+            events: include_str!("../../tests/fixtures/streams/cursor_acp.jsonl")
+                .lines()
+                .map(|line| AgentEvent::Json(serde_json::from_str(line).unwrap()))
+                .collect(),
+            success: true,
+            exit_code: Some(0),
+        };
+        assert_eq!(output.display_text(false), "DUCKY7319");
+    }
+
+    #[test]
+    fn cursor_child_prose_never_leaks_into_completed_primary_answer() {
+        let output = AgentOutput {
+            provider: ProviderId::Cursor,
+            events: include_str!("../../tests/fixtures/streams/cursor_child_acp.jsonl")
+                .lines()
+                .map(|line| AgentEvent::Json(serde_json::from_str(line).unwrap()))
+                .collect(),
+            success: true,
+            exit_code: Some(0),
+        };
+        assert_eq!(
+            output
+                .display_text(false)
+                .matches("DUCKY_CHILD_5319")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn opencode_acp_answers_keep_deltas_and_exclude_child_prose() {

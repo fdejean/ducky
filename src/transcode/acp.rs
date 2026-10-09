@@ -136,15 +136,82 @@ impl Transcoder for Acp {
         let Some(update) = value.pointer("/params/update") else {
             return;
         };
-        if let Some(session_id) = value.pointer("/params/sessionId").and_then(Value::as_str) {
-            if self
-                .root_session
-                .as_deref()
-                .is_some_and(|root| root != session_id)
-            {
+        let session_id = value.pointer("/params/sessionId").and_then(Value::as_str);
+        let parent_path = match session_id {
+            Some(id) if self.root_session.as_deref() == Some(id) => AgentPath::root(),
+            Some(id) if self.children.contains_key(id) => self.children[id].clone(),
+            Some(id) if self.root_session.is_none() => {
+                self.root_session = Some(id.to_owned());
+                AgentPath::root()
+            }
+            Some(_) => return,
+            None => AgentPath::root(),
+        };
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("subagent_spawned") => {
+                let (Some(id), Some(parent)) = (
+                    update.get("subagentSessionId").and_then(Value::as_str),
+                    session_id,
+                ) else {
+                    return;
+                };
+                let known = self.children.contains_key(id);
+                let name = update.get("name").and_then(Value::as_str);
+                if let Some(path) =
+                    self.child_path(id, parent, parent_path.depth() as u64 + 1, name, out)
+                    && !known
+                    && let Some(RunEvent::AgentSpawned {
+                        kind,
+                        label,
+                        prompt,
+                        model,
+                        ..
+                    }) = out.last_mut()
+                {
+                    *kind = name.map(str::to_owned);
+                    *label = name.unwrap_or("Cursor subagent").to_owned();
+                    *prompt = update
+                        .get("task")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    *model = update
+                        .pointer("/_meta/cursor/model")
+                        .and_then(Value::as_str)
+                        .map(|id| ModelIdentity {
+                            id: id.to_owned(),
+                            display_name: id.to_owned(),
+                        });
+                    debug_assert_eq!(self.children.get(id), Some(&path));
+                }
                 return;
             }
-            self.root_session = Some(session_id.to_owned());
+            Some("subagent_state_update") => {
+                let Some(id) = update.get("subagentSessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(path) = self
+                    .children
+                    .get(id)
+                    .filter(|path| path.parent().as_ref() == Some(&parent_path))
+                    .cloned()
+                else {
+                    return;
+                };
+                let state = update.get("state").and_then(Value::as_str);
+                if matches!(
+                    state,
+                    Some("completed" | "failed" | "cancelled" | "disconnected")
+                ) && self.finished_children.insert(id.to_owned())
+                {
+                    out.push(if state == Some("completed") {
+                        RunEvent::AgentFinished { path }
+                    } else {
+                        RunEvent::AgentFailed { path }
+                    });
+                }
+                return;
+            }
+            _ => {}
         }
         let path = if let Some(child) = update.pointer("/_meta/opencode~1child-session") {
             let (Some(id), Some(parent), Some(depth)) = (
@@ -165,7 +232,7 @@ impl Transcoder for Acp {
             };
             path
         } else {
-            AgentPath::root()
+            parent_path
         };
         self.update(update, path, out);
     }
@@ -268,6 +335,13 @@ impl Acp {
                     return;
                 };
                 let outcome = match update.get("status").and_then(Value::as_str) {
+                    Some("completed")
+                        if update
+                            .pointer("/rawOutput/error")
+                            .is_some_and(|value| !value.is_null()) =>
+                    {
+                        ToolOutcome::Failed
+                    }
                     Some("completed") => ToolOutcome::Ok,
                     Some("failed") => ToolOutcome::Failed,
                     _ => return,
@@ -358,6 +432,116 @@ mod tests {
     fn update(update: Value) -> Value {
         json!({"jsonrpc": "2.0", "method": "session/update",
                "params": {"sessionId": "s1", "update": update}})
+    }
+
+    #[test]
+    fn cursor_children_keep_their_own_session_and_settle_once() {
+        let spawn = update(
+            json!({"sessionUpdate":"subagent_spawned", "subagentSessionId":"child", "name":"generalPurpose", "task":"Read marker", "_meta":{"cursor":{"model":"composer-2.5"}}}),
+        );
+        let child = |update: Value| json!({"method":"session/update","params":{"sessionId":"child","update":update}});
+        let finish = update(
+            json!({"sessionUpdate":"subagent_state_update","subagentSessionId":"child","state":"completed"}),
+        );
+        let out = events(&[
+            spawn.clone(),
+            spawn,
+            child(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CHILD-MARKER"}}),
+            ),
+            finish.clone(),
+            finish,
+            json!({"method":"session/update","params":{"sessionId":"unknown","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"must not leak"}}}}),
+        ]);
+        assert_eq!(
+            out.iter()
+                .filter(|event| matches!(event, RunEvent::AgentSpawned { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            out.iter()
+                .filter(|event| matches!(event, RunEvent::AgentFinished { .. }))
+                .count(),
+            1
+        );
+        assert!(out.iter().any(|event| matches!(event, RunEvent::Text { path, chunk } if path == &AgentPath::root().child("child") && chunk == "CHILD-MARKER")));
+        assert!(!out.iter().any(
+            |event| matches!(event, RunEvent::Text { chunk, .. } if chunk.contains("must not leak"))
+        ));
+    }
+
+    #[test]
+    fn recorded_cursor_child_keeps_its_prose_and_tools_and_finishes_once() {
+        use crate::{
+            ProviderId,
+            agent::tree::{AgentRun, RunRole, State},
+        };
+        let mut transcoder = Acp::default();
+        let mut events = Vec::new();
+        for line in include_str!("../../tests/fixtures/streams/cursor_child_acp.jsonl").lines() {
+            transcoder.line(line, &mut events);
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, RunEvent::AgentSpawned { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, RunEvent::AgentFinished { .. }))
+                .count(),
+            1
+        );
+        let mut run = AgentRun::new(RunRole::Primary, ProviderId::Cursor, None);
+        for event in events {
+            run.apply(event);
+        }
+        let agents = run.agents();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[1].path, AgentPath::root().child("cursor_child"));
+        assert_eq!(agents[1].text(), "`DUCKY_CHILD_5319`");
+        assert_eq!(agents[1].state, State::Done);
+        assert_eq!(run.root.text().matches("DUCKY_CHILD_5319").count(), 1);
+    }
+
+    #[test]
+    fn recorded_cursor_acp_turn_has_one_settled_tool_and_no_invented_usage() {
+        use crate::{
+            ProviderId,
+            agent::tree::{AgentRun, Node, RunRole},
+        };
+        let mut transcoder = Acp::default();
+        let mut out = Vec::new();
+        for line in include_str!("../../tests/fixtures/streams/cursor_acp.jsonl").lines() {
+            transcoder.line(line, &mut out);
+        }
+        assert!(
+            !out.iter()
+                .any(|event| matches!(event, RunEvent::Usage { .. }))
+        );
+        let mut run = AgentRun::new(RunRole::Primary, ProviderId::Cursor, None);
+        for event in out {
+            run.apply(event);
+        }
+        assert_eq!(run.root.text(), "DUCKY7319");
+        let tools = run
+            .root
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                if let Node::Tool(tool) = node {
+                    Some(tool)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].outcome, Some(ToolOutcome::Ok));
     }
 
     #[test]

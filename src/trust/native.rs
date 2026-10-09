@@ -7,7 +7,7 @@ use std::path::Path;
 /// Provider-supported invocation overrides. Claude has no trust-only flag.
 pub fn args(provider: ProviderId, consent: &WorkspaceConsent) -> Vec<String> {
     match provider {
-        ProviderId::Claude | ProviderId::OpenCode => Vec::new(),
+        ProviderId::Claude | ProviderId::OpenCode | ProviderId::Cursor => Vec::new(),
         ProviderId::Codex => vec![
             "-c".into(),
             format!(

@@ -18,6 +18,7 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+mod cursor;
 mod process;
 
 use crate::{
@@ -169,6 +170,7 @@ pub fn transport_for(provider: ProviderId) -> Option<&'static dyn InteractiveTra
         ProviderId::Codex => Some(&codex::Codex),
         ProviderId::Mistral => Some(&acp::Vibe),
         ProviderId::OpenCode => Some(&acp::OpenCode),
+        ProviderId::Cursor => Some(&acp::Cursor),
     }
 }
 

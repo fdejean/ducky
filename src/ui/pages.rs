@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(app.freshness(), "not refreshed yet");
         let text = plain(&app.providers_text(80));
         assert!(
-            text.contains("0/4 providers report live quota"),
+            text.contains("0/5 providers report live quota"),
             "an unrefreshed panel did not say nobody had reported:\n{text}"
         );
     }

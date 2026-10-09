@@ -30,7 +30,7 @@ pub fn extract(output: &AgentOutput) -> ProviderMetadata {
         ProviderId::Codex => codex(output),
         ProviderId::Mistral => mistral(output),
         // OpenCode is a multi-backend CLI; observed tokens are not account quota.
-        ProviderId::OpenCode => ProviderMetadata::default(),
+        ProviderId::OpenCode | ProviderId::Cursor => ProviderMetadata::default(),
     }
 }
 fn values(output: &AgentOutput) -> impl Iterator<Item = &Value> {

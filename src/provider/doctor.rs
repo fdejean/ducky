@@ -168,14 +168,15 @@ impl<L: ReleaseLookup> Doctor<L> {
     }
 
     pub async fn check(&self, statuses: BTreeMap<ProviderId, ProviderStatus>) -> DoctorReport {
-        let (claude, codex, mistral, opencode) = tokio::join!(
+        let (claude, codex, mistral, opencode, cursor) = tokio::join!(
             self.check_provider(ProviderId::Claude, statuses.get(&ProviderId::Claude)),
             self.check_provider(ProviderId::Codex, statuses.get(&ProviderId::Codex)),
             self.check_provider(ProviderId::Mistral, statuses.get(&ProviderId::Mistral)),
             self.check_provider(ProviderId::OpenCode, statuses.get(&ProviderId::OpenCode)),
+            self.check_provider(ProviderId::Cursor, statuses.get(&ProviderId::Cursor)),
         );
         DoctorReport {
-            providers: vec![claude, codex, mistral, opencode],
+            providers: vec![claude, codex, mistral, opencode, cursor],
         }
     }
 
@@ -236,6 +237,7 @@ fn minimum_version(provider: ProviderId) -> Version {
         ProviderId::Codex => Version::new(0, 1, 0),
         ProviderId::Mistral => Version::new(0, 1, 0),
         ProviderId::OpenCode => Version::new(2, 0, 0),
+        ProviderId::Cursor => Version::new(2026, 10, 1),
     }
 }
 
@@ -273,9 +275,39 @@ impl ReleaseLookup for RegistryLookup {
             ProviderId::Codex => npm(&self.client, "@openai%2Fcodex").await?,
             ProviderId::Mistral => pypi(&self.client).await?,
             ProviderId::OpenCode => npm(&self.client, "@opencode%2Fcli").await?,
+            ProviderId::Cursor => cursor(&self.client).await?,
         };
         Version::parse(&version).ok_or(())
     }
+}
+
+/// Read the official installer's release URL without executing any script.
+/// A changed format remains unknown rather than guessing from today's date.
+fn cursor_release(script: &str) -> Option<&str> {
+    let url = script
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("DOWNLOAD_URL="))?;
+    let release = url
+        .split_once("https://downloads.cursor.com/lab/")?
+        .1
+        .split('/')
+        .next()?;
+    Version::parse(release)?;
+    Some(release)
+}
+
+async fn cursor(client: &Client) -> Result<String, ()> {
+    let script = client
+        .get("https://cursor.com/install")
+        .send()
+        .await
+        .map_err(|_| ())?
+        .error_for_status()
+        .map_err(|_| ())?
+        .text()
+        .await
+        .map_err(|_| ())?;
+    cursor_release(&script).map(str::to_owned).ok_or(())
 }
 
 async fn npm(client: &Client, package: &str) -> Result<String, ()> {
@@ -368,6 +400,38 @@ mod tests {
             old.compatibility,
             Compatibility::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn cursor_update_lookup_only_reads_the_official_release_url() {
+        let script = "#!/bin/sh\nDOWNLOAD_URL=\"https://downloads.cursor.com/lab/2026.10.01-e373342/${OS}/${ARCH}/agent-cli-package.tar.gz\"\necho never execute this";
+        assert_eq!(cursor_release(script), Some("2026.10.01-e373342"));
+        assert!(
+            cursor_release("DOWNLOAD_URL=https://example.com/lab/2026.10.01/package").is_none()
+        );
+        assert!(
+            cursor_release("DOWNLOAD_URL=https://downloads.cursor.com/lab/latest/package")
+                .is_none()
+        );
+        assert!(cursor_release("unknown new installer format").is_none());
+    }
+
+    #[tokio::test]
+    async fn cursor_date_versions_are_checked_without_inventing_updates() {
+        let version = Version::new(2026, 10, 1);
+        assert_eq!(Version::parse("2026.10.01-e373342"), Some(version));
+        let doctor = Doctor::with_lookup(StaticLookup(Err(())));
+        let item = doctor
+            .check_provider(
+                ProviderId::Cursor,
+                Some(&status(ProviderId::Cursor, "2026.10.01-e373342")),
+            )
+            .await;
+        assert!(matches!(
+            item.compatibility,
+            Compatibility::Supported { .. }
+        ));
+        assert_eq!(item.update, UpdateStatus::CouldNotCheck);
     }
 
     /// The two things `check_provider` is for: a CLI too old to drive, and a

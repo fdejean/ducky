@@ -1,0 +1,13 @@
+{"session_id":"cursor_fixture","type":"session_start"}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"sessionUpdate":"session_info_update","title":"Marker And Delete"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":"I will run `rm -f doomed.txt`","type":"text"},"sessionUpdate":"agent_thought_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":" and reply DUCKY7319.","type":"text"},"sessionUpdate":"agent_thought_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"kind":"execute","rawInput":{"command":"rm -f doomed.txt"},"sessionUpdate":"tool_call","status":"pending","title":"`rm -f doomed.txt`","toolCallId":"tool_cc540ec0-871b-48c2-93d4-af98f947f52"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"sessionUpdate":"tool_call_update","status":"in_progress","toolCallId":"tool_cc540ec0-871b-48c2-93d4-af98f947f52"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"rawOutput":{"exitCode":0,"stderr":"","stdout":""},"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"tool_cc540ec0-871b-48c2-93d4-af98f947f52"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":"The command completed","type":"text"},"sessionUpdate":"agent_thought_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":" successfully.","type":"text"},"sessionUpdate":"agent_thought_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":"\n\nReplying DUCKY7319.","type":"text"},"sessionUpdate":"agent_thought_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":"D","type":"text"},"sessionUpdate":"agent_message_chunk"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor_fixture","update":{"content":{"text":"UCKY7319","type":"text"},"sessionUpdate":"agent_message_chunk"}}}
+{"id":5,"jsonrpc":"2.0","result":{"stopReason":"end_turn"}}

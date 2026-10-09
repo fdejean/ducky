@@ -13,11 +13,13 @@
 
 pub mod claude;
 pub mod codex;
+pub mod cursor;
 pub mod opencode;
 pub mod vibe;
 
 pub use claude::ClaudeHistory;
 pub use codex::CodexHistory;
+pub use cursor::CursorHistory;
 pub use opencode::OpenCodeHistory;
 pub use vibe::VibeHistory;
 
@@ -130,6 +132,15 @@ impl HistoryIndex {
                     .join(configured.unwrap_or_else(|| "opencode.db".into())),
             )
         });
+        let cursor_root = std::env::var_os("CURSOR_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|root| PathBuf::from(root).join("cursor"))
+            })
+            .or_else(|| home.as_ref().map(|home| home.join(".cursor")));
         let mut readers: Vec<Box<dyn ProviderHistory>> = Vec::new();
         if let Some(home) = home.as_ref() {
             readers.push(Box::new(ClaudeHistory::new(
@@ -147,6 +158,9 @@ impl HistoryIndex {
         }
         if let Some(database) = opencode_database {
             readers.push(Box::new(OpenCodeHistory::new(database)));
+        }
+        if let Some(root) = cursor_root {
+            readers.push(Box::new(CursorHistory::new(root)));
         }
         Self { readers }
     }

@@ -928,6 +928,10 @@ impl Orchestrator {
         model_name: &str,
         cli_version: Option<&str>,
     ) -> Result<NativeSessionSpec> {
+        anyhow::ensure!(
+            provider != ProviderId::Cursor,
+            "Cursor ACP sessions cannot currently be opened by Cursor's native CLI because it uses a separate session store. Continue this session in Ducky."
+        );
         if session_id.trim().is_empty() {
             bail!("{provider} did not report a resumable session identifier");
         }
@@ -1114,7 +1118,7 @@ fn native_resume_args(
 ) -> Vec<String> {
     match provider {
         ProviderId::OpenCode => vec!["--standalone".into(), "--session".into(), session_id.into()],
-        ProviderId::Claude | ProviderId::Mistral => {
+        ProviderId::Claude | ProviderId::Mistral | ProviderId::Cursor => {
             vec!["--resume".into(), session_id.into()]
         }
         ProviderId::Codex => {
@@ -1828,6 +1832,22 @@ mod tests {
             native_resume_args(ProviderId::OpenCode, id, Some("opencode v2.0.26")),
             vec!["--standalone", "--session", id]
         );
+    }
+
+    #[test]
+    fn cursor_acp_handoff_never_opens_a_different_native_chat() {
+        let (_temp, orchestrator) = orchestrator();
+        let result = orchestrator.resume_session(
+            ProviderId::Cursor,
+            "exact-acp-id",
+            "composer-2.5",
+            "Composer 2.5",
+            Some("2026.10.01-e373342"),
+        );
+        let Err(error) = result else {
+            panic!("Cursor ACP cannot resume its store in native TUI");
+        };
+        assert!(error.to_string().contains("separate session store"));
     }
 
     #[test]

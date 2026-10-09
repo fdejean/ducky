@@ -76,3 +76,29 @@ records provider support and alternatives for those environments.
 - [ ] Paste an image and ask about its contents. The chosen model describes it.
 - [ ] Repeat model selection and native return in an 80-column terminal. OpenCode
       account quota remains unknown, never an invented percentage.
+
+## Cursor CLI
+
+These checks consume authenticated Cursor requests. Run them only when live provider
+verification is intended; automated tests use a static offline protocol fixture.
+
+- [ ] Run `cursor-agent login`, then `ducky doctor`; the installed Cursor CLI appears.
+- [ ] Check the workspace consent disclosure before a headless Cursor request.
+      Cursor may remember consent even with Ducky’s remember checkbox off.
+- [ ] Select `/model cursor/composer-2.5` and send a short prompt. Confirm the actual
+      provider/model in the answer footer. An unavailable model reports an error.
+- [ ] Ask for a multiple-choice question, including a question allowing several
+      selections. Chosen labels map to the original options; Esc cancels safely.
+- [ ] Request a plan. Reject it with feedback, then review the revised plan.
+      Closing the dialog never counts as accepting the plan.
+- [ ] Request a small file change. Reject its permission prompt and verify that
+      the file stays unchanged. The dialog offers no persistent Allow always.
+- [ ] Switch to Plan and request a change. Files stay unchanged.
+- [ ] Resume the same ACP chat in Ducky. Its conversation context is preserved.
+      Try native takeover; the separate-store limitation is explained without
+      opening an unrelated native chat or losing the draft.
+- [ ] Repeat question, plan and the native takeover limitation at 80×24. Account quota stays unknown.
+
+Cursor question/plan extensions are covered by offline protocol tests. Live question
+verification also requires a model/session that advertises its question tool; the
+installed Composer session returned “Tool not found” during the smoke test.

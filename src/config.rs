@@ -182,14 +182,14 @@ impl Config {
         let mut config: Self = value.try_into()?;
         // Older saved configurations name every provider explicitly. Introduce
         // the new CLI without replacing a user's disabled or customized entry.
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            config.providers.entry(ProviderId::OpenCode)
-        {
-            entry.insert(
-                default_providers()
-                    .remove(&ProviderId::OpenCode)
-                    .expect("OpenCode ships a default"),
-            );
+        for id in [ProviderId::OpenCode, ProviderId::Cursor] {
+            if let std::collections::btree_map::Entry::Vacant(entry) = config.providers.entry(id) {
+                entry.insert(
+                    default_providers()
+                        .remove(&id)
+                        .expect("built-in provider ships a default"),
+                );
+            }
         }
         Ok((config, notices))
     }
@@ -298,6 +298,23 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                     "--standalone".into(),
                     "--format".into(),
                     "json".into(),
+                    "{prompt}".into(),
+                ],
+                review_args: vec![],
+                strengths: vec!["implementation".into(), "debugging".into(), "review".into()],
+                daily_request_limit: None,
+            },
+        ),
+        (
+            Cursor,
+            ProviderConfig {
+                enabled: true,
+                command: "cursor-agent".into(),
+                args: vec![
+                    "--print".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                    "--stream-partial-output".into(),
                     "{prompt}".into(),
                 ],
                 review_args: vec![],
@@ -472,6 +489,21 @@ mod tests {
         );
         assert!(!custom.providers[&ProviderId::OpenCode].enabled);
         assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn saved_configs_gain_cursor_quietly_without_replacing_disabled_entries() {
+        let (old, notices) = Config::parse_saved("[providers.claude]\ncommand='claude'").unwrap();
+        assert_eq!(old.providers[&ProviderId::Cursor].command, "cursor-agent");
+        assert!(notices.is_empty());
+        let (custom, _) =
+            Config::parse_saved("[providers.cursor]\ncommand='custom-cursor'\nenabled=false")
+                .unwrap();
+        assert_eq!(
+            custom.providers[&ProviderId::Cursor].command,
+            "custom-cursor"
+        );
+        assert!(!custom.providers[&ProviderId::Cursor].enabled);
     }
 
     /// Every provider Ducky knows about needs an invocation, or it can never run.
