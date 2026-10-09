@@ -267,3 +267,45 @@ async fn a_reviewed_turn_records_both_providers_in_the_isolated_ledger() {
         [ducky_cli::provider::approval::ApprovalMode::Plan]
     );
 }
+
+#[tokio::test]
+async fn absent_token_telemetry_is_not_drawn_as_zero() {
+    for provider in [ProviderId::Mistral, ProviderId::Cursor] {
+        let (fixture, _) = Fixture::new()
+            .with_directory_trust(ducky_cli::trust::Trust::Trusted)
+            .answering(provider, "done");
+        let mut ui = fixture.harness_sized(80, 30);
+        for command in [format!("/use {provider}"), "hello".into()] {
+            ui.type_text(&command).await;
+            ui.press(KeyCode::Enter).await;
+        }
+        let frame = ui.text();
+        assert!(frame.contains("done"), "{frame}");
+        assert!(frame.contains("tokens not reported"), "{frame}");
+        assert!(!frame.contains("in 0 · out 0"), "{frame}");
+        ui.type_text("/usage").await;
+        ui.press(KeyCode::Enter).await;
+        let frame = ui.text();
+        assert!(frame.contains("not reported"), "{frame}");
+    }
+}
+
+#[tokio::test]
+async fn explicitly_reported_zero_tokens_remain_zero() {
+    use ducky_cli::agent::event::{AgentPath, RunEvent};
+    let (fixture, provider) = Fixture::new()
+        .with_directory_trust(ducky_cli::trust::Trust::Trusted)
+        .answering(ProviderId::Mistral, "done");
+    provider.narrate([RunEvent::Usage {
+        path: AgentPath::root(),
+        sample: ducky_cli::usage::UsageSample::default(),
+    }]);
+    let mut ui = fixture.harness_sized(80, 30);
+    for command in ["/use mistral", "hello"] {
+        ui.type_text(command).await;
+        ui.press(KeyCode::Enter).await;
+    }
+    let frame = ui.text();
+    assert!(frame.contains("in 0 · out 0"), "{frame}");
+    assert!(!frame.contains("tokens not reported"), "{frame}");
+}

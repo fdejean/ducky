@@ -89,11 +89,7 @@ impl<'a> App<'a> {
             Line::raw(""),
             row(
                 "Session tokens",
-                format!(
-                    "{} in · {} out",
-                    compact_number(self.session_input_tokens),
-                    compact_number(self.session_output_tokens)
-                ),
+                self.session_token_label(),
                 theme().text_muted,
             ),
             row(
@@ -165,11 +161,7 @@ impl<'a> App<'a> {
         text.push_line(heading("This Ducky session"));
         text.push_line(row(
             "Tokens",
-            format!(
-                "{} input · {} output",
-                compact_number(self.session_input_tokens),
-                compact_number(self.session_output_tokens)
-            ),
+            self.session_token_label(),
             theme().text_muted,
         ));
         text.push_line(row(

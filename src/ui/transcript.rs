@@ -217,7 +217,7 @@ pub(super) fn draw_run(
             return;
         }
         let mut footer = format!("  ↳ answered in {}", format_elapsed(elapsed));
-        if usage.output_tokens > 0 {
+        if run.usage_reported() {
             footer.push_str(&format!(
                 " · {} in · {} out",
                 compact_number(usage.input_tokens + usage.cache_tokens),

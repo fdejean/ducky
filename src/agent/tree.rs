@@ -78,6 +78,9 @@ pub struct Agent {
     pub model: Option<ModelIdentity>,
     #[serde(default)]
     pub usage: UsageSample,
+    /// Distinguishes an explicit zero-token report from absent telemetry.
+    #[serde(default)]
+    pub usage_reported: bool,
     #[serde(default)]
     pub nodes: Vec<Node>,
     pub state: State,
@@ -136,6 +139,7 @@ impl Agent {
             prompt: None,
             model: None,
             usage: UsageSample::default(),
+            usage_reported: false,
             nodes: Vec::new(),
             state: State::Running,
             started_at: Utc::now(),
@@ -334,6 +338,17 @@ impl AgentRun {
         total
     }
 
+    /// Older saved runs predate the presence flag; their nonzero counts still
+    /// establish that usage was reported.
+    pub fn usage_reported(&self) -> bool {
+        self.agents().iter().any(|agent| {
+            agent.usage_reported
+                || agent.usage.input_tokens > 0
+                || agent.usage.output_tokens > 0
+                || agent.usage.cache_tokens > 0
+        })
+    }
+
     /// Fold one event into the tree.
     ///
     /// Events for an agent Ducky has not heard of are dropped rather than
@@ -442,6 +457,7 @@ impl AgentRun {
             }
             RunEvent::Usage { path, sample } => {
                 if let Some(agent) = self.root.agent_mut(&path) {
+                    agent.usage_reported = true;
                     agent.usage.input_tokens += sample.input_tokens;
                     agent.usage.output_tokens += sample.output_tokens;
                     agent.usage.cache_tokens += sample.cache_tokens;
@@ -685,6 +701,44 @@ mod tests {
             6,
             "the run costs what its agents cost together"
         );
+    }
+
+    #[test]
+    fn explicit_zero_usage_remains_reported_after_restoring_a_saved_run() {
+        let mut run = AgentRun::new(RunRole::Primary, ProviderId::Cursor, None);
+        assert!(!run.usage_reported());
+        run.apply(RunEvent::Usage {
+            path: AgentPath::root(),
+            sample: UsageSample::default(),
+        });
+        let stored = serde_json::to_value(&run).expect("serialize a run");
+        let restored: AgentRun = serde_json::from_value(stored).expect("restore a run");
+        assert!(restored.usage_reported());
+        assert_eq!(restored.usage(), UsageSample::default());
+    }
+
+    #[test]
+    fn older_saved_usage_without_a_presence_flag_still_counts_as_reported() {
+        let mut run = AgentRun::new(RunRole::Primary, ProviderId::Mistral, None);
+        let sample = UsageSample {
+            input_tokens: 30,
+            output_tokens: 7,
+            cache_tokens: 12,
+            ..UsageSample::default()
+        };
+        run.apply(RunEvent::Usage {
+            path: AgentPath::root(),
+            sample: sample.clone(),
+        });
+        let mut stored = serde_json::to_value(&run).expect("serialize a run");
+        stored["root"]
+            .as_object_mut()
+            .expect("root agent")
+            .remove("usage_reported");
+        let restored: AgentRun = serde_json::from_value(stored).expect("restore an older run");
+        assert!(!restored.root.usage_reported);
+        assert!(restored.usage_reported());
+        assert_eq!(restored.usage(), sample);
     }
 
     #[test]

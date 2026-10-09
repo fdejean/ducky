@@ -673,12 +673,10 @@ impl<'a> App<'a> {
     /// In particular, a resumed raw log can contain whole-thread totals.
     fn capture_unstreamed_tokens(&mut self, role: RunRole, sample: &usage::UsageSample) {
         let streamed = self.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Run(run) if run.role == role => Some(run.usage()),
+            Entry::Run(run) if run.role == role => Some(run.usage_reported()),
             _ => None,
         });
-        if streamed.is_some_and(|sample| {
-            sample.input_tokens > 0 || sample.cache_tokens > 0 || sample.output_tokens > 0
-        }) {
+        if streamed == Some(true) {
             return;
         }
         self.session_input_tokens = self

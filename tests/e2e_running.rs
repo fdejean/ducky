@@ -597,7 +597,7 @@ async fn fork_recounts_retained_turn_tokens_and_new_resets_them() {
     ducky.type_text("/new").await;
     ducky.press(KeyCode::Enter).await;
     assert!(
-        ducky.text().contains("in 0 · out 0"),
+        ducky.text().contains("tokens not reported"),
         "new retained old session tokens: {}",
         ducky.text()
     );

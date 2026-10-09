@@ -3,6 +3,17 @@
 Use the updated Ducky binary in a local desktop terminal. These checks are manual;
 the automated suite uses isolated clipboard and provider fixtures.
 
+## Token reporting
+
+- [ ] Complete a Vibe turn. Input/output counts update when Vibe publishes usage,
+      and completion does not count the same tokens again.
+- [ ] Resume that Vibe chat and send another prompt. The session total increases
+      only by newly consumed tokens, without adding the previous turn again.
+- [ ] Complete a Cursor turn. If its CLI supplies no token counters, the footer
+      and session usage panels say **not reported**, rather than zero.
+- [ ] Check at an 80-column width. Vibe's context percentage remains labeled
+      **context**; unavailable subscription quota remains unknown.
+
 ## Workspace consent and native CLI navigation
 
 - [ ] Start Ducky in a workspace without saved consent, including at **80×24**.

@@ -207,6 +207,8 @@ pub(super) struct Session {
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next_id: i64,
+    startup_usage: Option<Value>,
+    usage_prelude: Vec<Value>,
 }
 
 impl Session {
@@ -261,6 +263,8 @@ impl Session {
             stdin,
             lines: BufReader::new(stdout).lines(),
             next_id: 0,
+            startup_usage: None,
+            usage_prelude: Vec::new(),
         })
     }
 
@@ -282,6 +286,15 @@ impl Session {
                 continue;
             };
             if value.get("id").and_then(Value::as_i64) != Some(id) {
+                // Retain only the latest counter baseline, never replayed prose.
+                if value.get("method").and_then(Value::as_str) == Some("session/update")
+                    && value
+                        .pointer("/params/update/sessionUpdate")
+                        .and_then(Value::as_str)
+                        == Some("usage_update")
+                {
+                    self.startup_usage = Some(value);
+                }
                 continue;
             }
             if let Some(error) = value.get("error") {
@@ -528,6 +541,26 @@ pub async fn run_turn(
         &events,
     );
 
+    let mut usage_prelude = Vec::new();
+    if provider == ProviderId::Mistral {
+        // Vibe's unified backend restores cumulative token counters. Preserve
+        // the load boundary and startup usage for both streaming and replay.
+        // These local request records deliberately contain no prompt text.
+        if request.resume.is_some() {
+            usage_prelude.push(json!({"jsonrpc":"2.0", "method":"session/load", "params":{"sessionId":session_id}}));
+        }
+        if let Some(baseline) = session.startup_usage.take() {
+            usage_prelude.push(baseline);
+        }
+        usage_prelude.push(
+            json!({"jsonrpc":"2.0", "method":"session/prompt", "params":{"sessionId":session_id}}),
+        );
+        for value in &usage_prelude {
+            emit(transcoder.as_mut(), &value.to_string(), &events);
+        }
+    }
+
+    session.usage_prelude = usage_prelude;
     session.next_id += 1;
     let turn = session.next_id;
     session
@@ -618,7 +651,10 @@ async fn pump(
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
     let (provider, approval) = policy;
-    let mut log = Vec::new();
+    let mut log: Vec<AgentEvent> = std::mem::take(&mut session.usage_prelude)
+        .into_iter()
+        .map(AgentEvent::Json)
+        .collect();
     let mut success = false;
     let mut completed = false;
 
@@ -647,11 +683,8 @@ async fn pump(
                 success = false;
                 log.push(AgentEvent::Stderr(error.to_string()));
             }
-            // What the turn cost is in this reply and nowhere else — ACP sends no
-            // usage notification while it works — so the reply that ends the turn
-            // is transcoded before it is put away. Without this the run settled
-            // with a footer reading "0 in · 0 out" over a turn that plainly spent
-            // something.
+            // Transcode the final usage too. The ACP parser reconciles Vibe's
+            // cumulative reply with counters already streamed during this turn.
             emit(transcoder, &line, &events);
             log.push(AgentEvent::Json(value));
             break;

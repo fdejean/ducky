@@ -365,7 +365,8 @@ terminal would corrupt the frame.
 Ducky distinguishes **what the provider reported** about its own limits from **what Ducky
 observed locally** from run events — and labels which is which (`ProviderReported`,
 `ConfiguredEstimate`, `ObservedLocally`). It does not claim access to quota a provider
-does not expose.
+does not expose. Missing token telemetry is shown as “not reported”, rather than zero.
+Vibe context occupancy is labeled separately from subscription quota.
 
 Commands: `/status`, `/usage` · `usage/quota.rs`, `usage/mod.rs`, `usage/native.rs` · `ui/gauge.rs`, `ui/pages.rs`
 

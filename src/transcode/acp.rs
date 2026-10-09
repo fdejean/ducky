@@ -4,8 +4,8 @@
 //! format, so this transcoder is named for the protocol and not for a provider.
 //! Vibe speaks it through its `vibe-acp` binary.
 //!
-//! Only the notification stream is translated here. The requests ACP sends *to*
-//! Ducky — permission prompts — are a conversation rather than narration, and
+//! Notifications and final prompt usage are translated here. The requests ACP
+//! sends *to* Ducky — permission prompts — are a conversation rather than narration, and
 //! belong to [`crate::provider::interactive::acp`].
 //!
 //! # No file edits
@@ -36,6 +36,9 @@ pub struct Acp {
     root_session: Option<String>,
     children: BTreeMap<String, AgentPath>,
     finished_children: BTreeSet<String>,
+    usage_totals: BTreeMap<AgentPath, UsageSample>,
+    resumed_usage: bool,
+    prompting: bool,
 }
 
 impl Transcoder for Acp {
@@ -43,10 +46,21 @@ impl Transcoder for Acp {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        // A reply rather than a notification. Two of them say things no
-        // `session/update` ever does: the session's own reply names the session
-        // and the model serving it, and the reply that ends the turn is the only
-        // report of what the turn spent.
+        // Recorded outgoing requests establish the boundary between restored
+        // cumulative spend and this turn. They contain no prompt text.
+        match value.get("method").and_then(Value::as_str) {
+            Some("session/load") => {
+                self.resumed_usage = true;
+                return;
+            }
+            Some("session/prompt") => {
+                self.prompting = true;
+                return;
+            }
+            _ => {}
+        }
+        // A reply rather than a notification. The session reply names the
+        // session and model; the final reply can supply usage counters too.
         if let Some(result) = value.get("result") {
             if let Some(session_id) = result.get("sessionId").and_then(Value::as_str) {
                 self.root_session = Some(session_id.to_owned());
@@ -56,10 +70,17 @@ impl Transcoder for Acp {
                 });
             }
             if let Some(sample) = usage(result.get("usage")) {
-                out.push(RunEvent::Usage {
-                    path: AgentPath::root(),
-                    sample,
-                });
+                let path = AgentPath::root();
+                if let Some(previous) = self.usage_totals.get(&path) {
+                    // Vibe's promptTokens includes cached tokens, whereas the
+                    // domain counts cache separately. Final replies omit cache.
+                    let mut sample = sample;
+                    sample.cache_tokens = previous.cache_tokens;
+                    sample.input_tokens = sample.input_tokens.saturating_sub(sample.cache_tokens);
+                    self.cumulative_usage(path, sample, out);
+                } else if !self.resumed_usage {
+                    out.push(RunEvent::Usage { path, sample });
+                }
             }
             return;
         }
@@ -239,6 +260,24 @@ impl Transcoder for Acp {
 }
 
 impl Acp {
+    fn cumulative_usage(&mut self, path: AgentPath, sample: UsageSample, out: &mut Vec<RunEvent>) {
+        let previous = self.usage_totals.entry(path.clone()).or_default();
+        let delta = UsageSample {
+            input_tokens: sample.input_tokens.saturating_sub(previous.input_tokens),
+            output_tokens: sample.output_tokens.saturating_sub(previous.output_tokens),
+            cache_tokens: sample.cache_tokens.saturating_sub(previous.cache_tokens),
+            ..UsageSample::default()
+        };
+        // Delayed notifications and final replies may repeat older counters.
+        previous.input_tokens = previous.input_tokens.max(sample.input_tokens);
+        previous.output_tokens = previous.output_tokens.max(sample.output_tokens);
+        previous.cache_tokens = previous.cache_tokens.max(sample.cache_tokens);
+        out.push(RunEvent::Usage {
+            path,
+            sample: delta,
+        });
+    }
+
     // Native child-session IDs are stable across prose/tools and cannot collide
     // with a sibling. Unknown parents and contradictory depths fail closed.
     fn child_path(
@@ -288,6 +327,21 @@ impl Acp {
 
     fn update(&mut self, update: &Value, root: AgentPath, out: &mut Vec<RunEvent>) {
         match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("usage_update") => {
+                // Vibe publishes billed counters separately from ACP's context
+                // occupancy (`used` / `size`). Never substitute one for the other.
+                if let Some(sample) = streaming_usage(update) {
+                    if !self.prompting
+                        || (self.resumed_usage
+                            && root.is_root()
+                            && !self.usage_totals.contains_key(&root))
+                    {
+                        self.usage_totals.insert(root, sample);
+                    } else {
+                        self.cumulative_usage(root, sample, out);
+                    }
+                }
+            }
             Some("config_option_update") => {
                 if root.is_root()
                     && let Some(model) = model(update)
@@ -378,21 +432,40 @@ fn model(result: &Value) -> Option<ModelIdentity> {
     })
 }
 
-/// What the finished turn reports it spent.
-///
-/// Vibe's counters cover the current agent process. Its ACP `load_session`
-/// restores messages into a fresh agent loop without restoring token counters.
-/// Ducky starts a fresh process for each turn, so the reply counts that turn,
-/// including its tool iterations, rather than earlier turns in the restored chat.
-fn usage(usage: Option<&Value>) -> Option<UsageSample> {
-    let usage = usage?;
-    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let (input, output) = (count("inputTokens"), count("outputTokens"));
-    let cache = count("cachedReadTokens").saturating_add(count("cachedWriteTokens"));
-    (input > 0 || output > 0 || cache > 0).then(|| UsageSample {
-        input_tokens: input,
+/// ACP final replies carry input/output counters. Vibe's values are cumulative
+/// session counters, including restored spend in its unified backend; recorded
+/// startup updates establish the baseline before they reach `cumulative_usage`.
+fn usage(value: Option<&Value>) -> Option<UsageSample> {
+    let value = value?;
+    let input = value.get("inputTokens").and_then(Value::as_u64);
+    let output = value.get("outputTokens").and_then(Value::as_u64);
+    let read = value.get("cachedReadTokens").and_then(Value::as_u64);
+    let write = value.get("cachedWriteTokens").and_then(Value::as_u64);
+    (input.is_some() || output.is_some() || read.is_some() || write.is_some()).then(|| {
+        UsageSample {
+            input_tokens: input.unwrap_or(0),
+            output_tokens: output.unwrap_or(0),
+            cache_tokens: read.unwrap_or(0).saturating_add(write.unwrap_or(0)),
+            ..UsageSample::default()
+        }
+    })
+}
+
+fn streaming_usage(update: &Value) -> Option<UsageSample> {
+    let meta = update.get("_meta")?;
+    let input = meta.get("promptTokens").and_then(Value::as_u64)?;
+    let output = meta.get("completionTokens").and_then(Value::as_u64)?;
+    Some(UsageSample {
+        input_tokens: input.saturating_sub(
+            meta.get("cachedTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
         output_tokens: output,
-        cache_tokens: cache,
+        cache_tokens: meta
+            .get("cachedTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         ..UsageSample::default()
     })
 }
@@ -790,6 +863,125 @@ mod tests {
         ] {
             assert!(events(&[json!({"result": {"usage": usage}})]).is_empty());
         }
+    }
+
+    fn usage_update(input: u64, output: u64, cached: u64) -> Value {
+        json!({"jsonrpc":"2.0", "method":"session/update", "params":{
+            "sessionId":"vibe-test", "update":{"sessionUpdate":"usage_update", "used":99999, "size":200000,
+            "_meta":{"promptTokens":input, "completionTokens":output, "cachedTokens":cached}}}})
+    }
+
+    #[test]
+    fn vibe_streams_cumulative_deltas_and_final_reply_does_not_repeat_them() {
+        let out = events(&[
+            usage_update(0, 0, 0),
+            json!({"method":"session/prompt"}),
+            usage_update(120, 17, 40),
+            usage_update(120, 17, 40),
+            usage_update(220, 25, 60),
+            usage_update(120, 17, 40),
+            json!({"result":{"stopReason":"end_turn", "usage":{"inputTokens":220,"outputTokens":30}}}),
+        ]);
+        let mut run = crate::agent::tree::AgentRun::new(
+            crate::agent::tree::RunRole::Primary,
+            crate::ProviderId::Mistral,
+            None,
+        );
+        let mut streamed = false;
+        for event in out {
+            if let RunEvent::Usage { ref sample, .. } = event {
+                streamed |= sample.input_tokens == 80 && sample.output_tokens == 17;
+            }
+            run.apply(event);
+        }
+        assert!(streamed, "usage must appear before the final reply");
+        assert_eq!(run.usage().input_tokens, 160);
+        assert_eq!(run.usage().output_tokens, 30);
+        assert_eq!(run.usage().cache_tokens, 60);
+    }
+
+    #[test]
+    fn resumed_vibe_excludes_baseline_even_when_initial_notification_is_delayed() {
+        for delayed in [false, true] {
+            let mut lines = vec![json!({"method":"session/load"})];
+            if delayed {
+                lines.push(json!({"method":"session/prompt"}));
+            }
+            lines.push(usage_update(1000, 300, 200));
+            if !delayed {
+                lines.push(json!({"method":"session/prompt"}));
+            }
+            lines.push(usage_update(1200, 320, 250));
+            lines.push(json!({"result":{"usage":{"inputTokens":1200,"outputTokens":320}}}));
+            let out = events(&lines);
+            let totals = out
+                .iter()
+                .filter_map(|event| match event {
+                    RunEvent::Usage { sample, .. } => Some(sample),
+                    _ => None,
+                })
+                .fold((0, 0, 0), |sum, sample| {
+                    (
+                        sum.0 + sample.input_tokens,
+                        sum.1 + sample.output_tokens,
+                        sum.2 + sample.cache_tokens,
+                    )
+                });
+            assert_eq!(totals, (150, 20, 50));
+        }
+        assert!(
+            events(&[
+                json!({"method":"session/load"}),
+                json!({"method":"session/prompt"}),
+                json!({"result":{"usage":{"inputTokens":1200,"outputTokens":320}}})
+            ])
+            .is_empty(),
+            "a resumed cumulative total without a baseline is unknown"
+        );
+    }
+
+    #[test]
+    fn recorded_vibe_usage_stream_and_resume_count_only_each_turn() {
+        for (stream, input, output) in [
+            (
+                include_str!("../../tests/fixtures/streams/vibe_acp_usage.jsonl"),
+                7743,
+                98,
+            ),
+            (
+                include_str!("../../tests/fixtures/streams/vibe_acp_usage_resume.jsonl"),
+                7854,
+                54,
+            ),
+        ] {
+            let mut parser = Acp::default();
+            let mut out = Vec::new();
+            let mut streamed = false;
+            for line in stream.lines() {
+                if line.contains("\"stopReason\"") {
+                    streamed = out.iter().any(|event| matches!(event, RunEvent::Usage { sample, .. } if sample.input_tokens > 0 && sample.output_tokens > 0));
+                }
+                parser.line(line, &mut out);
+            }
+            assert!(streamed, "tokens must arrive before the final reply");
+            let mut run = crate::agent::tree::AgentRun::new(
+                crate::agent::tree::RunRole::Primary,
+                crate::ProviderId::Mistral,
+                None,
+            );
+            for event in out {
+                run.apply(event);
+            }
+            assert_eq!(run.usage().input_tokens, input);
+            assert_eq!(run.usage().output_tokens, output);
+        }
+    }
+
+    #[test]
+    fn reported_zero_usage_is_distinct_from_missing_usage() {
+        assert!(
+            matches!(events(&[json!({"result":{"usage":{"inputTokens":0,"outputTokens":0}}})]).as_slice(), [RunEvent::Usage { sample, .. }] if sample.input_tokens == 0 && sample.output_tokens == 0)
+        );
     }
 
     #[test]

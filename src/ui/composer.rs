@@ -482,6 +482,27 @@ impl<'a> App<'a> {
             .map(|used| format!("{:.0}%", (100.0 - used).clamp(0.0, 100.0)))
             .unwrap_or_else(|| "—".into())
     }
+    pub(super) fn session_tokens_reported(&self) -> bool {
+        self.session_input_tokens > 0
+            || self.session_output_tokens > 0
+            || self
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Run(run) if run.usage_reported()))
+    }
+
+    pub(super) fn session_token_label(&self) -> String {
+        if self.session_tokens_reported() {
+            format!(
+                "{} in · {} out",
+                compact_number(self.session_input_tokens),
+                compact_number(self.session_output_tokens)
+            )
+        } else {
+            "not reported".into()
+        }
+    }
+
     pub(super) fn footer_text(&self) -> Text<'static> {
         let provider = self.footer_provider();
         let provider_label = provider
@@ -491,6 +512,15 @@ impl<'a> App<'a> {
             "context"
         } else {
             "quota"
+        };
+        let tokens = if self.session_tokens_reported() {
+            format!(
+                "in {} · out {}",
+                compact_number(self.session_input_tokens),
+                compact_number(self.session_output_tokens)
+            )
+        } else {
+            "tokens not reported".into()
         };
         Text::from(vec![
             Line::from(vec![
@@ -502,9 +532,7 @@ impl<'a> App<'a> {
             ]),
             Line::styled(
                 format!(
-                    " in {} · out {} · {limit_name} {} left",
-                    compact_number(self.session_input_tokens),
-                    compact_number(self.session_output_tokens),
+                    " {tokens} · {limit_name} {} left",
                     self.quota_left_label(provider)
                 ),
                 Style::default().fg(theme().text_subtle),

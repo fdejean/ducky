@@ -66,13 +66,17 @@ pub fn capture_at(
 /// went through it would spend its time inserting rows into whatever database
 /// the machine running it happens to own.
 ///
-/// Every counter takes the `max` rather than a sum, because these keys are
-/// searched for recursively and a provider restates its running totals as the
-/// turn goes: adding them up counts the same tokens once per event.
+/// Normalized protocols supply token deltas. Legacy streams use the maximum
+/// reported counter instead: those providers restate running totals as the
+/// turn goes, so summing raw counters would count tokens repeatedly.
 fn sample(output: &AgentOutput) -> UsageSample {
     // OpenCode's one-shot counters describe individual model steps, not running
     // totals. Reuse its transcoder rather than another parser or recursive max.
-    if matches!(output.provider, ProviderId::OpenCode | ProviderId::Cursor) {
+    let is_acp = output
+        .events
+        .iter()
+        .any(|event| matches!(event, AgentEvent::Json(value) if value.get("jsonrpc").is_some()));
+    if matches!(output.provider, ProviderId::OpenCode | ProviderId::Cursor) || is_acp {
         let events = crate::transcode::normalized_output(output.provider, &output.events);
         let mut total = UsageSample::default();
         let mut observed = false;
@@ -85,10 +89,10 @@ fn sample(output: &AgentOutput) -> UsageSample {
                 total.cost_usd += sample.cost_usd;
             }
         }
-        if observed || output.provider == ProviderId::Cursor {
+        if observed || is_acp || output.provider == ProviderId::Cursor {
             return total;
         }
-        // ACP prompt replies expose turn totals through the common names below.
+        // Legacy OpenCode recordings may expose counters under common names.
     }
     let mut sample = UsageSample::default();
     for event in &output.events {
@@ -377,6 +381,23 @@ mod tests {
         assert_eq!(sample.cache_tokens, 2);
         assert!((sample.cost_usd - 0.03).abs() < f64::EPSILON);
     }
+    #[test]
+    fn vibe_acp_capture_uses_turn_deltas_instead_of_restored_cumulative_totals() {
+        let update = |input, output| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"vibe-test","update":{"sessionUpdate":"usage_update","used":99999,"size":200000,"_meta":{"promptTokens":input,"completionTokens":output,"cachedTokens":0}}}});
+        let mut output = run(vec![
+            json!({"jsonrpc":"2.0","method":"session/load"}),
+            update(1000, 200),
+            json!({"jsonrpc":"2.0","method":"session/prompt"}),
+            update(1300, 225),
+            update(1300, 225),
+            json!({"jsonrpc":"2.0","result":{"usage":{"inputTokens":1300,"outputTokens":225}}}),
+        ]);
+        output.provider = ProviderId::Mistral;
+        let usage = sample(&output);
+        assert_eq!(usage.input_tokens, 300);
+        assert_eq!(usage.output_tokens, 25);
+    }
+
     #[test]
     fn cursor_context_and_tool_fields_are_not_token_usage() {
         let mut output = run(vec![

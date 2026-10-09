@@ -141,3 +141,111 @@ async fn a_turn_with_nobody_watching_rejects_rather_than_allows() {
         "a question nobody could answer was answered `allow`"
     );
 }
+
+/// Check the counters at the same boundary the TUI and usage ledger use. The
+/// resumed turn must not bill the first turn again, even if Vibe restores its
+/// cumulative session statistics.
+#[tokio::test]
+#[ignore = "spends Mistral quota and requires the `vibe-acp` binary"]
+async fn vibe_streamed_usage_matches_ledger_and_resume_excludes_prior_spend() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ledger = ducky_cli::usage::open_at(&dir.path().join("usage.sqlite")).unwrap();
+    let mut native_session = None;
+    for turn in 0..2 {
+        let (events, mut incoming) = mpsc::unbounded_channel();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            acp::run_turn(
+                "vibe-acp",
+                ProviderId::Mistral,
+                RunRequest::new(
+                    "Reply with only the word hello. Do not use tools.",
+                    dir.path(),
+                )
+                .resume(native_session.as_deref())
+                .approval(ApprovalMode::Ask),
+                Some(events),
+                None,
+            ),
+        )
+        .await
+        .expect("Vibe usage turn timed out")
+        .expect("Vibe usage turn ran");
+        assert!(output.success, "{}", output.failure_text());
+        if let Some(record_dir) = std::env::var_os("DUCKY_VIBE_USAGE_RECORD_DIR") {
+            let path =
+                std::path::PathBuf::from(record_dir).join(format!("vibe_usage_{turn}.jsonl"));
+            let lines = output
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    ducky_cli::provider::AgentEvent::Json(value) => Some(value.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(path, lines + "\n").unwrap();
+        }
+        let mut run = AgentRun::new(RunRole::Primary, ProviderId::Mistral, None);
+        let mut usage_seen = false;
+        while let Ok(event) = incoming.try_recv() {
+            usage_seen |= matches!(&event, RunEvent::Usage { .. });
+            run.apply(event);
+        }
+        assert!(usage_seen, "Vibe should report usage");
+        let sampled = ducky_cli::usage::capture_at(&ledger, &output, None).unwrap();
+        assert_eq!(run.usage(), sampled, "stream and recorded replay disagree");
+        assert!(sampled.input_tokens > 0 && sampled.output_tokens > 0);
+        let final_usage = output
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                ducky_cli::provider::AgentEvent::Json(value) => value.pointer("/result/usage"),
+                _ => None,
+            })
+            .expect("Vibe final usage");
+        let final_input = final_usage["inputTokens"].as_u64().unwrap();
+        let final_output = final_usage["outputTokens"].as_u64().unwrap();
+        if turn == 1 {
+            let baseline = output
+                .events
+                .iter()
+                .find_map(|event| match event {
+                    ducky_cli::provider::AgentEvent::Json(value)
+                        if value
+                            .pointer("/params/update/sessionUpdate")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("usage_update") =>
+                    {
+                        value.pointer("/params/update/_meta")
+                    }
+                    _ => None,
+                })
+                .expect("resumed Vibe reports baseline");
+            let input = baseline["promptTokens"].as_u64().unwrap();
+            let output = baseline["completionTokens"].as_u64().unwrap();
+            assert_eq!(
+                sampled.input_tokens + sampled.cache_tokens,
+                final_input.saturating_sub(input)
+            );
+            assert_eq!(sampled.output_tokens, final_output.saturating_sub(output));
+        } else {
+            assert_eq!(sampled.input_tokens + sampled.cache_tokens, final_input);
+            assert_eq!(sampled.output_tokens, final_output);
+        }
+        println!(
+            "Vibe turn {}: {} input, {} output; final counters {}, {}",
+            turn + 1,
+            sampled.input_tokens,
+            sampled.output_tokens,
+            final_input,
+            final_output
+        );
+        native_session = run.session_id.clone();
+        assert!(
+            native_session.is_some(),
+            "native session id must be resumable"
+        );
+    }
+}
