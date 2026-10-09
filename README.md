@@ -10,7 +10,7 @@ Claude Code, Codex and Mistral Vibe are the ducklings.<br>
 Ducky is who they follow: one terminal, one conversation, and the subscriptions you already pay for.
 
 [![CI](https://github.com/fdejean/ducky/actions/workflows/ci.yml/badge.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
-[![Line coverage](https://raw.githubusercontent.com/fdejean/ducky/coverage/coverage.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
+[![Line coverage](https://github.com/fdejean/ducky/raw/refs/heads/coverage/coverage.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-fab283)](LICENSE)
 ![Built with Rust](https://img.shields.io/badge/built_with-Rust-fab283)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-808080)
