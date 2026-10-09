@@ -76,9 +76,14 @@ moment, for checking a change without rendering all of it.
   at the end. Everything that moves on its own repeats every `LOOP` ms and the
   length is rounded up to it; frame 0 and the frame at `DEMO.duration` are
   identical.
-- **A duckling per provider Ducky really drives**, in that provider's colour
-  from `src/ui/theme.rs`. The egg is nobody yet. Do not name a duckling before
-  the adapter exists.
+- **A duckling says which providers work.** Each is drawn after its CLI — the
+  Claude Code mascot with a bill, Codex's blue cloud and prompt, Mistral's bands
+  and blocky M — so these are the provider's own colours, not the ones
+  `src/ui/theme.rs` gives it in the interface. Draw a new one from the
+  provider's published mark rather than from memory: the first Claude duckling
+  wore a spark nobody recognised. One that Ducky cannot drive yet carries
+  `soon: true` in `DUCKS`, which draws the tag over its head; today that is
+  Cursor. Take the tag off when the adapter exists, not before.
 - **Captions say what the code did.** "This one is analysis, so it goes to
   Claude" is `TaskKind::classify` and the default `strengths`; if routing
   changes, the caption changes with it.
