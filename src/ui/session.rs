@@ -369,7 +369,7 @@ impl<'a> App<'a> {
         };
         // A session the user stepped away from reads as "detached" and takes
         // priority over any prewarm status — it is the live one they can return to.
-        let is_detached = self.detached_session.as_ref().is_some_and(&matches_slot);
+        let is_detached = self.detached_session.as_ref().is_some_and(matches_slot);
         let session_status = if is_detached {
             "detached"
         } else {

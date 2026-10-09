@@ -10,6 +10,7 @@ Claude Code, Codex and Mistral Vibe are the ducklings.<br>
 Ducky is who they follow: one terminal, one conversation, and the subscriptions you already pay for.
 
 [![CI](https://github.com/fdejean/ducky/actions/workflows/ci.yml/badge.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
+[![Line coverage](https://raw.githubusercontent.com/fdejean/ducky/coverage/coverage.svg)](https://github.com/fdejean/ducky/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-fab283)](LICENSE)
 ![Built with Rust](https://img.shields.io/badge/built_with-Rust-fab283)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-808080)
@@ -76,6 +77,14 @@ Type a prompt and press Enter. `/` or `Ctrl+P` browses commands, `F1` lists ever
 setting.
 
 If Ducky saves you one context paste, a ⭐ helps the next person find it.
+
+## Tests and coverage
+
+CI uses Rust 1.99.0 to check formatting and Clippy, runs the offline tests, and verifies the packaged
+crate. It also measures line coverage with `cargo-llvm-cov`; live provider tests
+remain ignored because they require authentication and spend quota. The coverage
+badge updates after a successful CI run on `master`. Download that run's
+`coverage-report` artifact to browse the HTML report.
 
 ## About the demo
 
