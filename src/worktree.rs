@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -78,8 +79,11 @@ pub async fn prepare_session(cwd: &Path, id: &str) -> Result<Option<SessionWorkt
             .context("git metadata path is not UTF-8")?
             .trim(),
     );
-    let root = common.join("ducky-worktrees").join(id);
-    let branch = format!("ducky/session-{id}");
+    // The ledger owns the full ID; Git only needs a short, stable local name.
+    // Hash the entire ID so sessions sharing a prefix still get distinct names.
+    let slug = session_slug(id);
+    let root = common.join("ducky-worktrees").join(&slug);
+    let branch = format!("ducky/{slug}");
     let output = git()
         .args(["worktree", "add", "-b", &branch])
         .arg(&root)
@@ -116,6 +120,14 @@ pub async fn prepare_session(cwd: &Path, id: &str) -> Result<Option<SessionWorkt
         path,
         branch,
     }))
+}
+
+fn session_slug(id: &str) -> String {
+    let digest = Sha256::digest(id.as_bytes());
+    digest[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl WorktreeManager {
@@ -298,7 +310,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(worktree.original_directory, project);
-        assert!(worktree.path.ends_with("session-one/nested/project"));
+        assert!(
+            worktree
+                .path
+                .ends_with(format!("{}/nested/project", session_slug("session-one")))
+        );
         assert_eq!(
             std::fs::read_to_string(worktree.path.join("answer.txt")).unwrap(),
             "committed"
@@ -321,7 +337,33 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(next.path.ends_with("session-two/nested/project"));
+        assert!(
+            next.path
+                .ends_with(format!("{}/nested/project", session_slug("session-two")))
+        );
+    }
+
+    #[tokio::test]
+    async fn session_names_are_short_and_distinguish_ids_with_the_same_prefix() {
+        let temp = repository().await;
+        std::fs::write(temp.path().join("file"), "committed").unwrap();
+        command(temp.path(), &["add", "."]).await;
+        command(temp.path(), &["commit", "-qm", "initial"]).await;
+        let id = "4905b8ac-3d1b-45ff-ba82-ff9af16365e7";
+        let first = prepare_session(temp.path(), id).await.unwrap().unwrap();
+        let second = prepare_session(temp.path(), "4905b8ac-3d1b-45ff-ba82-ff9af16365e8")
+            .await
+            .unwrap()
+            .unwrap();
+        let name = first.path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), 12);
+        assert_eq!(first.branch, format!("ducky/{name}"));
+        assert_ne!(first.path, second.path);
+        assert!(prepare_session(temp.path(), id).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(first.path.join("file")).unwrap(),
+            "committed"
+        );
     }
 
     #[tokio::test]

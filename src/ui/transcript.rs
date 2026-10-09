@@ -504,6 +504,24 @@ pub(super) fn draw_agent(
         Style::default().fg(theme().text_subtle),
     ));
 }
+/// Wrap before adding the card's gutter, so every visual row owns its border.
+fn status_rows(text: &str, width: u16) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut columns = 0;
+    for character in text.chars() {
+        let character_width = Span::raw(character.to_string()).width();
+        if columns + character_width > usize::from(width) && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            columns = 0;
+        }
+        row.push(character);
+        columns += character_width;
+    }
+    rows.push(row);
+    rows
+}
+
 impl<'a> App<'a> {
     /// The transcript follows the bottom of the conversation, so it shows the
     /// latest lines whatever height it is given.
@@ -516,26 +534,46 @@ impl<'a> App<'a> {
         // the draw is ever told. See `Measured`.
         let blocks = self.transcript_blocks();
         let mut anchors = Vec::with_capacity(blocks.len() + 1);
-        let mut row = 0;
+        let mut line_anchors = Vec::new();
+        let mut row: u16 = 0;
         let mut transcript = Text::default();
-        for block in blocks {
+        for (index, block) in blocks.into_iter().enumerate() {
             anchors.push(row);
-            row += wrapped_height(
-                &Paragraph::new(block.clone()).wrap(Wrap { trim: false }),
-                area.width,
-            );
-            transcript.lines.extend(block.lines);
+            let status = matches!(self.entries.get(index), Some(Entry::Status(_)));
+            for line in block.lines {
+                // One anchor per original line, independent of terminal width.
+                // Card continuation rows belong to that same logical line.
+                line_anchors.push(row);
+                let rows = if status {
+                    let content = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>();
+                    content.strip_prefix("│ ").map(|body| {
+                        status_rows(body, area.width.saturating_sub(2).max(1))
+                            .into_iter()
+                            .map(|body| {
+                                Line::styled(
+                                    format!("│ {body}"),
+                                    Style::default().fg(theme().text_subtle),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    None
+                };
+                for line in rows.unwrap_or_else(|| vec![line]) {
+                    row = row.saturating_add(wrapped_height(
+                        &Paragraph::new(line.clone()).wrap(Wrap { trim: false }),
+                        area.width,
+                    ));
+                    transcript.push_line(line);
+                }
+            }
         }
         anchors.push(row);
-        let mut line_anchors = Vec::with_capacity(transcript.lines.len());
-        let mut line_row: u16 = 0;
-        for line in &transcript.lines {
-            line_anchors.push(line_row);
-            line_row = line_row.saturating_add(wrapped_height(
-                &Paragraph::new(line.clone()).wrap(Wrap { trim: false }),
-                area.width,
-            ));
-        }
         *self.measured.borrow_mut() = Measured {
             height: area.height,
             anchors,
@@ -685,7 +723,7 @@ impl<'a> App<'a> {
                     transcript.push_line(Line::styled(
                         format!("│ {line}"),
                         Style::default().fg(theme().text_subtle),
-                    ))
+                    ));
                 }
                 transcript.push_line(Line::styled(
                     "└────────",
@@ -1417,9 +1455,57 @@ mod tests {
     }
 
     #[test]
+    fn every_wrapped_status_row_keeps_its_border_and_exports_the_original_text() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        let path = format!("/home/developer/{}/project", "資料folder/".repeat(12));
+        app.entries = vec![Entry::Status(format!("Session worktree\nWorktree: {path}"))];
+        let export = |app: &App| {
+            app.transcript()
+                .lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let exported = export(&app);
+        for width in [24, 80, 120] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 80)).unwrap();
+            terminal
+                .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, width, 80)))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (0..80)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .filter(|row| !row.trim().is_empty())
+                .collect::<Vec<_>>();
+            assert!(rows.len() > 3);
+            for row in &rows[1..rows.len() - 1] {
+                assert!(
+                    row.trim_start().starts_with("│ "),
+                    "missing gutter at {width} columns: {row}"
+                );
+            }
+            assert_eq!(export(&app), exported);
+            assert!(exported.contains(&path));
+        }
+    }
+
+    #[test]
     fn resizing_and_appending_output_preserve_the_visible_message() {
         let (_temp, orchestrator) = fixture();
         let (mut app, mut terminal) = drawn_app!(orchestrator, 30, 80, 10);
+        app.entries[2] = Entry::Status(format!("Worktree\n/home/{}", "long-directory/".repeat(20)));
         app.entries[10] =
             Entry::sent("ANCHOR-MESSAGE this text wraps when resized to a narrow terminal");
         terminal

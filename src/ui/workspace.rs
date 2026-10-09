@@ -24,10 +24,9 @@ impl App<'_> {
                 self.status_card(
                     "Session worktree",
                     format!(
-                        "Working in {}\nBranch: {}\nStarts from committed HEAD; existing uncommitted edits stay in your original checkout at {}",
-                        tree.path.display(),
+                        "Branch: {}\nWorktree: {}\nBased on committed HEAD. Uncommitted edits stay in your original checkout.",
                         tree.branch,
-                        tree.original_directory.display()
+                        tree.path.strip_prefix(&tree.original_directory).unwrap_or(&tree.path).display()
                     ),
                 );
                 self.conversation.worktree = Some(tree);
