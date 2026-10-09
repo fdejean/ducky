@@ -273,6 +273,11 @@ impl<'a> App<'a> {
                     theme().text_muted,
                 ));
                 text.push_line(row(
+                    "Order",
+                    provider_list(&policy.order, "unset"),
+                    theme().text_muted,
+                ));
+                text.push_line(row(
                     "Avoid",
                     provider_list(&policy.avoid, "none"),
                     theme().text_muted,
@@ -293,6 +298,11 @@ impl<'a> App<'a> {
                 text.push_line(row(
                     "Network tools",
                     policy.allow_network_tools.to_string(),
+                    theme().text_muted,
+                ));
+                text.push_line(row(
+                    "Worktree base",
+                    config.interface.worktree_base.label().to_owned(),
                     theme().text_muted,
                 ));
             }

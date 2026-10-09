@@ -36,6 +36,44 @@ pub struct WorktreeManager {
     base: String,
 }
 
+/// Where a new session worktree starts.
+///
+/// [`DefaultBranch`](Self::DefaultBranch) is the repository's default branch.
+/// [`CurrentBranch`](Self::CurrentBranch) is the branch checked out where Ducky
+/// was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeBase {
+    #[default]
+    #[serde(rename = "default", alias = "default-branch")]
+    DefaultBranch,
+    #[serde(rename = "current", alias = "current-branch")]
+    CurrentBranch,
+}
+
+impl WorktreeBase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultBranch => "default",
+            Self::CurrentBranch => "current",
+        }
+    }
+
+    /// The words the config panel uses.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DefaultBranch => "default branch",
+            Self::CurrentBranch => "current branch",
+        }
+    }
+}
+
+impl std::fmt::Display for WorktreeBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A session's durable directory choices, including its repository branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionWorktree {
@@ -43,11 +81,19 @@ pub struct SessionWorktree {
     /// The working directory, preserving a repository-relative subdirectory.
     pub path: PathBuf,
     pub branch: String,
+    /// Where this worktree started, in the words shown when it was created.
+    /// Empty for a session saved before the base was recorded.
+    #[serde(default)]
+    pub base: String,
 }
 
 /// Creates a persistent session worktree without changing the original files.
 /// A missing git executable or non-repository directory has no worktree.
-pub async fn prepare_session(cwd: &Path, id: &str) -> Result<Option<SessionWorktree>> {
+pub async fn prepare_session(
+    cwd: &Path,
+    id: &str,
+    base: WorktreeBase,
+) -> Result<Option<SessionWorktree>> {
     anyhow::ensure!(
         !id.is_empty()
             && id
@@ -84,10 +130,11 @@ pub async fn prepare_session(cwd: &Path, id: &str) -> Result<Option<SessionWorkt
     let slug = session_slug(id);
     let root = common.join("ducky-worktrees").join(&slug);
     let branch = format!("ducky/{slug}");
+    let start = worktree_start(&repo, base).await?;
     let output = git()
         .args(["worktree", "add", "-b", &branch])
         .arg(&root)
-        .arg("HEAD")
+        .arg(&start.revision)
         .current_dir(&repo)
         .output()
         .await
@@ -119,7 +166,104 @@ pub async fn prepare_session(cwd: &Path, id: &str) -> Result<Option<SessionWorkt
         original_directory,
         path,
         branch,
+        base: start.described,
     }))
+}
+
+struct WorktreeStart {
+    /// The commit-ish `git worktree add` checks out.
+    revision: String,
+    /// The sentence fragment after "Worktree based on".
+    described: String,
+}
+
+async fn worktree_start(repo: &Path, base: WorktreeBase) -> Result<WorktreeStart> {
+    match base {
+        WorktreeBase::CurrentBranch => {
+            let name = branch_name(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+            let described = if name == "HEAD" {
+                let short = branch_name(repo, &["rev-parse", "--short", "HEAD"]).await?;
+                format!("the commit Ducky was started on ({short})")
+            } else {
+                format!("the branch Ducky was started on ({name})")
+            };
+            Ok(WorktreeStart {
+                revision: "HEAD".into(),
+                described,
+            })
+        }
+        WorktreeBase::DefaultBranch => default_branch(repo).await,
+    }
+}
+
+async fn default_branch(repo: &Path) -> Result<WorktreeStart> {
+    if let Some(remote) = git_text(
+        repo,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .await?
+    {
+        let branch = remote
+            .strip_prefix("origin/")
+            .unwrap_or(remote.as_str())
+            .to_owned();
+        return Ok(WorktreeStart {
+            revision: remote,
+            described: format!("the default branch ({branch})"),
+        });
+    }
+    let configured = git_text(repo, &["config", "--get", "init.defaultBranch"]).await?;
+    let mut candidates = Vec::new();
+    if let Some(name) = configured {
+        candidates.push(name);
+    }
+    for name in ["main", "master"] {
+        if !candidates.iter().any(|candidate| candidate == name) {
+            candidates.push(name.to_owned());
+        }
+    }
+    for name in candidates {
+        let reference = format!("refs/heads/{name}");
+        if git_text(repo, &["rev-parse", "--verify", "--quiet", &reference])
+            .await?
+            .is_some()
+        {
+            return Ok(WorktreeStart {
+                revision: name.clone(),
+                described: format!("the default branch ({name})"),
+            });
+        }
+    }
+    bail!(
+        "No default branch was found. Set interface.worktree_base to \"current\" to start from the branch Ducky was started on."
+    )
+}
+
+async fn branch_name(repo: &Path, args: &[&str]) -> Result<String> {
+    git_text(repo, args)
+        .await?
+        .context("git did not name the branch")
+}
+
+/// The trimmed stdout of a successful git command, or `None` when git ran and
+/// refused. A missing git binary is still an error.
+async fn git_text(repo: &Path, args: &[&str]) -> Result<Option<String>> {
+    let output = git()
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .await
+        .context("running git")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8(output.stdout).context("git output is not UTF-8")?;
+    Ok(Some(text.trim().to_owned()))
 }
 
 fn session_slug(id: &str) -> String {
@@ -273,6 +417,10 @@ async fn checked_output(command: &mut Command, operation: &str) -> Result<std::p
 mod tests {
     use super::*;
 
+    async fn session(cwd: &Path, id: &str) -> Result<Option<SessionWorktree>> {
+        prepare_session(cwd, id, WorktreeBase::DefaultBranch).await
+    }
+
     async fn command(cwd: &Path, args: &[&str]) {
         let output = git().args(args).current_dir(cwd).output().await.unwrap();
         assert!(
@@ -305,10 +453,7 @@ mod tests {
         command(temp.path(), &["add", "."]).await;
         command(temp.path(), &["commit", "-qm", "initial"]).await;
         std::fs::write(project.join("answer.txt"), "original draft").unwrap();
-        let worktree = prepare_session(&project, "session-one")
-            .await
-            .unwrap()
-            .unwrap();
+        let worktree = session(&project, "session-one").await.unwrap().unwrap();
         assert_eq!(worktree.original_directory, project);
         assert!(
             worktree
@@ -325,7 +470,7 @@ mod tests {
             "original draft"
         );
         assert!(
-            prepare_session(&project, "session-one").await.is_err(),
+            session(&project, "session-one").await.is_err(),
             "existing work must not be overwritten"
         );
         assert_eq!(
@@ -333,7 +478,7 @@ mod tests {
             "isolated work"
         );
         // Starting another session from a worktree uses the common git store.
-        let next = prepare_session(&worktree.path, "session-two")
+        let next = session(&worktree.path, "session-two")
             .await
             .unwrap()
             .unwrap();
@@ -350,8 +495,8 @@ mod tests {
         command(temp.path(), &["add", "."]).await;
         command(temp.path(), &["commit", "-qm", "initial"]).await;
         let id = "4905b8ac-3d1b-45ff-ba82-ff9af16365e7";
-        let first = prepare_session(temp.path(), id).await.unwrap().unwrap();
-        let second = prepare_session(temp.path(), "4905b8ac-3d1b-45ff-ba82-ff9af16365e8")
+        let first = session(temp.path(), id).await.unwrap().unwrap();
+        let second = session(temp.path(), "4905b8ac-3d1b-45ff-ba82-ff9af16365e8")
             .await
             .unwrap()
             .unwrap();
@@ -359,7 +504,7 @@ mod tests {
         assert_eq!(name.len(), 12);
         assert_eq!(first.branch, format!("ducky/{name}"));
         assert_ne!(first.path, second.path);
-        assert!(prepare_session(temp.path(), id).await.is_err());
+        assert!(session(temp.path(), id).await.is_err());
         assert_eq!(
             std::fs::read_to_string(first.path.join("file")).unwrap(),
             "committed"
@@ -369,15 +514,10 @@ mod tests {
     #[tokio::test]
     async fn non_git_is_explicitly_absent_and_an_unborn_repository_reports_failure() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(
-            prepare_session(temp.path(), "plain")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(prepare_session(temp.path(), "../escape").await.is_err());
+        assert!(session(temp.path(), "plain").await.unwrap().is_none());
+        assert!(session(temp.path(), "../escape").await.is_err());
         let repo = repository().await;
-        assert!(prepare_session(repo.path(), "unborn").await.is_err());
+        assert!(session(repo.path(), "unborn").await.is_err());
     }
 
     #[cfg(unix)]
@@ -391,10 +531,58 @@ mod tests {
         command(temp.path(), &["commit", "-qm", "initial"]).await;
         std::fs::remove_file(&project).unwrap();
         std::fs::create_dir(&project).unwrap();
-        let error = prepare_session(&project, "symlink-project")
-            .await
-            .unwrap_err();
+        let error = session(&project, "symlink-project").await.unwrap_err();
         assert!(error.to_string().contains("not a regular directory"));
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_worktree_starts_from_the_default_branch_unless_asked_for_the_current_one() {
+        let temp = repository().await;
+        std::fs::write(temp.path().join("file"), "on-default\n").unwrap();
+        command(temp.path(), &["add", "."]).await;
+        command(temp.path(), &["commit", "-qm", "initial"]).await;
+        let default_name = git_text(temp.path(), &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap()
+            .unwrap();
+        command(temp.path(), &["checkout", "-q", "-b", "feature"]).await;
+        std::fs::write(temp.path().join("file"), "on-feature\n").unwrap();
+        command(temp.path(), &["add", "."]).await;
+        command(temp.path(), &["commit", "-qm", "feature"]).await;
+        std::fs::write(temp.path().join("file"), "dirty\n").unwrap();
+
+        let from_default =
+            prepare_session(temp.path(), "from-default", WorktreeBase::DefaultBranch)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(from_default.path.join("file")).unwrap(),
+            "on-default\n"
+        );
+        assert_eq!(
+            from_default.base,
+            format!("the default branch ({default_name})")
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("file")).unwrap(),
+            "dirty\n",
+            "the checkout Ducky was started in keeps its uncommitted edit"
+        );
+
+        let from_current =
+            prepare_session(temp.path(), "from-current", WorktreeBase::CurrentBranch)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(from_current.path.join("file")).unwrap(),
+            "on-feature\n"
+        );
+        assert_eq!(
+            from_current.base,
+            "the branch Ducky was started on (feature)"
+        );
     }
 }

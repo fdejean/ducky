@@ -159,6 +159,7 @@ async fn workspace_resume_modal_rejects_both_image_and_terminal_text_paste() {
         original_directory: original,
         path: isolated,
         branch: "ducky/imagefixture".into(),
+        base: String::new(),
     });
     fixture.store().save_conversation(&saved).unwrap();
     let mut app = fixture.harness_sized(100, 40);

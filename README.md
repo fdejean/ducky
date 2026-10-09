@@ -163,7 +163,8 @@ Ctrl+D              Exit
 /tier balanced      Quality/speed default
 /tier fast          Lowest latency/quota pressure
 /routing            Show the provider-selection policy and the quota behind it
-/routing <strategy> capability | quota-aware | preserve-quota | closest-reset
+/routing <strategy> smart | order | capability | quota-aware | preserve-quota
+/routing order <p>  Try these providers in this order
 /routing limit <n>  Skip a provider once it has used n% of its quota
 /routing prefer|avoid <providers>
 /routing reset      Restore the configured policy
@@ -232,7 +233,7 @@ Interactive provider cancellation stops the request's Unix process group, includ
 
 The picker opens over the transcript and lists chats across all directories, newest first. Type to filter by title, provider, directory, or ID; `Ctrl-A` toggles between the current directory and every directory; `↑/↓` selects; `Enter` restores; `Esc` closes. `/resume <provider>` lists one provider's chats.
 
-New sessions create a persistent Git worktree from committed HEAD by default; your existing uncommitted changes stay in the original checkout. Use `ducky --no-worktree` to work in the original directory. Resuming a session offers its saved worktree or the original checkout. On exit, Ducky prints `ducky --resume <session-id>` so you can return to it. If Git or a commit is unavailable, Ducky explains why it is using the original directory.
+New sessions create a persistent Git worktree from the repository's default branch. Uncommitted edits stay in the original checkout. Set `interface.worktree_base = "current"` to start from the branch Ducky was started on instead. Use `ducky --no-worktree` to work in the original directory. Resuming a session offers its saved worktree or the original checkout. On exit, Ducky prints `ducky --resume <session-id>` so you can return to it. If Git or a branch is unavailable, Ducky explains why it is using the original directory.
 
 Restoring replaces the transcript with the stored conversation and pins the next prompt to that chat, which the provider then continues with its own context — Ducky does not replay the transcript as text. The restored chat also joins the session strip, so `Enter` on it opens the same conversation in the provider's interactive CLI.
 
@@ -280,11 +281,12 @@ automatic: a `/provider` or `/model` lock always wins.
 
 ```toml
 [routing.provider_policy]
-strategy = "quota-aware"        # capability | quota-aware | preserve-quota | closest-reset
+strategy = "smart"              # smart | order | capability | quota-aware | preserve-quota
 max_quota_used_percent = 95.0   # skip a provider at or above this usage
 allow_over_limit_fallback = true # when all are over it, use the least-used one
 unknown_quota = "cautious"      # cautious | optimistic | avoid
 prefer = ["codex", "claude"]    # favour these, most preferred first
+order = ["claude", "codex"]     # the sequence `strategy = "order"` follows
 avoid = []                      # never route here automatically
 require_tier_model = true       # skip a provider with no model for the tier
 
@@ -292,14 +294,15 @@ require_tier_model = true       # skip a provider with no model for the tier
 frontier = ["claude", "codex"]  # only these may serve the Frontier tier
 ```
 
-`capability` picks the best task match and uses quota only to exclude a provider
-over the limit — it focuses on one provider and only switches when that one is
-full. `quota-aware` weighs task fit and remaining quota together.
-`preserve-quota` always spends from the provider with the most headroom, using
-task fit only to break ties. `closest-reset` instead focuses on whichever
-provider's quota window resets soonest, burning down the window that is about to
-refill anyway; it falls back to `unknown_quota` handling for a provider that
-reports no reset time. (`always-least`, `focus-one`, and `closest` are accepted
+`smart` is the default. It spends the quota window that resets soonest, so a
+subscription about to refill is used before one with hours left, and task fit
+only breaks a tie. A provider that reports no reset time is ranked by
+`unknown_quota`. `order` ignores that and tries the providers in `order`, first
+to last; anyone left off the list is tried only after it. `capability` picks
+the best task match and uses quota only to exclude a provider over the limit.
+`quota-aware` weighs task fit and remaining quota together. `preserve-quota`
+always spends from the provider with the most headroom. (`closest-reset` is the
+older name for `smart`. `always-least`, `focus-one`, and `closest` are accepted
 as aliases.)
 
 Only provider-reported account windows steer routing, taken from the same

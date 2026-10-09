@@ -506,6 +506,33 @@ pub(super) fn draw_agent(
         Style::default().fg(theme().text_subtle),
     ));
 }
+/// Stretch a status card's top or bottom rule to the transcript width.
+///
+/// The rule is stored short — `┌─ Title ─` and `└────────` — because the card
+/// is built before anyone knows the terminal. Drawn that way, the footer is a
+/// stub under a longer title and the card never closes. Fitting it here keeps
+/// the stored text stable and gives the screen one rule of the width it has.
+fn fit_status_rule(line: &str, width: u16) -> String {
+    let width = usize::from(width.max(1));
+    let Some(title) = line.strip_prefix("┌─ ") else {
+        return format!("└{}", "─".repeat(width.saturating_sub(1)));
+    };
+    let title = title.trim_end_matches(['─', ' ']);
+    let prefix = if title.is_empty() {
+        "┌".to_owned()
+    } else {
+        format!("┌─ {title} ")
+    };
+    let prefix_width = prefix.chars().count();
+    if prefix_width >= width {
+        let keep = width.saturating_sub(1);
+        let mut clipped: String = prefix.chars().take(keep).collect();
+        clipped.push('…');
+        return clipped;
+    }
+    format!("{prefix}{}", "─".repeat(width - prefix_width))
+}
+
 /// Wrap before adding the card's gutter, so every visual row owns its border.
 fn status_rows(text: &str, width: u16) -> Vec<String> {
     let mut rows = Vec::new();
@@ -552,17 +579,29 @@ impl<'a> App<'a> {
                         .iter()
                         .map(|span| span.content.as_ref())
                         .collect::<String>();
-                    content.strip_prefix("│ ").map(|body| {
-                        status_rows(body, area.width.saturating_sub(2).max(1))
-                            .into_iter()
-                            .map(|body| {
-                                Line::styled(
-                                    format!("│ {body}"),
-                                    Style::default().fg(theme().text_subtle),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
+                    if content.starts_with('┌') || content.starts_with('└') {
+                        let style = line
+                            .spans
+                            .first()
+                            .map(|span| line.style.patch(span.style))
+                            .unwrap_or(line.style);
+                        Some(vec![Line::styled(
+                            fit_status_rule(&content, area.width),
+                            style,
+                        )])
+                    } else {
+                        content.strip_prefix("│ ").map(|body| {
+                            status_rows(body, area.width.saturating_sub(2).max(1))
+                                .into_iter()
+                                .map(|body| {
+                                    Line::styled(
+                                        format!("│ {body}"),
+                                        Style::default().fg(theme().text_subtle),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    }
                 } else {
                     None
                 };
@@ -1456,6 +1495,44 @@ mod tests {
             .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, 30, 20)))
             .unwrap();
         assert_eq!(app.half_page(), 10, "half of the rows the transcript had");
+    }
+
+    #[test]
+    fn a_status_card_rule_spans_the_row_it_is_drawn_on() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        app.entries = vec![Entry::Status("Routing policy\nStrategy  smart".into())];
+        for width in [40_u16, 80] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 12)).unwrap();
+            terminal
+                .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, width, 12)))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (0..12)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>();
+            let inner = usize::from(width.saturating_sub(2));
+            assert!(
+                rows[0].starts_with("┌─ Routing policy ") && rows[0].ends_with('─'),
+                "the title stays on the rule: {}",
+                rows[0]
+            );
+            assert_eq!(rows[0].chars().count(), inner, "the top rule fills the row");
+            assert!(
+                rows.last().unwrap().starts_with('└')
+                    && rows.last().unwrap().chars().count() == inner,
+                "the card closes across the same row: {:?}",
+                rows.last()
+            );
+        }
     }
 
     #[test]

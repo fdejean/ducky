@@ -9,6 +9,7 @@ use crate::{
     provider::ProviderId,
     routing::{TaskKind, policy::ProviderPolicy},
     ui::theme::Appearance,
+    worktree::WorktreeBase,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,11 @@ pub struct InterfaceConfig {
     /// those repaints.
     #[serde(default = "default_true")]
     pub animations: bool,
+    /// Where a new session worktree starts. `default` is the repository's
+    /// default branch. `current` is the branch checked out where Ducky was
+    /// started.
+    #[serde(default)]
+    pub worktree_base: WorktreeBase,
 }
 
 impl Default for InterfaceConfig {
@@ -51,6 +57,7 @@ impl Default for InterfaceConfig {
             appearance: Appearance::default(),
             notify: true,
             animations: true,
+            worktree_base: WorktreeBase::default(),
         }
     }
 }
@@ -435,6 +442,11 @@ mod tests {
         let existing: Config = toml::from_str("[interface]\nappearance = \"light\"\n").unwrap();
         assert!(existing.interface.animations, "animations were always on");
         assert!(existing.interface.notify);
+        assert_eq!(
+            existing.interface.worktree_base,
+            WorktreeBase::DefaultBranch,
+            "a config written before the setting starts worktrees from the default branch"
+        );
 
         let off: Config = toml::from_str("[interface]\nanimations = false\n").unwrap();
         assert!(!off.interface.animations);

@@ -18,16 +18,26 @@ impl App<'_> {
             self.check_workspace_trust();
             return;
         }
-        match crate::worktree::prepare_session(&self.cwd, &self.conversation.id).await {
+        match crate::worktree::prepare_session(
+            &self.cwd,
+            &self.conversation.id,
+            self.orchestrator.config().interface.worktree_base,
+        )
+        .await
+        {
             Ok(Some(tree)) => {
                 self.cwd = tree.path.clone();
                 self.conversation.cwd = self.cwd.clone();
                 self.status_card(
                     "Session worktree",
                     format!(
-                        "Branch: {}\nWorktree: {}\nBased on committed HEAD. Uncommitted edits stay in your original checkout.",
+                        "Branch: {}\nWorktree: {}\nWorktree based on {}. Uncommitted edits stay in your original checkout.",
                         tree.branch,
-                        tree.path.strip_prefix(&tree.original_directory).unwrap_or(&tree.path).display()
+                        tree.path
+                            .strip_prefix(&tree.original_directory)
+                            .unwrap_or(&tree.path)
+                            .display(),
+                        tree.base
                     ),
                 );
                 self.conversation.worktree = Some(tree);

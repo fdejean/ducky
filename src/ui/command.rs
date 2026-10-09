@@ -189,6 +189,104 @@ pub(super) fn parse_providers(values: &[&str]) -> Result<Vec<ProviderId>, String
         .collect()
 }
 
+/// What `/routing` offers while it is being typed.
+///
+/// The first word is the strategy or a setting (`limit`, `prefer`, `order`).
+/// `order`, `prefer`, and `avoid` then offer the providers not already named,
+/// so the sequence can be built one name at a time.
+fn routing_suggestions(prefix: &str) -> Vec<Suggestion> {
+    let tokens: Vec<&str> = prefix.split_whitespace().collect();
+    let head = tokens.first().copied().unwrap_or("");
+    if matches!(head, "order" | "prefer" | "avoid") {
+        let starting_new = tokens.len() == 1 || prefix.ends_with(' ');
+        let (named, partial): (&[&str], &str) = if starting_new {
+            (&tokens[1..], "")
+        } else {
+            let last = tokens.len() - 1;
+            (&tokens[1..last], tokens[last])
+        };
+        let chosen: Vec<ProviderId> = named
+            .iter()
+            .filter_map(|value| value.parse().ok())
+            .collect();
+        let listed = if named.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", named.join(" "))
+        };
+        return ProviderId::ALL
+            .into_iter()
+            .filter(|provider| !chosen.contains(provider) && provider.as_str().starts_with(partial))
+            .map(|provider| Suggestion {
+                value: format!("/routing {head} {listed}{provider}"),
+                description: match head {
+                    "order" => "Provider order, first tried first".into(),
+                    "avoid" => "Never route here automatically".into(),
+                    _ => "Favour this provider".into(),
+                },
+            })
+            .collect();
+    }
+    if head == "limit" {
+        let partial = tokens.get(1).copied().unwrap_or("");
+        return ["50", "80", "95", "none"]
+            .into_iter()
+            .filter(|value| {
+                prefix.ends_with(' ') || tokens.len() == 1 || value.starts_with(partial)
+            })
+            .map(|value| Suggestion {
+                value: format!("/routing limit {value}"),
+                description: "Skip a provider at or above this usage".into(),
+            })
+            .collect();
+    }
+    if head == "unknown" {
+        let partial = tokens.get(1).copied().unwrap_or("");
+        return ["cautious", "optimistic", "avoid"]
+            .into_iter()
+            .filter(|value| {
+                prefix.ends_with(' ') || tokens.len() == 1 || value.starts_with(partial)
+            })
+            .map(|value| Suggestion {
+                value: format!("/routing unknown {value}"),
+                description: "How to treat a provider that reports no quota".into(),
+            })
+            .collect();
+    }
+    RoutingStrategy::ALL
+        .into_iter()
+        .map(|strategy| (strategy.to_string(), strategy.description()))
+        .chain([
+            ("limit".into(), "Skip a provider past a usage percentage"),
+            ("prefer".into(), "Favour providers, most preferred first"),
+            (
+                "avoid".into(),
+                "Never route to these providers automatically",
+            ),
+            (
+                "unknown".into(),
+                "How to treat a provider that reports no quota",
+            ),
+            ("reset".into(), "Restore the configured policy"),
+        ])
+        .filter(|(name, _)| name.starts_with(head))
+        .map(|(name, description)| Suggestion {
+            value: format!("/routing {name}"),
+            description: description.into(),
+        })
+        .collect()
+}
+
+fn unique_providers(providers: Vec<ProviderId>) -> Vec<ProviderId> {
+    let mut unique = Vec::new();
+    for provider in providers {
+        if !unique.contains(&provider) {
+            unique.push(provider);
+        }
+    }
+    unique
+}
+
 pub(super) fn provider_list(providers: &[ProviderId], empty: &str) -> String {
     if providers.is_empty() {
         return empty.to_owned();
@@ -549,6 +647,21 @@ impl<'a> App<'a> {
                     return;
                 }
             },
+            ["order", rest @ ..] => match parse_providers(rest) {
+                Ok(order) if !order.is_empty() => ProviderPolicy {
+                    strategy: RoutingStrategy::Order,
+                    order: unique_providers(order),
+                    ..policy
+                },
+                Ok(_) => {
+                    self.status = "usage: /routing order <providers>".into();
+                    return;
+                }
+                Err(error) => {
+                    self.status = error;
+                    return;
+                }
+            },
             ["avoid", rest @ ..] => match parse_providers(rest) {
                 Ok(avoid) => ProviderPolicy { avoid, ..policy },
                 Err(error) => {
@@ -575,7 +688,7 @@ impl<'a> App<'a> {
             },
             _ => {
                 self.status =
-                    "usage: /routing [capability|quota-aware|preserve-quota|closest-reset|limit <pct>|prefer <providers>|avoid <providers>|unknown <assumption>|reset]"
+                    "usage: /routing [smart|order <providers>|capability|quota-aware|preserve-quota|limit <pct>|prefer <providers>|avoid <providers>|unknown <assumption>|reset]"
                         .into();
                 return;
             }
@@ -600,6 +713,7 @@ impl<'a> App<'a> {
                 "Prefer           {}",
                 provider_list(&policy.prefer, "no preference")
             ),
+            format!("Order            {}", provider_list(&policy.order, "unset")),
             format!("Avoid            {}", provider_list(&policy.avoid, "none")),
         ];
         if !policy.tier_providers.is_empty() {
@@ -982,7 +1096,7 @@ impl<'a> App<'a> {
         let mut parts = input.splitn(2, ' ');
         let command = parts.next().unwrap_or("");
         let arg = parts.next();
-        if arg.is_none() && command != "/model" {
+        if arg.is_none() && !matches!(command, "/model" | "/routing") {
             // Fuzzy rather than by prefix, so `/tsm` finds `/timestamps` and a
             // half-remembered name still lands. The same matcher the `@`-mentions
             // use (see [`mention::score`]).
@@ -1078,6 +1192,7 @@ impl<'a> App<'a> {
                 description: description.into(),
             })
             .collect(),
+            "/routing" => routing_suggestions(prefix),
             "/review" => ReviewMode::ALL
                 .into_iter()
                 .map(ReviewMode::as_str)
@@ -1135,18 +1250,29 @@ impl<'a> App<'a> {
         // middle of a sentence must not push a second space into it.
         let wants = match completions.kind {
             Completing::Files => true,
-            Completing::Commands => matches!(
-                item.value.as_str(),
-                "/use"
-                    | "/model"
-                    | "/tier"
-                    | "/agents"
-                    | "/usage"
-                    | "/session"
-                    | "/details"
-                    | "/theme"
-                    | "/retry"
-            ),
+            Completing::Commands => {
+                let value = item.value.as_str();
+                matches!(
+                    value,
+                    "/use"
+                        | "/model"
+                        | "/tier"
+                        | "/agents"
+                        | "/usage"
+                        | "/session"
+                        | "/details"
+                        | "/theme"
+                        | "/retry"
+                        | "/routing"
+                        | "/routing order"
+                        | "/routing prefer"
+                        | "/routing avoid"
+                        | "/routing limit"
+                        | "/routing unknown"
+                ) || value.starts_with("/routing order ")
+                    || value.starts_with("/routing prefer ")
+                    || value.starts_with("/routing avoid ")
+            }
         };
         let spaced = self.input.chars().nth(to).is_some_and(char::is_whitespace);
         let value = if wants && !spaced {

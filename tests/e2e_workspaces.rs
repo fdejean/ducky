@@ -24,6 +24,7 @@ fn saved_workspace(fixture: &Fixture, available: bool) -> Conversation {
         original_directory: original,
         path: isolated,
         branch: "ducky/session-fixture".into(),
+        base: String::new(),
     });
     fixture.store().save_conversation(&conversation).unwrap();
     assert_eq!(

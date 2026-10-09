@@ -128,6 +128,11 @@ Command: `/model` · `provider/catalog.rs`
 whether to fall back over the limit rather than fail, preferred providers, and how to
 treat a provider whose quota is unknown (`optimistic` / `cautious` / `avoid`).
 
+The default strategy is `smart`: spend the quota window that resets soonest.
+`/routing order claude codex mistral` switches to a sequence you choose. Anyone
+left off that list is tried only after it. `closest-reset` is the older name
+for `smart`.
+
 Command: `/routing` · `routing/policy.rs` (`ProviderPolicy`, `UnknownQuota`)
 
 ### 2.5 Try the same thing on somebody else
@@ -225,10 +230,12 @@ order and the search should not take it away.
 `/rename off` puts it back to the first prompt, which is the right title nearly always —
 what you asked first is what a conversation is about.
 
-New sessions get their own Git worktree from committed HEAD; existing edits stay in the
-original checkout. `/resume` asks whether to use the saved worktree or the original
-checkout. Quitting prints `ducky --resume <id>` to return to this conversation later.
-Use `ducky --no-worktree` to keep new sessions in the original checkout.
+New sessions get their own Git worktree from the repository's default branch; existing
+edits stay in the original checkout. `interface.worktree_base = "current"` starts that
+worktree from the branch Ducky was started on instead. `/resume` asks whether to use the
+saved worktree or the original checkout. Quitting prints `ducky --resume <id>` to return
+to this conversation later. Use `ducky --no-worktree` to keep new sessions in the original
+checkout.
 
 Ducky has one conversation at a time, by design. Restoring *is* switching here.
 

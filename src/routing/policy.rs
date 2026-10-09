@@ -38,56 +38,74 @@ const BASE_SCORE: i32 = 10;
 const NATIVE_AFFINITIES: [(ProviderId, &[TaskKind]); 1] =
     [(ProviderId::Codex, &[TaskKind::Implementation])];
 
-/// How the policy trades capability against remaining quota.
+/// How automatic routing chooses a provider.
 ///
-/// Three of these are the headline choices a user reaches for, phrased the way
-/// they think about spreading their subscriptions:
+/// [`Smart`](Self::Smart) is the default: spend the subscription window that
+/// refills soonest, so quota about to reset is not left unused. [`Order`](Self::Order)
+/// ignores that and follows a provider sequence the user wrote down.
+///
+/// The other three are still available:
 ///
 /// - [`Capability`](Self::Capability) — *focus on one, then switch when it is
 ///   full.* Keep leading with the best-matching provider and only move off it
 ///   once it crosses the limit.
 /// - [`PreserveQuota`](Self::PreserveQuota) — *always spend the least-used one.*
 ///   Spread the load so no single subscription drains first.
-/// - [`SpendClosestToReset`](Self::SpendClosestToReset) — *focus on whichever
-///   provider resets soonest.* Burn down the window that is about to refill
-///   anyway, so its remaining quota is not left on the table.
-///
-/// [`QuotaAware`](Self::QuotaAware) is the middle ground between the first two,
-/// weighing task fit and headroom together.
+/// - [`QuotaAware`](Self::QuotaAware) weighs task fit and headroom together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RoutingStrategy {
     /// Pick the best-matching provider. Quota only excludes a provider that is
     /// over the configured limit. "Focus on one, then switch when it is full."
-    #[default]
     Capability,
     /// Weigh task fit and remaining quota together.
     QuotaAware,
     /// Spend from the provider with the most headroom, and use task fit only to
     /// break ties. "Always spend the least-used one."
     PreserveQuota,
-    /// Favour the provider whose quota window resets soonest, using task fit
-    /// only to break ties. "Focus on whichever resets first."
-    SpendClosestToReset,
+    /// Spend the provider whose quota window resets soonest, using task fit
+    /// only to break ties. "Burn the quota that refills first."
+    ///
+    /// `closest-reset` is the name this shipped under; configs that still say
+    /// it keep this behaviour.
+    #[default]
+    #[serde(alias = "closest-reset")]
+    Smart,
+    /// Follow [`ProviderPolicy::order`], first to last. Task fit and reset
+    /// time do not jump the queue. A provider left off the list is tried only
+    /// after every listed provider that can still take the turn.
+    Order,
 }
 
 impl RoutingStrategy {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::Smart,
+        Self::Order,
         Self::Capability,
         Self::QuotaAware,
         Self::PreserveQuota,
-        Self::SpendClosestToReset,
     ];
 
+    /// What `/routing` and the config panel say this strategy does.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Smart => "Spend the quota window that resets soonest",
+            Self::Order => "Follow a provider order you choose",
+            Self::Capability => "Stay with the best task match until its quota is full",
+            Self::QuotaAware => "Weigh task fit and remaining quota together",
+            Self::PreserveQuota => "Spend whichever provider has the most headroom",
+        }
+    }
+
     /// Score awarded to a provider with a completely unused quota window, or —
-    /// for [`SpendClosestToReset`](Self::SpendClosestToReset) — one that resets
-    /// immediately. This is how heavily the quota half of the score outweighs
-    /// task fit.
+    /// for [`Smart`](Self::Smart) — one that resets immediately. This is how
+    /// heavily the quota half of the score outweighs task fit. [`Order`](Self::Order)
+    /// does not use it: the list is the ranking.
     fn default_quota_weight(self) -> i32 {
         match self {
-            Self::Capability => 0,
+            Self::Capability | Self::Order => 0,
             Self::QuotaAware => 30,
-            Self::PreserveQuota | Self::SpendClosestToReset => 120,
+            Self::PreserveQuota | Self::Smart => 120,
         }
     }
 }
@@ -98,7 +116,8 @@ impl std::fmt::Display for RoutingStrategy {
             Self::Capability => "capability",
             Self::QuotaAware => "quota-aware",
             Self::PreserveQuota => "preserve-quota",
-            Self::SpendClosestToReset => "closest-reset",
+            Self::Smart => "smart",
+            Self::Order => "order",
         })
     }
 }
@@ -108,7 +127,7 @@ impl std::str::FromStr for RoutingStrategy {
 
     fn from_str(value: &str) -> anyhow::Result<Self> {
         match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-            // The right-hand aliases are the plain-language names the three
+            // The right-hand aliases are the plain-language names the
             // headline intents are offered under; keep them in sync with the
             // `/routing` help text.
             "capability" | "strength" | "best" | "focus-one" | "focus" | "sticky" | "single" => {
@@ -119,10 +138,12 @@ impl std::str::FromStr for RoutingStrategy {
                 Ok(Self::PreserveQuota)
             }
             // Not `reset`: that word already restores the default policy in
-            // `/routing`, so it must not also name a strategy.
-            "closest-reset" | "closest" | "burn-down" | "burndown" => Ok(Self::SpendClosestToReset),
+            // `/routing`, so it must not also name a strategy. `closest-reset`
+            // is the name Smart shipped under.
+            "smart" | "closest-reset" | "closest" | "burn-down" | "burndown" => Ok(Self::Smart),
+            "order" | "sequence" => Ok(Self::Order),
             other => Err(anyhow::anyhow!(
-                "unknown routing strategy {other:?}; expected capability, quota-aware, preserve-quota, or closest-reset"
+                "unknown routing strategy {other:?}; expected smart, order, capability, quota-aware, or preserve-quota"
             )),
         }
     }
@@ -184,8 +205,12 @@ pub struct ProviderPolicy {
     /// Overrides the weight the strategy gives to remaining quota.
     pub quota_weight: Option<i32>,
     pub unknown_quota: UnknownQuota,
-    /// Providers to favour, most preferred first.
+    /// Providers to favour, most preferred first. A nudge under every strategy
+    /// except [`RoutingStrategy::Order`], whose sequence is [`Self::order`].
     pub prefer: Vec<ProviderId>,
+    /// Providers to try, first to last, when the strategy is
+    /// [`RoutingStrategy::Order`].
+    pub order: Vec<ProviderId>,
     /// Never route to these providers automatically. An explicit
     /// `/provider` or `/model` lock still wins.
     pub avoid: Vec<ProviderId>,
@@ -206,6 +231,7 @@ impl Default for ProviderPolicy {
             quota_weight: None,
             unknown_quota: UnknownQuota::default(),
             prefer: Vec::new(),
+            order: Vec::new(),
             avoid: Vec::new(),
             require_tier_model: true,
             tier_providers: BTreeMap::new(),
@@ -224,23 +250,29 @@ impl ProviderPolicy {
         let limit = self
             .max_quota_used_percent
             .map_or_else(|| "no limit".into(), |limit| format!("limit {limit:.0}%"));
-        let prefer = if self.prefer.is_empty() {
+        let sequence = if self.strategy == RoutingStrategy::Order {
+            format!(" · order {}", provider_names(&self.order, "unset"))
+        } else if self.prefer.is_empty() {
             String::new()
         } else {
-            format!(
-                " · prefer {}",
-                self.prefer
-                    .iter()
-                    .map(ProviderId::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            format!(" · prefer {}", provider_names(&self.prefer, "unset"))
         };
         format!(
-            "{} · {limit} · unknown quota {}{prefer}",
+            "{} · {limit} · unknown quota {}{sequence}",
             self.strategy, self.unknown_quota
         )
     }
+}
+
+fn provider_names(providers: &[ProviderId], empty: &str) -> String {
+    if providers.is_empty() {
+        return empty.to_owned();
+    }
+    providers
+        .iter()
+        .map(ProviderId::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Account-level quota usage per provider, as most recently reported.
@@ -252,8 +284,7 @@ pub struct QuotaSnapshot {
     used_percent: BTreeMap<ProviderId, f64>,
     /// When each provider's quota window next refills, as a Unix timestamp. The
     /// soonest account window is kept, since that is the one whose refill the
-    /// [`SpendClosestToReset`](RoutingStrategy::SpendClosestToReset) strategy
-    /// races to spend.
+    /// [`Smart`](RoutingStrategy::Smart) strategy races to spend.
     resets_at: BTreeMap<ProviderId, i64>,
 }
 
@@ -370,15 +401,21 @@ pub fn rank_at(
 
     if policy.allow_over_limit_fallback
         && !scores.iter().any(ProviderScore::eligible)
-        && let Some(best) = least_used_over_limit(&mut scores)
+        && let Some(best) = over_limit_fallback(policy, &mut scores)
     {
+        let ordered = policy.strategy == RoutingStrategy::Order;
         best.excluded = None;
         best.quota_note = Some(format!(
-            "every provider is over the {}% limit; using the least-used one",
+            "every provider is over the {}% limit; using the {}",
             policy
                 .max_quota_used_percent
                 .map(|limit| format!("{limit:.0}"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            if ordered {
+                "first one in your order"
+            } else {
+                "least-used one"
+            }
         ));
     }
 
@@ -396,6 +433,31 @@ pub fn select(policy: &ProviderPolicy, input: &PolicyInput<'_>) -> Option<Provid
     rank(policy, input)
         .into_iter()
         .find(ProviderScore::eligible)
+}
+
+/// Who to use when every provider is past the quota limit.
+///
+/// Order keeps the sequence the user wrote. Every other strategy spends the
+/// window with the most left, which is the least painful place to go over.
+fn over_limit_fallback<'a>(
+    policy: &ProviderPolicy,
+    scores: &'a mut [ProviderScore],
+) -> Option<&'a mut ProviderScore> {
+    if policy.strategy == RoutingStrategy::Order
+        && let Some(provider) = policy.order.iter().copied().find(|provider| {
+            scores.iter().any(|score| {
+                score.provider == *provider
+                    && score.quota_used_percent.is_some()
+                    && score
+                        .excluded
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("limit"))
+            })
+        })
+    {
+        return scores.iter_mut().find(|score| score.provider == provider);
+    }
+    least_used_over_limit(scores)
 }
 
 fn least_used_over_limit(scores: &mut [ProviderScore]) -> Option<&mut ProviderScore> {
@@ -429,6 +491,13 @@ fn score_provider(
         return score;
     }
 
+    if policy.strategy == RoutingStrategy::Order {
+        let (points, note) = order_score(policy, provider);
+        score.score = points;
+        score.quota_note = note;
+        return score;
+    }
+
     let mut points = BASE_SCORE + capability_points(input, provider);
     if let Some(rank) = policy.prefer.iter().position(|id| *id == provider) {
         let ranks = i32::try_from(policy.prefer.len()).unwrap_or(i32::MAX);
@@ -445,10 +514,27 @@ fn score_provider(
     score
 }
 
+/// Where this provider sits in the user's order. Earlier places score higher,
+/// by enough that task fit cannot jump the queue — task fit is not consulted
+/// at all on this path. A provider the list does not name scores nothing and
+/// is tried only after the list.
+fn order_score(policy: &ProviderPolicy, provider: ProviderId) -> (i32, Option<String>) {
+    match policy.order.iter().position(|id| *id == provider) {
+        Some(index) => {
+            let ahead = i32::try_from(policy.order.len() - index).unwrap_or(1);
+            (
+                ahead * 1_000,
+                Some(format!("provider order, place {}", index + 1)),
+            )
+        }
+        None => (0, Some("not listed in the provider order".into())),
+    }
+}
+
 /// The quota half of the score, as a `0.0..=1.0` fraction of the strategy's
 /// weight plus a note explaining it. Every strategy but
-/// [`SpendClosestToReset`](RoutingStrategy::SpendClosestToReset) scores on
-/// remaining headroom; that one scores on how soon the window refills.
+/// [`Smart`](RoutingStrategy::Smart) scores on remaining headroom; that one
+/// scores on how soon the window refills.
 fn quota_fraction(
     policy: &ProviderPolicy,
     input: &PolicyInput<'_>,
@@ -456,7 +542,7 @@ fn quota_fraction(
     used: Option<f64>,
     now: DateTime<Utc>,
 ) -> (f64, Option<String>) {
-    if policy.strategy == RoutingStrategy::SpendClosestToReset {
+    if policy.strategy == RoutingStrategy::Smart {
         return match input.quota.resets_at(provider) {
             Some(resets_at) => {
                 let seconds = resets_at - now.timestamp();
@@ -614,13 +700,45 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.quota.record(ProviderId::Codex, 80.0);
         fixture.quota.record(ProviderId::Mistral, 1.0);
-        let policy = ProviderPolicy::default();
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::Capability,
+            ..ProviderPolicy::default()
+        };
         let selected = select(
             &policy,
             &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
         )
         .unwrap();
         assert_eq!(selected.provider, ProviderId::Codex);
+    }
+
+    #[test]
+    fn smart_is_the_default_and_spends_the_window_that_resets_soonest() {
+        use chrono::{Duration, Utc};
+        assert_eq!(RoutingStrategy::default(), RoutingStrategy::Smart);
+        assert_eq!(RoutingStrategy::default().to_string(), "smart");
+        let now = Utc::now();
+        let mut fixture = Fixture::new();
+        fixture
+            .quota
+            .record_reset(ProviderId::Codex, (now + Duration::hours(6)).timestamp());
+        fixture.quota.record_reset(
+            ProviderId::Claude,
+            (now + Duration::minutes(15)).timestamp(),
+        );
+        let selected = rank_at(
+            &ProviderPolicy::default(),
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+            now,
+        )
+        .into_iter()
+        .find(|score| score.eligible())
+        .unwrap();
+        assert_eq!(
+            selected.provider,
+            ProviderId::Claude,
+            "the default spends the window that refills in 15m, ahead of the better task match"
+        );
     }
 
     #[test]
@@ -657,7 +775,7 @@ mod tests {
             (now + Duration::minutes(20)).timestamp(),
         );
         let policy = ProviderPolicy {
-            strategy: RoutingStrategy::SpendClosestToReset,
+            strategy: RoutingStrategy::Smart,
             ..ProviderPolicy::default()
         };
         let ranked = rank_at(
@@ -685,7 +803,7 @@ mod tests {
             .quota
             .record_reset(ProviderId::Mistral, (now + Duration::hours(3)).timestamp());
         let policy = ProviderPolicy {
-            strategy: RoutingStrategy::SpendClosestToReset,
+            strategy: RoutingStrategy::Smart,
             ..ProviderPolicy::default()
         };
         let ranked = rank_at(
@@ -699,6 +817,97 @@ mod tests {
             ProviderId::Mistral,
             "the only provider with a known reset should lead over the unknowns"
         );
+    }
+
+    #[test]
+    fn order_follows_the_list_ahead_of_task_fit_and_reset_time() {
+        use chrono::{Duration, Utc};
+        let now = Utc::now();
+        let mut fixture = Fixture::new();
+        fixture
+            .quota
+            .record_reset(ProviderId::Codex, (now + Duration::minutes(5)).timestamp());
+        fixture
+            .quota
+            .record_reset(ProviderId::Claude, (now + Duration::hours(10)).timestamp());
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::Order,
+            order: vec![ProviderId::Claude, ProviderId::Mistral, ProviderId::Codex],
+            ..ProviderPolicy::default()
+        };
+        let ranked = rank_at(
+            &policy,
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+            now,
+        );
+        let lead = ranked.iter().find(|score| score.eligible()).unwrap();
+        assert_eq!(lead.provider, ProviderId::Claude);
+        assert!(lead.quota_note.as_ref().unwrap().contains("place 1"));
+        let second = ranked
+            .iter()
+            .filter(|score| score.eligible())
+            .nth(1)
+            .unwrap();
+        assert_eq!(second.provider, ProviderId::Mistral);
+    }
+
+    #[test]
+    fn order_skips_a_provider_past_the_quota_limit() {
+        let mut fixture = Fixture::new();
+        fixture.quota.record(ProviderId::Claude, 99.0);
+        fixture.quota.record(ProviderId::Mistral, 10.0);
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::Order,
+            order: vec![ProviderId::Claude, ProviderId::Mistral],
+            ..ProviderPolicy::default()
+        };
+        let selected = select(
+            &policy,
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+        )
+        .unwrap();
+        assert_eq!(selected.provider, ProviderId::Mistral);
+    }
+
+    #[test]
+    fn an_unlisted_provider_waits_behind_the_order() {
+        let fixture = Fixture::new();
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::Order,
+            order: vec![ProviderId::Mistral],
+            ..ProviderPolicy::default()
+        };
+        let ranked = rank(
+            &policy,
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+        );
+        let eligible: Vec<_> = ranked
+            .iter()
+            .filter(|score| score.eligible())
+            .map(|score| score.provider)
+            .collect();
+        assert_eq!(eligible[0], ProviderId::Mistral);
+        assert_eq!(eligible[1], ProviderId::Claude);
+    }
+
+    #[test]
+    fn order_falls_back_to_the_first_listed_provider_when_every_window_is_full() {
+        let mut fixture = Fixture::new();
+        for provider in ProviderId::ALL {
+            fixture.quota.record(provider, 99.0);
+        }
+        let policy = ProviderPolicy {
+            strategy: RoutingStrategy::Order,
+            order: vec![ProviderId::Cursor, ProviderId::Claude],
+            ..ProviderPolicy::default()
+        };
+        let selected = select(
+            &policy,
+            &fixture.input(TaskKind::Implementation, ModelTier::Balanced),
+        )
+        .unwrap();
+        assert_eq!(selected.provider, ProviderId::Cursor);
+        assert!(selected.quota_note.unwrap().contains("your order"));
     }
 
     #[test]
@@ -967,9 +1176,19 @@ mod tests {
         );
         assert_eq!(
             "closest-reset".parse::<RoutingStrategy>().unwrap(),
-            RoutingStrategy::SpendClosestToReset
+            RoutingStrategy::Smart
+        );
+        assert_eq!(
+            "smart".parse::<RoutingStrategy>().unwrap(),
+            RoutingStrategy::Smart
+        );
+        assert_eq!(
+            "order".parse::<RoutingStrategy>().unwrap(),
+            RoutingStrategy::Order
         );
         assert!("nonsense".parse::<RoutingStrategy>().is_err());
+        let legacy: ProviderPolicy = toml::from_str("strategy = \"closest-reset\"\n").unwrap();
+        assert_eq!(legacy.strategy, RoutingStrategy::Smart);
         assert_eq!(
             "cautious".parse::<UnknownQuota>().unwrap(),
             UnknownQuota::Cautious

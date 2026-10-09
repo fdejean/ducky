@@ -54,9 +54,11 @@ and the worktree path if it made one.
 
 ---
 
-Interactive sessions create a persistent Git worktree by default, starting from committed
-HEAD. Uncommitted changes remain in the original checkout. Without Git or a valid commit,
-Ducky explains why it is using the original directory. `/new` creates another checkout.
+Interactive sessions create a persistent Git worktree by default, starting from the
+repository's default branch. Uncommitted edits remain in the original checkout. Set
+`interface.worktree_base` to `current` to start from the branch Ducky was started on.
+Without Git or that branch, Ducky explains why it is using the original directory. `/new`
+creates another checkout.
 `/resume` lists sessions across all directories and asks whether to continue in the saved
 worktree or original checkout. Missing worktrees can be resumed in the original checkout.
 On exit Ducky prints `ducky --resume <SESSION_ID>` for a saved conversation.
@@ -190,14 +192,16 @@ the standing answer, and nothing in the TUI writes to it.
 | `interface.appearance` | `dark` | `dark` or `light`, to match the terminal it is drawn in |
 | `interface.notify` | `true` | Ask the terminal to raise a notification when a long turn ends |
 | `interface.animations` | `true` | Whether anything moves on its own |
+| `interface.worktree_base` | `default` | `default` starts a session worktree from the default branch; `current` uses the branch Ducky was started on |
 | `routing.adaptive_team` | `true` | Let routing nominate sub-agents |
 | `routing.review_risky_tasks` | `true` | Review when the prompt looks risky |
 | `routing.cooldown_seconds` | `300` | How long a provider is rested after a failure |
-| `routing.provider_policy.strategy` | `capability` | `capability`, `quota-aware`, `preserve-quota`, `closest-reset` |
+| `routing.provider_policy.strategy` | `smart` | `smart`, `order`, `capability`, `quota-aware`, `preserve-quota` (`closest-reset` is an alias of `smart`) |
 | `routing.provider_policy.max_quota_used_percent` | `95.0` | Skip a provider past this, or `none` |
 | `routing.provider_policy.allow_over_limit_fallback` | `true` | Use a provider over the limit rather than failing |
 | `routing.provider_policy.unknown_quota` | `cautious` | `optimistic`, `cautious`, or `avoid`, for a provider that will not say |
-| `routing.provider_policy.prefer` | `[]` | Providers to try first |
+| `routing.provider_policy.prefer` | `[]` | Providers to favour, most preferred first |
+| `routing.provider_policy.order` | `[]` | Provider sequence when `strategy` is `order` |
 | `routing.provider_policy.avoid` | `[]` | Providers to try last |
 | `routing.provider_policy.require_tier_model` | `true` | Only use a provider that has a model at the asked-for tier |
 | `routing.provider_policy.tier_providers` | `{}` | Per-tier provider lists |
