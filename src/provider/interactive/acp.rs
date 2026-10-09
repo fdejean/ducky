@@ -238,6 +238,32 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn image_prompt_encodes_acp_image_blocks() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("image.png");
+    std::fs::write(&path, crate::provider::test_image()).unwrap();
+    let images = [crate::provider::ImageAttachment {
+        path,
+        media_type: "image/png".into(),
+    }];
+    let content = image_prompt(&RunRequest::new("describe", temp.path()).images(&images)).unwrap();
+    assert_eq!(
+        content[1],
+        json!({"type":"image", "mimeType":"image/png", "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, crate::provider::test_image())})
+    );
+}
+
+fn image_prompt(request: &RunRequest<'_>) -> Result<Vec<Value>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut blocks = vec![json!({"type":"text", "text":request.full_prompt()})];
+    for image in request.images {
+        blocks.push(json!({"type":"image", "mimeType":image.media_type, "data":STANDARD.encode(image.bytes()?)}));
+    }
+    Ok(blocks)
+}
+
 /// Runs one turn over ACP, answering every permission request along the way.
 pub async fn run_turn(
     command: &str,
@@ -246,6 +272,7 @@ pub async fn run_turn(
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
+    let content = image_prompt(&request)?;
     let mut session = Session::spawn(command, provider, &request).await?;
 
     let handshake = session
@@ -265,6 +292,15 @@ pub async fn run_turn(
             }),
         )
         .await?;
+
+    anyhow::ensure!(
+        request.images.is_empty()
+            || handshake
+                .pointer("/agentCapabilities/promptCapabilities/image")
+                .and_then(Value::as_bool)
+                == Some(true),
+        "This provider CLI does not advertise image input support; update it or choose Claude or Codex"
+    );
 
     let (session_id, mut opened) = match session_call(request.resume, loads_sessions(&handshake)) {
         SessionCall::Load(session_id) => {
@@ -388,8 +424,6 @@ pub async fn run_turn(
         &events,
     );
 
-    let prompt = request.full_prompt();
-
     session.next_id += 1;
     let turn = session.next_id;
     session
@@ -399,7 +433,7 @@ pub async fn run_turn(
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{"type": "text", "text": prompt}]
+                "prompt": content
             }
         }))
         .await?;

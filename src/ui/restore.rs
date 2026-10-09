@@ -78,6 +78,7 @@ pub(super) fn entries_of(conversation: &Conversation) -> Vec<Entry> {
             // provider's own store was had at a time nobody wrote down.
             std::iter::once(Entry::User {
                 text: turn.prompt.clone(),
+                images: turn.images.clone(),
                 at: turn.at,
                 turn: Some(index),
             })
@@ -472,6 +473,7 @@ impl<'a> App<'a> {
         for (offset, turn) in added.iter().enumerate() {
             self.entries.push(Entry::User {
                 text: turn.prompt.clone(),
+                images: turn.images.clone(),
                 at: turn.at,
                 turn: Some(first + offset),
             });

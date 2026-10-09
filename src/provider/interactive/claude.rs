@@ -114,6 +114,7 @@ pub async fn run_turn(
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
+    let message = user_message(&request)?;
     let mut session = Session::spawn(command, &request).await?;
 
     // The SDK opens with this, and Claude answers with the session's commands and
@@ -126,7 +127,7 @@ pub async fn run_turn(
         }))
         .await?;
 
-    session.send(&user_message(&request)).await?;
+    session.send(&message).await?;
 
     pump(&mut session, events, interactions).await
 }
@@ -136,11 +137,21 @@ pub async fn run_turn(
 /// Split from [`run_turn`] so that what Claude is actually *told* can be
 /// asserted without a child process. Everything else in this transport is the
 /// protocol; this is the turn.
-fn user_message(request: &RunRequest<'_>) -> Value {
-    json!({
-        "type": "user",
-        "message": {"role": "user", "content": request.full_prompt()}
-    })
+fn user_message(request: &RunRequest<'_>) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let content = if request.images.is_empty() {
+        json!(request.full_prompt())
+    } else {
+        let mut blocks = vec![json!({"type": "text", "text": request.full_prompt()})];
+        for image in request.images {
+            let bytes = image.bytes()?;
+            blocks.push(json!({"type": "image", "source": {
+                "type": "base64", "media_type": image.media_type, "data": STANDARD.encode(bytes)
+            }}));
+        }
+        json!(blocks)
+    };
+    Ok(json!({"type": "user", "message": {"role": "user", "content": content}}))
 }
 
 /// The turn itself: stream out, permission requests in, until Claude reports a
@@ -507,13 +518,38 @@ mod tests {
     use crate::provider::approval::ApprovalMode;
     use std::path::Path;
 
+    #[test]
+    fn images_are_real_base64_blocks_and_missing_files_fail() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("image.png");
+        std::fs::write(&path, crate::provider::test_image()).unwrap();
+        let images = [crate::provider::ImageAttachment {
+            path: path.clone(),
+            media_type: "image/png".into(),
+        }];
+        let request = RunRequest::new("describe", temp.path()).images(&images);
+        let message = user_message(&request).unwrap();
+        assert_eq!(
+            message["message"]["content"][1],
+            json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, crate::provider::test_image())}})
+        );
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            user_message(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("reading image attachment")
+        );
+    }
+
     /// What Claude is told, in the shape it is told it. The interactive
     /// transports each build this themselves, and this one had no test that the
     /// prompt survived the trip at all — a turn whose message was malformed
     /// would look like a provider that answered nothing.
     #[test]
     fn the_turn_carries_the_users_prompt_to_claude() {
-        let message = user_message(&RunRequest::new("rename the lexer", Path::new("/work")));
+        let message =
+            user_message(&RunRequest::new("rename the lexer", Path::new("/work"))).unwrap();
 
         assert_eq!(message["type"], "user");
         assert_eq!(message["message"]["role"], "user");
@@ -529,7 +565,8 @@ mod tests {
     fn a_plan_mode_turn_tells_claude_to_plan() {
         let message = user_message(
             &RunRequest::new("rename the lexer", Path::new("/work")).approval(ApprovalMode::Plan),
-        );
+        )
+        .unwrap();
 
         let content = message["message"]["content"]
             .as_str()

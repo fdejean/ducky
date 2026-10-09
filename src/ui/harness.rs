@@ -253,6 +253,7 @@ impl Fixture {
         harness.app.startup_started_at =
             std::time::Instant::now() - std::time::Duration::from_secs(2);
         harness.app.clipboard_writes = false;
+        harness.app.clipboard_reads = false;
         harness.app.quota = self.quota.clone();
         harness.app.native_history = self.history.clone();
         // The geometry the scroll and jump keys read is measured during a draw,
@@ -283,6 +284,7 @@ pub struct ScriptedProvider {
     modes: std::sync::Mutex<Vec<crate::provider::approval::ApprovalMode>>,
     models: std::sync::Mutex<Vec<Option<String>>>,
     resumes_seen: std::sync::Mutex<Vec<Option<String>>>,
+    images_seen: std::sync::Mutex<Vec<Vec<crate::provider::ImageAttachment>>>,
     /// How long the turn takes. Zero unless a test needs the turn to still be
     /// running when it presses a key.
     takes: std::time::Duration,
@@ -315,6 +317,7 @@ impl ScriptedProvider {
             modes: std::sync::Mutex::new(Vec::new()),
             models: std::sync::Mutex::new(Vec::new()),
             resumes_seen: std::sync::Mutex::new(Vec::new()),
+            images_seen: std::sync::Mutex::new(Vec::new()),
             takes,
             narration: std::sync::Mutex::new(Vec::new()),
         })
@@ -333,6 +336,15 @@ impl ScriptedProvider {
     #[must_use]
     pub fn prompts(&self) -> Vec<String> {
         self.seen.lock().expect("scripted provider lock").clone()
+    }
+
+    /// Structured images passed to each actual provider request.
+    #[must_use]
+    pub fn images(&self) -> Vec<Vec<crate::provider::ImageAttachment>> {
+        self.images_seen
+            .lock()
+            .expect("scripted images lock")
+            .clone()
     }
 
     /// Approval policies each attempt actually received.
@@ -404,6 +416,10 @@ impl crate::provider::AgentAdapter for ScriptedProvider {
             .lock()
             .expect("scripted resumes lock")
             .push(request.resume.map(str::to_owned));
+        self.images_seen
+            .lock()
+            .expect("scripted images lock")
+            .push(request.images.to_vec());
         // Narrate, because narration is what the transcript is made of. A real
         // adapter transcodes its CLI's stream into `RunEvent`s and the interface
         // draws those; `AgentOutput::events` is the other path, the one
@@ -457,6 +473,30 @@ pub struct Harness<'a> {
 }
 
 impl Harness<'_> {
+    /// Simulate focus leaving while the terminal hides its caret independently.
+    pub fn lose_window_focus(&mut self) {
+        self.screen.hide_cursor_externally();
+    }
+
+    /// Deliver the same focus-return handler used by the idle event loop.
+    pub fn regain_window_focus(&mut self) {
+        self.app.focus_gained(&mut self.screen).unwrap();
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.screen.cursor_visible()
+    }
+
+    pub fn focus_restores(&self) -> usize {
+        self.screen.focus_restores
+    }
+
+    /// Deliver window focus return on a chosen tick while a provider runs.
+    pub fn queue_focus_gained_after(&mut self, reads: usize) {
+        self.screen
+            .queue_event_after(reads, crossterm::event::Event::FocusGained);
+    }
+
     /// Native CLI offers recorded without launching a provider or touching a TTY.
     pub fn native_handoffs(&self) -> &[(crate::ProviderId, String)] {
         &self.screen.native_handoffs
@@ -617,6 +657,20 @@ impl Harness<'_> {
             reads,
             crossterm::event::Event::Key(press_event(code, modifiers)),
         );
+    }
+
+    /// Arrange a local clipboard image without opening the machine's clipboard.
+    pub fn clipboard_image(&mut self, width: usize, height: usize, rgba: Vec<u8>) {
+        self.app.clipboard_paste = Some(super::clipboard::Paste::Image {
+            width,
+            height,
+            rgba,
+        });
+    }
+
+    /// Arrange local clipboard text without reading a desktop.
+    pub fn clipboard_text(&mut self, text: impl Into<String>) {
+        self.app.clipboard_paste = Some(super::clipboard::Paste::Text(text.into()));
     }
 
     /// Deliver `text` as a bracketed paste, the way a terminal reports one.

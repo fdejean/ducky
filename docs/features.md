@@ -153,6 +153,7 @@ features: `/exit` and `/q` for `/quit`; `/clear` for `/new`; `/keys` and `/?` fo
 | `Ctrl+A / Ctrl+E` | Jump to the start / end of the line |
 | `Ctrl+Z / Ctrl+Y` | Undo / redo the prompt |
 | `Ctrl+T` | Show a large paste in full, or fold it back up |
+| `Ctrl+V` | Paste a clipboard image or text into the draft |
 | `Alt+↑/↓` | Jump to the previous / next message |
 | `Ctrl+↑/↓` | Scroll the transcript one line |
 | `PgUp/PgDn` | Scroll the transcript half a screen |

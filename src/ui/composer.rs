@@ -674,6 +674,9 @@ impl<'a> App<'a> {
         if self.cut_selection() {
             return;
         }
+        if self.remove_image_chip(true) {
+            return;
+        }
         if self.cursor > 0 {
             self.snapshot(EditKind::Delete);
             let a = char_byte(&self.input, self.cursor - 1);
@@ -685,6 +688,9 @@ impl<'a> App<'a> {
     }
     pub(super) fn delete(&mut self) {
         if self.cut_selection() {
+            return;
+        }
+        if self.remove_image_chip(false) {
             return;
         }
         if self.cursor < self.input.chars().count() {
@@ -933,7 +939,17 @@ impl<'a> App<'a> {
     }
 
     fn show_history(&mut self, index: usize, prompts: &[String]) {
-        self.input = prompts[index].clone();
+        let images = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::User { images, .. } => Some(images),
+                _ => None,
+            })
+            .nth(index)
+            .cloned()
+            .unwrap_or_default();
+        self.input = self.image_chips(prompts[index].clone(), &images);
         self.cursor = self.input.chars().count();
         self.completion = 0;
         self.completion_navigated = None;
@@ -1132,6 +1148,7 @@ impl<'a> App<'a> {
             // composer from both readers — a message is often pasted while a
             // turn runs, and that is exactly when `App::key` is not reading.
             KeyCode::Char('t') if control => self.toggle_paste_summary(),
+            KeyCode::Char('v') if control => self.paste_clipboard(),
             KeyCode::Char('a') if control => {
                 self.break_undo_run();
                 self.cursor = line_bounds(&self.characters(), self.cursor).0
@@ -1254,8 +1271,17 @@ impl<'a> App<'a> {
             (self.queued.len().min(3) + usize::from(self.composer_focus == ComposerFocus::Queued))
                 as u16
         };
-        let [body, popup, queued, input, metrics, sessions] = Layout::vertical([
+        // Leave breathing room before the footer, but preserve the transcript's
+        // minimum height in short terminals. Completion and queued-message
+        // controls remain attached to the composer they belong to.
+        let gap_height = u16::from(
+            area.height
+                .saturating_sub(fixed + popup_height + queued_height)
+                > MINIMUM_TRANSCRIPT_HEIGHT,
+        );
+        let [body, _gap, popup, queued, input, metrics, sessions] = Layout::vertical([
             Constraint::Min(1),
+            Constraint::Length(gap_height),
             Constraint::Length(popup_height),
             Constraint::Length(queued_height),
             Constraint::Length(composer_height),

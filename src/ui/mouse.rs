@@ -2,15 +2,26 @@
 
 use super::*;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEvent, MouseEventKind,
+    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, MouseButton,
+    MouseEvent, MouseEventKind,
 };
 
 pub(super) fn enable() {
-    let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    let _ = capture_modes(&mut std::io::stdout(), true);
 }
 
 pub(super) fn disable() {
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = capture_modes(&mut std::io::stdout(), false);
+}
+
+// Focus reporting shares the mouse lifecycle: startup, suspend, resume and exit.
+// Keep the writer injectable so lifecycle escape sequences need no real terminal.
+fn capture_modes(writer: &mut impl std::io::Write, enabled: bool) -> std::io::Result<()> {
+    if enabled {
+        crossterm::execute!(writer, EnableMouseCapture, EnableFocusChange)
+    } else {
+        crossterm::execute!(writer, DisableFocusChange, DisableMouseCapture)
+    }
 }
 
 /// Owns capture until normal exit, an error, or unwinding the interface.
@@ -302,6 +313,21 @@ mod tests {
     use super::super::screen::TestScreen;
     use super::*;
     use crate::{Config, Orchestrator, store::Store};
+
+    #[test]
+    fn focus_reporting_follows_mouse_capture_in_both_directions() {
+        let mut enabled = Vec::new();
+        capture_modes(&mut enabled, true).unwrap();
+        let enabled = String::from_utf8(enabled).unwrap();
+        assert!(enabled.contains("\x1b[?1004h"));
+        assert!(enabled.contains("\x1b[?1000h"));
+
+        let mut disabled = Vec::new();
+        capture_modes(&mut disabled, false).unwrap();
+        let disabled = String::from_utf8(disabled).unwrap();
+        assert!(disabled.contains("\x1b[?1004l"));
+        assert!(disabled.contains("\x1b[?1000l"));
+    }
 
     #[test]
     fn a_panel_owns_clicks_even_before_the_next_frame_clears_popup_geometry() {

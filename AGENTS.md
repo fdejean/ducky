@@ -302,6 +302,22 @@ Live status collectors are in `src/usage/native.rs`: Claude uses the OAuth servi
 
 Provider CLI behavior and model IDs change. Before changing command flags or hard-coded models, verify against the installed CLI help and current official provider documentation.
 
+## Image attachments
+
+Image pastes are structured `provider::ImageAttachment` inputs, never instructions
+asking the model to open a filename. `Turn.images` persists their managed local
+paths; `Conversation::continue_with` carries recent images when switching providers
+and leaves prior images in the native session when resuming. Keep current images on
+every failover and approval restart, and pass them to independent review too.
+Claude uses base64 image sources, Codex uses `localImage` input, and ACP uses image
+content blocks after checking the advertised image capability. Validate saved files
+before spending a request; a missing attachment is an error, never silently omitted.
+
+Managed image files belong beside the selected ledger through
+`Orchestrator::attachment_directory` / `Store::attachment_directory`, so
+`Store::open_at` keeps fixture attachments isolated. UI clipboard tests inject RGBA
+or text through the harness rather than reading the developer's desktop clipboard.
+
 ## Restoring chats
 
 Ducky restores a conversation by reading the provider's own store, never a second copy of the transcript. Keep it that way: it is what makes a chat created outside Ducky restorable, and what keeps a restored chat the same conversation for the provider's `--resume`.

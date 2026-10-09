@@ -25,8 +25,8 @@ use crate::{
     provider::limits::{self, Exhaustion},
     provider::metadata::ModelIdentity,
     provider::{
-        AgentAdapter, AgentOutput, CommandAdapter, EventSink, InteractionReceiver, ProviderId,
-        ProviderStatus, RunRequest,
+        AgentAdapter, AgentOutput, CommandAdapter, EventSink, ImageAttachment, InteractionReceiver,
+        ProviderId, ProviderStatus, RunRequest,
         doctor::{Doctor, DoctorReport, Version},
     },
     routing::policy::{ProviderPolicy, QuotaSnapshot},
@@ -143,6 +143,7 @@ pub enum ChatProgress {
 pub struct ChatRequest<'a> {
     pub conversation: &'a Conversation,
     pub input: &'a str,
+    pub images: &'a [ImageAttachment],
     pub progress: Option<mpsc::UnboundedSender<ChatProgress>>,
     pub interactions: Option<InteractionReceiver>,
 }
@@ -152,9 +153,15 @@ impl<'a> ChatRequest<'a> {
         Self {
             conversation,
             input,
+            images: &[],
             progress: None,
             interactions: None,
         }
+    }
+
+    pub fn images(mut self, images: &'a [ImageAttachment]) -> Self {
+        self.images = images;
+        self
     }
 
     /// Narrate the turn to `progress` while it runs.
@@ -419,6 +426,10 @@ impl Orchestrator {
     pub fn catalog(&self) -> &ModelCatalog {
         &self.catalog
     }
+    pub fn attachment_directory(&self) -> PathBuf {
+        self.store.attachment_directory()
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -467,12 +478,16 @@ impl Orchestrator {
     /// than starting a new one. A provider is tried once: it is in cooldown by
     /// the time the turn comes back around, so the loop always terminates.
     pub async fn chat(&self, request: ChatRequest<'_>) -> Result<ChatResult> {
-        let ChatRequest {
-            conversation,
-            input,
-            progress,
-            interactions,
-        } = request;
+        anyhow::ensure!(
+            request.images.len() <= 20,
+            "Attach at most 20 images to one message"
+        );
+        for image in request.images {
+            image.bytes()?;
+        }
+        let conversation = request.conversation;
+        let input = request.input;
+        let progress = request.progress.clone();
         // Interrupted attempts are context for this request, never completed
         // turns in the user's stored conversation.
         let mut conversation = conversation.clone();
@@ -492,18 +507,11 @@ impl Orchestrator {
             notify(&progress, ChatProgress::Routing);
             let statuses = self.statuses().await;
             let decision = self
-                .decide(&conversation, input, &statuses)
+                .decide_images(&conversation, input, !request.images.is_empty(), &statuses)
                 .map_err(|error| exhausted_everything(error, &failovers))?;
             let trusted = self.vouched_for(decision.lead, &cwd)?;
             let attempt = self
-                .attempt(
-                    &conversation,
-                    input,
-                    &decision,
-                    trusted,
-                    &progress,
-                    interactions.clone(),
-                )
+                .attempt(&conversation, &request, &decision, trusted)
                 .await?;
             let (primary, primary_model, mut session) = match attempt {
                 Attempt::Answered {
@@ -517,7 +525,13 @@ impl Orchestrator {
                     mut run,
                 } => {
                     let failover = self
-                        .hand_over(&conversation, input, exhaustion, output)
+                        .hand_over(
+                            &conversation,
+                            input,
+                            !request.images.is_empty(),
+                            exhaustion,
+                            output,
+                        )
                         .await?;
                     notify(
                         &progress,
@@ -533,13 +547,15 @@ impl Orchestrator {
                         path: Default::default(),
                         chunk: "\nThis attempt stopped because its quota was exhausted. Inspect the current files and existing work before continuing; do not blindly repeat completed actions.".into(),
                     });
+                    // Current images stay on ChatRequest across attempts. Replaying
+                    // them here too would duplicate the same attachment blocks.
                     conversation.record(Turn::new(input.to_owned(), vec![*run]));
                     failovers.push(failover);
                     continue;
                 }
             };
             let (reviewer, reviewer_model) = self
-                .review(&decision, input, &cwd, trusted, &progress)
+                .review(&decision, input, request.images, &cwd, trusted, &progress)
                 .await;
             session.finish(SessionStatus::Complete)?;
             return Ok(ChatResult {
@@ -562,10 +578,21 @@ impl Orchestrator {
     /// policy, so a provider that is in cooldown, over its quota limit, or
     /// excluded loses the conversation to whoever routing picks instead. That
     /// sentence is the whole of "switch provider when one runs out".
+    #[cfg(test)]
     fn decide(
         &self,
         conversation: &Conversation,
         input: &str,
+        statuses: &BTreeMap<ProviderId, ProviderStatus>,
+    ) -> Result<RouteDecision> {
+        self.decide_images(conversation, input, false, statuses)
+    }
+
+    fn decide_images(
+        &self,
+        conversation: &Conversation,
+        input: &str,
+        has_images: bool,
         statuses: &BTreeMap<ProviderId, ProviderStatus>,
     ) -> Result<RouteDecision> {
         let selection = match &conversation.native_origin {
@@ -580,6 +607,7 @@ impl Orchestrator {
             &self.config,
             statuses,
             &RouteRequest::new(input, &selection, &self.catalog, &quota, &policy)
+                .images(has_images)
                 .review(conversation.review_mode()),
         )
         .context("no provider satisfies the routing policy and is currently available")?;
@@ -613,16 +641,25 @@ impl Orchestrator {
     async fn attempt(
         &self,
         conversation: &Conversation,
-        input: &str,
+        request: &ChatRequest<'_>,
         decision: &RouteDecision,
         trusted: bool,
-        progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
-        interactions: Option<InteractionReceiver>,
     ) -> Result<Attempt<'_>> {
         let model = self
             .catalog
             .resolve(&conversation.selection, decision.lead)?;
-        let continuation = conversation.continue_with(decision.lead, input);
+        let input = request.input;
+        let progress = &request.progress;
+        let mut continuation = conversation.continue_with(decision.lead, input);
+        if !request.images.is_empty() && !continuation.images.is_empty() {
+            let first = continuation.images.len() + 1;
+            let last = continuation.images.len() + request.images.len();
+            continuation.prompt.push_str(&format!("\nImages attached to the current user message: image blocks {first} through {last}, in order."));
+        }
+        continuation.images.extend_from_slice(request.images);
+        for image in &continuation.images {
+            image.bytes()?;
+        }
         notify(
             progress,
             ChatProgress::RunStarting {
@@ -644,11 +681,12 @@ impl Orchestrator {
         let output = adapter
             .execute(
                 RunRequest::new(&continuation.prompt, &conversation.cwd)
+                    .images(&continuation.images)
                     .model(Some(&model.id))
                     .resume(continuation.resume.as_deref())
                     .trusted(trusted)
                     .approval(conversation.approval)
-                    .interactions(interactions),
+                    .interactions(request.interactions.clone()),
                 narration.sink.take(),
             )
             .await;
@@ -697,6 +735,7 @@ impl Orchestrator {
         &self,
         conversation: &Conversation,
         input: &str,
+        has_images: bool,
         exhaustion: Exhaustion,
         output: AgentOutput,
     ) -> Result<Failover> {
@@ -718,7 +757,7 @@ impl Orchestrator {
             );
         }
         let statuses = self.statuses().await;
-        let successor = self.decide(conversation, input, &statuses).map_err(|_| {
+        let successor = self.decide_images(conversation, input, has_images, &statuses).map_err(|_| {
             anyhow::anyhow!(
                 "{} is out of quota ({}), and no other provider can take the conversation over.\n\n{}",
                 exhaustion.provider,
@@ -761,12 +800,13 @@ impl Orchestrator {
         &self,
         decision: &RouteDecision,
         input: &str,
+        images: &[ImageAttachment],
         cwd: &Path,
         trusted: bool,
         progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
     ) -> (Option<AgentOutput>, Option<ResolvedModel>) {
         match self
-            .try_review(decision, input, cwd, trusted, progress)
+            .try_review(decision, input, images, cwd, trusted, progress)
             .await
         {
             Ok(review) => review,
@@ -791,6 +831,7 @@ impl Orchestrator {
         &self,
         decision: &RouteDecision,
         input: &str,
+        images: &[ImageAttachment],
         cwd: &Path,
         trusted: bool,
         progress: &Option<mpsc::UnboundedSender<ChatProgress>>,
@@ -833,6 +874,7 @@ impl Orchestrator {
         let output = adapter
             .execute(
                 RunRequest::new(&review_prompt, cwd)
+                    .images(images)
                     .review(true)
                     .approval(crate::provider::approval::ApprovalMode::Plan)
                     .model(Some(&model.id))
@@ -970,7 +1012,7 @@ impl Orchestrator {
             );
         }
         let (review, _) = self
-            .review(&decision, prompt, &lead_dir, false, &None)
+            .review(&decision, prompt, &[], &lead_dir, false, &None)
             .await;
         if let Some(output) = &review {
             if output.success {
@@ -1239,6 +1281,7 @@ mod tests {
         /// asked is part of the contract — it must be told not to touch
         /// anything — and it is invisible from the outside otherwise.
         seen: Arc<Mutex<Vec<String>>>,
+        seen_images: Arc<Mutex<Vec<Vec<ImageAttachment>>>>,
         failure: Option<String>,
     }
 
@@ -1248,6 +1291,7 @@ mod tests {
                 id,
                 answer: answer.to_owned(),
                 seen: Arc::new(Mutex::new(Vec::new())),
+                seen_images: Arc::new(Mutex::new(Vec::new())),
                 failure: None,
             })
         }
@@ -1257,6 +1301,7 @@ mod tests {
                 id,
                 answer: String::new(),
                 seen: Arc::new(Mutex::new(Vec::new())),
+                seen_images: Arc::new(Mutex::new(Vec::new())),
                 failure: Some(reason.into()),
             })
         }
@@ -1296,6 +1341,10 @@ mod tests {
                 );
             }
             self.seen.lock().unwrap().push(request.prompt.to_owned());
+            self.seen_images
+                .lock()
+                .unwrap()
+                .push(request.images.to_vec());
             if let Some(reason) = &self.failure {
                 bail!("{reason}");
             }
@@ -1371,6 +1420,7 @@ mod tests {
             .chat(ChatRequest {
                 conversation: &conversation,
                 input: "continue this restored chat",
+                images: &[],
                 progress: None,
                 interactions: None,
             })
@@ -1427,6 +1477,54 @@ mod tests {
         (temp, cwd)
     }
 
+    #[tokio::test]
+    async fn image_inputs_reach_primary_and_reviewer_without_deduplicating() {
+        let (_temp, cwd) = tracked();
+        let path = cwd.join("clipboard.png");
+        std::fs::write(&path, crate::provider::test_image()).unwrap();
+        let image = ImageAttachment {
+            path: path.clone(),
+            media_type: "image/png".into(),
+        };
+        let images = vec![image.clone(), image];
+        let claude = FakeProvider::new(ProviderId::Claude, "answer");
+        let codex = FakeProvider::new(ProviderId::Codex, "review");
+        let orchestrator = Orchestrator::with_store(
+            Config::default(),
+            true,
+            Store::open_at(cwd.join("images.db")).unwrap(),
+        )
+        .with_adapters(adapters(vec![claude.clone(), codex.clone()]));
+        let mut conversation = Conversation::new(cwd.clone());
+        conversation.selection = SelectionMode::Provider {
+            provider: ProviderId::Claude,
+            tier: ModelTier::Balanced,
+        };
+        conversation.review = crate::routing::ReviewMode::Always;
+        let result = orchestrator
+            .chat(ChatRequest::new(&conversation, "what is here?").images(&images))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.decision.task_kind,
+            crate::routing::TaskKind::Multimodal
+        );
+        assert_eq!(*claude.seen_images.lock().unwrap(), vec![images.clone()]);
+        assert_eq!(*codex.seen_images.lock().unwrap(), vec![images.clone()]);
+        std::fs::remove_file(path).unwrap();
+        let error = orchestrator
+            .chat(ChatRequest::new(&conversation, "again").images(&images))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("reading image attachment"));
+        assert_eq!(
+            claude.prompts().len(),
+            1,
+            "missing files must not spend another request"
+        );
+    }
+
     /// A reviewer is an enhancement, and one that cannot run here is dropped
     /// rather than failing a primary run that is otherwise fine. The rule is
     /// worth a test because the *failure* is invisible: the turn succeeds either
@@ -1453,6 +1551,7 @@ mod tests {
             .chat(ChatRequest {
                 conversation: &conversation,
                 input: "review this for security holes",
+                images: &[],
                 progress: Some(sender),
                 interactions: None,
             })
@@ -1674,7 +1773,7 @@ mod tests {
         };
         let exhaustion = limits::exhausted(&output).unwrap();
         let Err(error) = orchestrator
-            .hand_over(&conversation, "continue", exhaustion, output)
+            .hand_over(&conversation, "continue", false, exhaustion, output)
             .await
         else {
             panic!("native restore must retain its provider");

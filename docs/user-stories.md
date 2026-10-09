@@ -515,14 +515,21 @@ full is finished, so Enter sends it rather than swapping it for whatever ranked 
 The path is the context. Every provider Ducky drives can read a file it is given the name
 of, so the mention travels as ordinary text and nothing has to be expanded on the way out.
 
-That includes pictures: `@docs/arch.svg` is how you show one an image, and naming one is
-what tells the router the task is multimodal — a prompt that *points* at a picture rather
-than describing it would otherwise route to whoever was cheapest. Ducky never opens the
-file; the provider does, which is the right place for it.
+A path mention remains ordinary text. To send actual image data, use **Ctrl+V** in a
+local desktop terminal. Ducky reads an image before falling back to clipboard text,
+saves a private PNG beside its ledger, and adds a visible image chip to the draft.
+Backspace/Delete removes the chip as one edit; Ctrl+Z/Ctrl+Y undo and redo it. An image
+can be sent on its own or with a question, and remains attached when queued or stashed.
+Only intact chips send images, so deleting or editing one removes its attachment.
 
-There is no attach-an-image. A terminal does not hand a program image data, and reading the
-system clipboard instead would assume Ducky is running on the same machine as the user —
-so clipboard images cannot be assumed to be available over SSH.
+Claude and Codex receive structured image inputs. Modern Vibe ACP supports images when
+its handshake advertises that capability; unsupported versions fail clearly before the
+prompt is sent. Attachments are recorded with conversation turns for future provider
+handover. Clipboard reads do not reach the user's desktop over SSH or terminal
+multiplexers, so Ducky reports that limitation instead of reading another machine's
+clipboard. Ordinary terminal text paste continues to work there.
+
+`ui/clipboard.rs` · `ui/paste.rs` · Key: `Ctrl+V`
 
 `ui/mention.rs` · Key: `@`, then `Tab`
 
@@ -606,6 +613,15 @@ one that is what Ctrl+Z means. `Ctrl+O` and `Ctrl+X` hand the terminal over; `Ct
 leaves.
 
 `ui/notify.rs` (`set_title`) · Keys: `Ctrl+Z` is undo, not suspend
+
+Returning to the terminal window repaints the current input surface and restores
+its caret without a keypress. Window focus never changes keyboard ownership: a
+panel or provider-session selector stays selected, and the draft and its cursor
+position are preserved. Focus reporting is enabled while Ducky owns the terminal,
+released for native CLIs and editors, then restored on return. This depends on
+the terminal supporting focus reports.
+
+`ui/screen.rs`, `ui/mouse.rs`, `ui/mod.rs`, `ui/chat.rs` · `tests/e2e_focus.rs`
 
 ### 6.12 Change the palette without restarting
 `/theme` flips between the dark and light appearance and the next frame is in it;

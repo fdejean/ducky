@@ -17,6 +17,7 @@ pub(super) enum Entry {
     /// record that did not say — see [`crate::session::Turn::at`].
     User {
         text: String,
+        images: Vec<crate::provider::ImageAttachment>,
         at: Option<DateTime<Utc>>,
         /// Which turn of the conversation this prompt started, once one was
         /// recorded for it.
@@ -39,6 +40,7 @@ impl Entry {
     pub(super) fn sent(text: impl Into<String>) -> Self {
         Entry::User {
             text: text.into(),
+            images: Vec::new(),
             at: Some(Utc::now()),
             turn: None,
         }
@@ -731,7 +733,7 @@ impl<'a> App<'a> {
                     Style::default().fg(theme().warning),
                 ));
             }
-            Entry::User { text, at, turn } => {
+            Entry::User { text, at, turn, .. } => {
                 let mut header = vec![Span::styled(
                     "you",
                     Style::default()
@@ -1090,6 +1092,7 @@ mod tests {
         app.entries.push(Entry::sent("asked just now"));
         app.entries.push(Entry::User {
             text: "restored from a store that did not say".into(),
+            images: Vec::new(),
             at: None,
             turn: None,
         });

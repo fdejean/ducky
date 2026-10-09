@@ -146,8 +146,8 @@ pub(super) fn finish(
 #[async_trait]
 pub trait InteractiveTransport: Send + Sync {
     /// `interactions` is not optional here, unlike on [`RunRequest`]. A turn with
-    /// nobody to answer its questions has no reason to pay for this transport,
-    /// and [`transport_for`] is only consulted when a mailbox exists.
+    /// nobody to answer receives a closed mailbox that declines questions.
+    /// Structured image input also uses this transport for read-only reviewers.
     async fn run_turn(
         &self,
         command: &str,

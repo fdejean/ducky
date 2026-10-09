@@ -15,6 +15,8 @@
 //! asked a terminal for:
 //!
 //! * [`Screen::render`] — every frame, from six call sites;
+//! * [`Screen::focus_gained`] — repaint the current input owner's caret when
+//!   the terminal window receives focus again;
 //! * [`Screen::suspend`] / [`Screen::resume`] — the two moments Ducky hands the
 //!   screen to another full-screen program (`$EDITOR`, a provider's own CLI) and
 //!   takes it back;
@@ -43,6 +45,12 @@ pub(crate) trait Screen {
     /// Paint one frame. The closure is `&mut dyn FnMut` rather than `FnOnce`
     /// because a trait object cannot take an unsized `FnOnce` by value.
     fn render(&mut self, draw: &mut dyn FnMut(&mut Frame)) -> std::io::Result<()>;
+
+    /// Reassert the frame's cursor after returning to the terminal window.
+    /// Drawing explicitly shows or hides it according to the current input owner.
+    fn focus_gained(&mut self, draw: &mut dyn FnMut(&mut Frame)) -> std::io::Result<()> {
+        self.render(draw)
+    }
 
     /// Give the screen back to the shell, before another full-screen program
     /// takes stdin.
@@ -122,6 +130,7 @@ pub struct TestScreen {
     /// How many times the screen was handed to another program and taken back.
     pub suspends: usize,
     pub resumes: usize,
+    pub focus_restores: usize,
     pub native_handoffs: Vec<(crate::ProviderId, String)>,
     /// Painted frames, including those produced inside a running turn.
     pub frames: Vec<String>,
@@ -138,6 +147,7 @@ impl TestScreen {
                 .expect("a TestBackend cannot fail to initialise"),
             suspends: 0,
             resumes: 0,
+            focus_restores: 0,
             native_handoffs: Vec::new(),
             frames: Vec::new(),
             pending: Vec::new(),
@@ -162,6 +172,16 @@ impl TestScreen {
     /// how a test reaches a turn that is genuinely in flight.
     pub fn queue_event_after(&mut self, reads: usize, event: Event) {
         self.pending.push((reads, event));
+    }
+
+    /// Simulate a terminal-side cursor change without updating Ratatui's state.
+    pub fn hide_cursor_externally(&mut self) {
+        use ratatui::backend::Backend;
+        self.terminal.backend_mut().hide_cursor().unwrap();
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.terminal.backend().cursor_visible()
     }
 
     /// The last painted frame, as the plain lines it would put on screen with
@@ -199,6 +219,11 @@ impl TestScreen {
 
 #[cfg(any(test, feature = "harness"))]
 impl Screen for TestScreen {
+    fn focus_gained(&mut self, draw: &mut dyn FnMut(&mut Frame)) -> std::io::Result<()> {
+        self.focus_restores += 1;
+        self.render(draw)
+    }
+
     fn capture_native_handoff(&mut self, provider: crate::ProviderId, native_id: &str) -> bool {
         self.native_handoffs.push((provider, native_id.to_owned()));
         true

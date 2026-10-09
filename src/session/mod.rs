@@ -22,10 +22,10 @@
 use crate::{
     agent::tree::{AgentRun, RunRole},
     history::{ChatMessage, ChatRole, ChatTranscript, TRANSCRIPT_PREAMBLE},
-    provider::ProviderId,
     provider::approval::ApprovalMode,
     provider::catalog::SelectionMode,
     provider::metadata::ModelIdentity,
+    provider::{ImageAttachment, ProviderId},
     rewind::Changes,
     routing::ReviewMode,
 };
@@ -47,6 +47,8 @@ const REPLAYED_TURNS: usize = 20;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub prompt: String,
+    #[serde(default)]
+    pub images: Vec<ImageAttachment>,
     #[serde(default)]
     pub runs: Vec<AgentRun>,
     /// When the prompt was sent.
@@ -79,6 +81,7 @@ impl Turn {
     pub fn new(prompt: String, runs: Vec<AgentRun>) -> Self {
         Self {
             prompt,
+            images: Vec::new(),
             runs,
             at: None,
             changes: None,
@@ -90,6 +93,7 @@ impl Turn {
     pub fn sent(prompt: String, runs: Vec<AgentRun>, at: Option<DateTime<Utc>>) -> Self {
         Self {
             prompt,
+            images: Vec::new(),
             runs,
             at: at.or_else(|| Some(Utc::now())),
             changes: None,
@@ -185,6 +189,7 @@ fn compact(title: &str) -> String {
 /// Anyone else is told the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Continuation {
+    pub images: Vec<ImageAttachment>,
     /// The prompt to send.
     pub prompt: String,
     /// The provider-native session to continue, when there is one to continue.
@@ -527,10 +532,21 @@ impl Conversation {
         .flatten();
         match resumable {
             Some(session_id) => Continuation {
+                images: Vec::new(),
                 prompt: input.to_owned(),
                 resume: Some(session_id.to_owned()),
             },
             None => Continuation {
+                images: self
+                    .turns
+                    .iter()
+                    .rev()
+                    .take(REPLAYED_TURNS)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .flat_map(|turn| turn.images.iter().cloned())
+                    .collect(),
                 prompt: self.replay(input),
                 resume: None,
             },
@@ -543,6 +559,7 @@ impl Conversation {
     /// reads a chat Ducky continued, so a replayed conversation is not mistaken
     /// for something the user typed.
     fn replay(&self, input: &str) -> String {
+        let mut image_index = 1;
         let prior = self
             .turns
             .iter()
@@ -555,6 +572,11 @@ impl Conversation {
                 let mut lines = Vec::new();
                 if !turn.prompt.is_empty() {
                     lines.push(format!("User: {}", turn.prompt));
+                }
+                if !turn.images.is_empty() {
+                    let end = image_index + turn.images.len() - 1;
+                    lines.push(format!("Images attached to this user message: image blocks {image_index} through {end}, in order."));
+                    image_index = end + 1;
                 }
                 if let Some(answer) = turn.answer() {
                     let text = answer.root.text();
@@ -777,6 +799,37 @@ mod tests {
         );
         assert_ne!(forked.id, conversation.id);
         assert_eq!(conversation.turns.len(), 3, "the original is untouched");
+    }
+
+    #[test]
+    fn image_attachments_survive_persistence_and_provider_handover() {
+        let mut conversation = conversation();
+        answered(
+            &mut conversation,
+            "describe [image 1]",
+            ProviderId::Claude,
+            "one",
+        );
+        let image = ImageAttachment {
+            path: "/fixture/image.png".into(),
+            media_type: "image/png".into(),
+        };
+        conversation.turns[0].images.push(image.clone());
+        let loaded: Conversation =
+            serde_json::from_str(&serde_json::to_string(&conversation).unwrap()).unwrap();
+        assert!(
+            loaded
+                .continue_with(ProviderId::Claude, "continue")
+                .images
+                .is_empty(),
+            "resuming already holds prior images"
+        );
+        assert_eq!(
+            loaded.continue_with(ProviderId::Codex, "continue").images,
+            vec![image]
+        );
+        let old: Turn = serde_json::from_value(serde_json::json!({"prompt":"legacy"})).unwrap();
+        assert!(old.images.is_empty());
     }
 
     /// **The whole of what makes a fork a fork.** The provider's own session

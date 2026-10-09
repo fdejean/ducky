@@ -34,6 +34,31 @@ pub(super) struct Pasted {
     lines: usize,
 }
 
+/// Durable image identity; chips in drafts and queues refer to this registry.
+pub(super) struct ImagePaste {
+    chip: String,
+    image: crate::provider::ImageAttachment,
+}
+
+fn png_image(width: usize, height: usize, rgba: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4));
+    anyhow::ensure!(
+        width > 0 && height > 0 && expected == Some(rgba.len()) && rgba.len() <= 32 * 1024 * 1024,
+        "Clipboard image is invalid or exceeds the 32 MiB pixel limit"
+    );
+    let mut bytes = Vec::new();
+    {
+        let mut encoder =
+            png::Encoder::new(&mut bytes, u32::try_from(width)?, u32::try_from(height)?);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(rgba)?;
+    }
+    Ok(bytes)
+}
+
 /// A paste of more lines than the composer can show at once collapses to a chip.
 /// Anything shorter stays text: a chip standing in for lines that would have
 /// fitted on the screen is a chip in the way.
@@ -120,6 +145,7 @@ impl<'a> App<'a> {
         if self.diff.is_some()
             || self.interaction_dialog.is_some()
             || self.trust_dialog.is_some()
+            || self.workspace_dialog.is_some()
             || self.resume_picker.is_some()
             || self.panel.is_some()
             || self.composer_focus == ComposerFocus::Queued
@@ -130,6 +156,170 @@ impl<'a> App<'a> {
         // gives way to anything typed. A paste is typing.
         self.composer_focus = ComposerFocus::Input;
         self.paste(text);
+    }
+
+    /// Ctrl+V is shared by idle and streaming composer readers.
+    pub(super) fn paste_clipboard(&mut self) {
+        if self.diff.is_some()
+            || self.interaction_dialog.is_some()
+            || self.trust_dialog.is_some()
+            || self.workspace_dialog.is_some()
+            || self.resume_picker.is_some()
+            || self.panel.is_some()
+            || self.composer_focus == ComposerFocus::Queued
+        {
+            return;
+        }
+        let contents = if self.clipboard_reads {
+            clipboard::read()
+        } else {
+            self.clipboard_paste
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("No fixture clipboard contents"))
+        };
+        let result = contents.and_then(|contents| match contents {
+            clipboard::Paste::Text(text) => {
+                self.paste_event(text);
+                Ok(())
+            }
+            clipboard::Paste::Image {
+                width,
+                height,
+                rgba,
+            } => self.paste_image(width, height, &rgba),
+        });
+        if let Err(error) = result {
+            self.toast(
+                ToastLevel::Warning,
+                format!("Cannot paste clipboard: {error}"),
+            );
+        }
+    }
+
+    fn paste_image(&mut self, width: usize, height: usize, rgba: &[u8]) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let bytes = png_image(width, height, rgba)?;
+        anyhow::ensure!(
+            bytes.len() <= 5 * 1024 * 1024,
+            "Clipboard image exceeds the 5 MiB encoded image limit"
+        );
+        let directory = self.orchestrator.attachment_directory();
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let digest = Sha256::digest(&bytes);
+        let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = directory.join(format!("{name}.png"));
+        // Publish a complete private file atomically; a failed write leaves the draft intact.
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.persist(&path).map_err(|error| error.error)?;
+        let chip = format!(
+            "[#{} image {}×{}]",
+            self.image_pastes.len() + 1,
+            width,
+            height
+        );
+        self.composer_focus = ComposerFocus::Input;
+        self.insert_chunk(&chip);
+        self.image_pastes.push(ImagePaste {
+            chip,
+            image: crate::provider::ImageAttachment {
+                path,
+                media_type: "image/png".into(),
+            },
+        });
+        self.toast(
+            ToastLevel::Info,
+            "Image attached · Backspace removes it · Ctrl+Z undoes",
+        );
+        Ok(())
+    }
+
+    /// Only intact chips attach images. Editing or deleting a chip removes its input.
+    pub(super) fn expand_images(
+        &self,
+        text: &str,
+    ) -> (String, Vec<crate::provider::ImageAttachment>) {
+        let mut expanded = String::with_capacity(text.len());
+        let mut remaining = text;
+        let mut images = Vec::new();
+        while let Some((offset, pasted)) = self
+            .image_pastes
+            .iter()
+            .filter_map(|pasted| remaining.find(&pasted.chip).map(|offset| (offset, pasted)))
+            .min_by_key(|(offset, _)| *offset)
+        {
+            expanded.push_str(&remaining[..offset]);
+            images.push(pasted.image.clone());
+            expanded.push_str(&format!("[image {}]", images.len()));
+            remaining = &remaining[offset + pasted.chip.len()..];
+        }
+        expanded.push_str(remaining);
+        (expanded, images)
+    }
+
+    pub(super) fn retry_image_chips(&mut self, text: String) -> String {
+        let images = self
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::User { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.image_chips(text, &images)
+    }
+
+    pub(super) fn image_chips(
+        &mut self,
+        text: String,
+        images: &[crate::provider::ImageAttachment],
+    ) -> String {
+        let mut text = text;
+        for (index, image) in images.iter().cloned().enumerate() {
+            // Each occurrence is distinct even if its pixels match another image.
+            let chip = format!("[#{} image]", self.image_pastes.len() + 1);
+            self.image_pastes.push(ImagePaste {
+                chip: chip.clone(),
+                image,
+            });
+            let marker = format!("[image {}]", index + 1);
+            if text.contains(&marker) {
+                text = text.replace(&marker, &chip);
+            } else {
+                text.push(' ');
+                text.push_str(&chip);
+            }
+        }
+        text
+    }
+
+    /// Delete an image chip as one undoable edit when the caret touches it.
+    pub(super) fn remove_image_chip(&mut self, backwards: bool) -> bool {
+        let range = self.image_pastes.iter().find_map(|image| {
+            self.input
+                .match_indices(&image.chip)
+                .find_map(|(byte, chip)| {
+                    let start = self.input[..byte].chars().count();
+                    let end = start + chip.chars().count();
+                    ((backwards && self.cursor > start && self.cursor <= end)
+                        || (!backwards && self.cursor >= start && self.cursor < end))
+                        .then_some((start, end))
+                })
+        });
+        if let Some((start, end)) = range {
+            let mut input = self.input.clone();
+            input.replace_range(char_byte(&input, start)..char_byte(&input, end), "");
+            self.set_draft(input);
+            self.cursor = start;
+            return true;
+        }
+        false
     }
 
     /// The draft as it will be sent: every chip replaced by the paste behind it.
@@ -196,8 +386,12 @@ impl<'a> App<'a> {
     /// kept in, for the same reason: a row knows nothing about either.
     pub(super) fn chip_ranges(&self, text: &str) -> Vec<(usize, usize)> {
         let mut ranges = Vec::new();
-        for paste in &self.pastes {
-            let chip = placeholder(paste.id, paste.lines);
+        let chips = self
+            .pastes
+            .iter()
+            .map(|paste| placeholder(paste.id, paste.lines))
+            .chain(self.image_pastes.iter().map(|image| image.chip.clone()));
+        for chip in chips {
             let mut searched = 0;
             while let Some(found) = text[searched..].find(&chip) {
                 let start = text[..searched + found].chars().count();

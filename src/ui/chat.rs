@@ -43,6 +43,8 @@ pub(super) enum ChatWait {
 /// The message a trust question interrupted, ready to be resent once answered.
 pub(super) struct PendingPrompt {
     pub(super) input: String,
+    pub(super) images: Vec<crate::provider::ImageAttachment>,
+    pub(super) draft: String,
 }
 impl<'a> App<'a> {
     pub(super) async fn submit(&mut self, screen: &mut dyn Screen) -> Result<()> {
@@ -63,7 +65,9 @@ impl<'a> App<'a> {
         // than in `submit` so that a message queued behind a running turn keeps
         // its chip until the moment it is sent, and can be taken back into the
         // composer (Ctrl+Q) as the user left it.
+        let draft = input.clone();
         let input = self.expand_pastes(&input);
+        let (input, images) = self.expand_images(&input);
         if input.is_empty() {
             return Ok(());
         }
@@ -79,8 +83,8 @@ impl<'a> App<'a> {
             {
                 Ok(selection) => self.conversation.selection = selection,
                 Err(reason) => {
-                    self.input = input;
-                    self.cursor = self.input.len();
+                    self.cursor = draft.chars().count();
+                    self.input = draft;
                     self.status_card("Provider selection conflict", reason);
                     return Ok(());
                 }
@@ -96,12 +100,28 @@ impl<'a> App<'a> {
         // answer once the turn ends and the scroll resets.
         self.transcript_selection.borrow_mut().take();
         self.scroll = ScrollState::Follow;
-        self.entries.push(Entry::sent(input.clone()));
+        let mut entry = Entry::sent(input.clone());
+        if let Entry::User {
+            images: attachments,
+            ..
+        } = &mut entry
+        {
+            *attachments = images.clone();
+        }
+        self.entries.push(entry);
         // The prompt itself is not built here. Whether the lead is resumed or
         // handed the conversation as text depends on which provider ends up
         // serving the turn, and that is not known until it is routed — nor
         // final, if the first one turns out to be out of quota.
-        self.send(PendingPrompt { input }, screen).await
+        self.send(
+            PendingPrompt {
+                input,
+                images,
+                draft,
+            },
+            screen,
+        )
+        .await
     }
 
     /// Send the next message queued while a turn was running, now that the
@@ -159,11 +179,14 @@ impl<'a> App<'a> {
         // checkpoint for a turn that never happened is a checkpoint that goes
         // stale waiting.
         self.checkpoint = rewind::checkpoint(&self.cwd).await;
-        match self.wait_for_chat(pending.input.clone(), screen).await? {
+        match self
+            .wait_for_chat(pending.input.clone(), &pending.images, screen)
+            .await?
+        {
             ChatWait::Finished(result) if result.is_ok() => {
                 let result = (*result)?;
                 self.capture_changes().await;
-                self.finish_chat(result, pending.input, first_entry);
+                self.finish_chat(result, pending.input, &pending.images, first_entry);
                 self.notify_turn_ended(started, "finished");
             }
             ChatWait::Finished(result) => {
@@ -182,6 +205,9 @@ impl<'a> App<'a> {
                         }
                     }
                     None => {
+                        if !pending.images.is_empty() && self.input.is_empty() {
+                            self.set_draft(pending.draft);
+                        }
                         // The card says what to do about it, not only what went
                         // wrong. A failure whose only remedy is retyping the prompt
                         // is a failure that reads as a dead end, and moving the work
@@ -205,7 +231,7 @@ impl<'a> App<'a> {
                 // The streaming future (and its process group) has been dropped
                 // before a native CLI is allowed to resume the same writer.
                 self.capture_changes().await;
-                self.record_turn(pending.input, first_entry);
+                self.record_turn(pending.input, &pending.images, first_entry);
                 self.activity = "Native CLI takeover · streaming request stopped".into();
                 self.status_card("Opening provider CLI", "Stopped the streaming request and saved its progress. Continue the task in the provider CLI; Ctrl-B returns to Ducky.");
                 if let Some(index) = self.provider_sessions().iter().position(|session| {
@@ -261,7 +287,13 @@ impl<'a> App<'a> {
     /// bookkeeping that only the completed run can settle: the model the
     /// provider actually used, its quota, its tokens, and the session id needed
     /// to resume it.
-    pub(super) fn finish_chat(&mut self, result: ChatResult, input: String, first_entry: usize) {
+    pub(super) fn finish_chat(
+        &mut self,
+        result: ChatResult,
+        input: String,
+        images: &[crate::provider::ImageAttachment],
+        first_entry: usize,
+    ) {
         let requested = &result.primary_model.id;
         let streamed = self.entries[first_entry..].iter().rev().find_map(|entry| {
             if let Entry::Run(run) = entry
@@ -358,7 +390,7 @@ impl<'a> App<'a> {
             "request complete"
         }
         .into();
-        self.record_turn(input, first_entry);
+        self.record_turn(input, images, first_entry);
         self.prewarm_session(self.session_selection);
     }
 
@@ -383,7 +415,12 @@ impl<'a> App<'a> {
     /// provider's output: the tree the user watched being drawn — its tools, its
     /// sub-agents, its tokens — *is* the turn, and a restored conversation should
     /// show the same one rather than a summary of it.
-    pub(super) fn record_turn(&mut self, input: String, first_entry: usize) {
+    pub(super) fn record_turn(
+        &mut self,
+        input: String,
+        images: &[crate::provider::ImageAttachment],
+        first_entry: usize,
+    ) {
         let runs = self.entries[first_entry.min(self.entries.len())..]
             .iter()
             .filter_map(|entry| match entry {
@@ -404,6 +441,7 @@ impl<'a> App<'a> {
         });
         let index = self.conversation.turns.len();
         let mut turn = Turn::sent(input, runs, at);
+        turn.images = images.to_vec();
         turn.changes = self.changed.take();
         self.conversation.record(turn);
         // Tell the prompt which turn it started. Nothing else can work this out
@@ -477,6 +515,7 @@ impl<'a> App<'a> {
     pub(super) async fn wait_for_chat(
         &mut self,
         input: String,
+        images: &[crate::provider::ImageAttachment],
         screen: &mut dyn Screen,
     ) -> Result<ChatWait> {
         let mut conversation = self.conversation.clone();
@@ -485,7 +524,7 @@ impl<'a> App<'a> {
             let first_entry = self.entries.len();
             conversation.approval = self.conversation.approval;
             match self
-                .wait_for_chat_attempt(&conversation, &prompt, screen)
+                .wait_for_chat_attempt(&conversation, &prompt, images, screen)
                 .await?
             {
                 outcome @ (ChatWait::Finished(_) | ChatWait::Cancelled | ChatWait::Handoff(_)) => {
@@ -501,6 +540,8 @@ impl<'a> App<'a> {
                             _ => None,
                         })
                         .collect();
+                    // Current attachments stay on the pending request; adding them
+                    // to this ephemeral replay snapshot would send them twice.
                     conversation.record(Turn::new(prompt, runs));
                     prompt = format!(
                         "Continue this task under the newly selected approval mode: {input}\n\n\
@@ -523,6 +564,7 @@ impl<'a> App<'a> {
         &mut self,
         conversation: &Conversation,
         input: &str,
+        images: &[crate::provider::ImageAttachment],
         screen: &mut dyn Screen,
     ) -> Result<ChatWait> {
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
@@ -530,6 +572,7 @@ impl<'a> App<'a> {
         self.interaction_responses = Some(interaction_tx);
         let request = self.orchestrator.chat(
             ChatRequest::new(conversation, input)
+                .images(images)
                 .narrated(progress_tx)
                 .interactive(Arc::new(tokio::sync::Mutex::new(interaction_rx))),
         );
@@ -945,6 +988,7 @@ impl<'a> App<'a> {
                 // The run loop redraws on every tick, so the new size reaches the
                 // screen without a redraw here.
                 Event::Resize(columns, rows) => self.resize((columns, rows)),
+                Event::FocusGained => self.focus_gained(screen)?,
                 Event::Mouse(mouse) => {
                     if let super::mouse::MouseAction::SubmitModel = self.mouse(mouse)
                         && let Some(index) = self.submit_running(screen).await

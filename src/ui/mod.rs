@@ -493,6 +493,9 @@ struct App<'a> {
     /// What is held is what the user pasted, which their terminal had in memory
     /// anyway.
     pastes: Vec<Pasted>,
+    image_pastes: Vec<paste::ImagePaste>,
+    clipboard_paste: Option<clipboard::Paste>,
+    clipboard_reads: bool,
     /// The working directory's files, relative to it, for completing an
     /// `@`-mention. Rebuilt each time an `@` is typed and never otherwise: it
     /// answers "what could be completed", which is a question nobody is asking
@@ -720,6 +723,9 @@ impl<'a> App<'a> {
             queued: Vec::new(),
             composer_hint: composer::random_hint(),
             pastes: Vec::new(),
+            image_pastes: Vec::new(),
+            clipboard_paste: None,
+            clipboard_reads: !cfg!(test),
             files: Vec::new(),
             measured: RefCell::default(),
             focused: None,
@@ -779,6 +785,10 @@ impl<'a> App<'a> {
         expired
     }
 
+    fn focus_gained(&mut self, screen: &mut dyn Screen) -> std::io::Result<()> {
+        screen.focus_gained(&mut |frame| self.draw(frame))
+    }
+
     async fn run(mut self, screen: &mut dyn Screen) -> Result<ExitReceipt> {
         self.refresh_status();
         screen.render(&mut |frame| self.draw(frame))?;
@@ -826,6 +836,7 @@ impl<'a> App<'a> {
                         mouse::MouseAction::Redraw => redraw = true,
                         mouse::MouseAction::Ignore => {}
                     },
+                    Event::FocusGained => self.focus_gained(screen)?,
                     _ => {}
                 }
                 if self.quit {

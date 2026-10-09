@@ -116,6 +116,19 @@ and what gets sent is the whole thing either way. Type `@` to name a file — `@
 `src/main.rs` — and it lights up only once the file is really there, so a typo is yours to
 catch rather than the agent's to report back.
 
+
+In a local desktop terminal, **Ctrl+V** attaches a clipboard image as a visible draft chip,
+with text as the fallback. Backspace removes the image; Ctrl+Z and Ctrl+Y undo and redo.
+Images stay with stashed or queued drafts and saved conversations. Claude, Codex and
+modern Vibe ACP receive image inputs; older Vibe versions that do not advertise image
+support report an error. Clipboard reads are unavailable over SSH or inside tmux/screen;
+use terminal text paste there. Private PNG attachments are stored beside Ducky's ledger.
+Images over 5 MiB or the decoded-memory limit are rejected before a provider request.
+Returning to the terminal window repaints the current input surface and restores its
+caret, without switching keyboard focus away from a panel or provider-session selector.
+See the [manual verification checklist](docs/ui-verification.md) for image, cursor and
+layout checks.
+
 ```text
 @                   Name a file; Tab completes it from the repo
 Alt+Enter           Add a line without sending
@@ -127,6 +140,7 @@ Ctrl+A / Ctrl+E     Jump to the start / end of the line
 Ctrl+Z / Ctrl+Y     Undo / redo the prompt
 Ctrl+X              Write the prompt in $VISUAL / $EDITOR
 Ctrl+T              Show a large paste in full, or fold it back up
+Ctrl+V              Paste a clipboard image or text into the draft
 Ctrl+Q              Manage the messages queued behind a running turn
 Up                  Recall a previous prompt, from an empty box
 F1                  Every command and key

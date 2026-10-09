@@ -105,6 +105,7 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("Ctrl+A / Ctrl+E", "Jump to the start / end of the line"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo the prompt"),
     ("Ctrl+T", "Show a large paste in full, or fold it back up"),
+    ("Ctrl+V", "Paste a clipboard image or text into the draft"),
     ("Alt+↑/↓", "Jump to the previous / next message"),
     ("Ctrl+↑/↓", "Scroll the transcript one line"),
     ("PgUp/PgDn", "Scroll the transcript half a screen"),
@@ -752,7 +753,10 @@ impl<'a> App<'a> {
                     .iter()
                     .rposition(|entry| matches!(entry, Entry::User { .. }))
             });
-        let Some(Entry::User { text, turn, .. }) = at.map(|index| &self.entries[index]) else {
+        let Some(Entry::User {
+            text, turn, images, ..
+        }) = at.map(|index| &self.entries[index])
+        else {
             self.status_card(
                 "Nothing to fork",
                 "No prompt has been sent in this conversation yet.",
@@ -769,6 +773,7 @@ impl<'a> App<'a> {
             return;
         };
         let text = text.clone();
+        let images = images.clone();
 
         // The original is already saved and stays in `/resume`; this writes the
         // branch down beside it rather than in place of it.
@@ -807,6 +812,7 @@ impl<'a> App<'a> {
             .unwrap_or_default();
         self.entries = entries_of(&self.conversation);
         self.save_conversation();
+        let text = self.image_chips(text, &images);
         self.set_draft(text);
         self.focused = None;
         self.transcript_selection.borrow_mut().take();
@@ -863,6 +869,7 @@ impl<'a> App<'a> {
                 }
             },
         }
+        let prompt = self.retry_image_chips(prompt);
         self.queued.push(Pending::queued(prompt));
         self.status = format!("retrying on {}", self.selection_label());
     }

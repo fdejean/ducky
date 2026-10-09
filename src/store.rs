@@ -136,6 +136,7 @@ pub struct DuckyStatistics {
 
 pub struct Store {
     connection: Connection,
+    attachment_directory: PathBuf,
 }
 
 impl Store {
@@ -148,6 +149,10 @@ impl Store {
     }
 
     pub fn open_at(path: PathBuf) -> Result<Self> {
+        let attachment_directory = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("attachments");
         let connection = Connection::open(path)?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -165,7 +170,15 @@ impl Store {
             CREATE INDEX IF NOT EXISTS conversations_by_directory
               ON conversations (cwd, updated_at DESC);",
         )?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            attachment_directory,
+        })
+    }
+
+    /// Managed attachment storage beside this store, including isolated fixtures.
+    pub fn attachment_directory(&self) -> PathBuf {
+        self.attachment_directory.clone()
     }
 
     pub fn create_session(

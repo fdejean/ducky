@@ -26,6 +26,42 @@ enum Destination {
     Terminal,
 }
 
+/// Clipboard contents, owned before the desktop connection is released.
+#[derive(Clone)]
+pub(super) enum Paste {
+    Text(String),
+    Image {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+}
+
+/// Read images before text: some desktops offer both for the same image.
+/// Remote clipboard reads cannot reach the user's desktop through OSC 52.
+pub(super) fn read() -> Result<Paste> {
+    anyhow::ensure!(
+        destination(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            == Destination::Desktop,
+        "Clipboard image paste is available in a local desktop terminal. Paste text through your terminal remotely."
+    );
+    DESKTOP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(arboard::Clipboard::new()?);
+        }
+        let clipboard = slot.as_mut().expect("initialized clipboard");
+        if let Ok(image) = clipboard.get_image() {
+            return Ok(Paste::Image {
+                width: image.width,
+                height: image.height,
+                rgba: image.bytes.into_owned(),
+            });
+        }
+        Ok(Paste::Text(clipboard.get_text()?))
+    })
+}
+
 /// Remote sessions and multiplexers must target the terminal's clipboard.
 /// The lookup is injected so routing tests never inspect or mutate host state.
 fn destination(mut present: impl FnMut(&str) -> bool) -> Destination {

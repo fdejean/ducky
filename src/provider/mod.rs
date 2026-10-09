@@ -125,11 +125,110 @@ pub struct AgentOutput {
     pub exit_code: Option<i32>,
 }
 
+/// An image stored locally by Ducky and sent as structured provider input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub path: PathBuf,
+    pub media_type: String,
+}
+
+impl ImageAttachment {
+    /// Read bounded local input before a provider request is spent.
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let file = fs::File::open(&self.path)
+            .with_context(|| format!("reading image attachment {}", self.path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(5 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= 5 * 1024 * 1024,
+            "Image attachment exceeds 5 MiB: {}",
+            self.path.display()
+        );
+        anyhow::ensure!(
+            self.media_type == "image/png",
+            "Unsupported image attachment type {}; paste a PNG image",
+            self.media_type
+        );
+        let decoder = png::Decoder::new_with_limits(
+            std::io::Cursor::new(&bytes),
+            png::Limits {
+                bytes: 32 * 1024 * 1024,
+            },
+        );
+        let mut reader = decoder
+            .read_info()
+            .context("Invalid or unsupported PNG image attachment")?;
+        let size = reader
+            .output_buffer_size()
+            .context("Image dimensions exceed supported limits")?;
+        anyhow::ensure!(
+            size <= 32 * 1024 * 1024,
+            "Decoded image attachment exceeds 32 MiB"
+        );
+        let mut decoded = vec![0; size];
+        reader
+            .next_frame(&mut decoded)
+            .context("Invalid or truncated PNG image attachment")?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn image_attachment_rejects_missing_wrong_type_and_oversized_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("image.png");
+    let image = ImageAttachment {
+        path: path.clone(),
+        media_type: "image/png".into(),
+    };
+    assert!(image.bytes().is_err());
+    fs::write(&path, b"pretending to be an image").unwrap();
+    assert!(
+        image
+            .bytes()
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid or unsupported")
+    );
+    fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+    assert!(
+        image.bytes().is_err(),
+        "a PNG signature without image data is malformed"
+    );
+    fs::write(&path, vec![0; 5 * 1024 * 1024 + 1]).unwrap();
+    assert!(
+        image
+            .bytes()
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds 5 MiB")
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_image() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255, 0, 0, 255])
+            .unwrap();
+    }
+    bytes
+}
+
 /// One provider invocation. `resume` continues an existing provider-native
 /// conversation instead of starting a new one.
 #[derive(Debug, Clone)]
 pub struct RunRequest<'a> {
     pub prompt: &'a str,
+    pub images: &'a [ImageAttachment],
     pub cwd: &'a Path,
     pub review: bool,
     pub model: Option<&'a str>,
@@ -147,6 +246,7 @@ impl<'a> RunRequest<'a> {
     pub fn new(prompt: &'a str, cwd: &'a Path) -> Self {
         Self {
             prompt,
+            images: &[],
             cwd,
             review: false,
             model: None,
@@ -155,6 +255,11 @@ impl<'a> RunRequest<'a> {
             approval: ApprovalMode::default(),
             interactions: None,
         }
+    }
+
+    pub fn images(mut self, images: &'a [ImageAttachment]) -> Self {
+        self.images = images;
+        self
     }
 
     /// The user vouched for this directory, so the provider may waive its own
@@ -370,17 +475,33 @@ impl AgentAdapter for CommandAdapter {
         request: RunRequest<'_>,
         events: Option<EventSink>,
     ) -> Result<AgentOutput> {
+        for image in request.images {
+            image.bytes()?;
+        }
         // A provider that can be asked something is run over the transport that
         // can carry the question — but only when somebody is there to answer.
         // `ducky run` has no mailbox, so it takes the ordinary one-shot path,
         // and so does every provider that cannot be asked at all.
-        if let Some(interactions) = request.interactions.clone()
+        // Structured images need the rich transport even for a read-only
+        // reviewer. A closed mailbox declines any unexpected interaction.
+        let interactions = request.interactions.clone().or_else(|| {
+            (!request.images.is_empty()).then(|| {
+                let (_, receiver) = mpsc::unbounded_channel();
+                Arc::new(AsyncMutex::new(receiver))
+            })
+        });
+        if let Some(interactions) = interactions
             && let Some(transport) = interactive::transport_for(self.id)
         {
             return transport
                 .run_turn(&self.config.command, request, events, interactions)
                 .await;
         }
+        anyhow::ensure!(
+            request.images.is_empty() || self.id == ProviderId::Codex,
+            "{} image attachments require a supported interactive transport; use Claude or Codex in Ducky",
+            self.id
+        );
         let started_at = SystemTime::now();
         let mut command = Command::new(&self.config.command);
         command
@@ -394,6 +515,9 @@ impl AgentAdapter for CommandAdapter {
             && let Some(model) = request.model
         {
             command.env("VIBE_ACTIVE_MODEL", model);
+        }
+        for image in request.images {
+            command.arg("--image").arg(&image.path);
         }
         let mut child = command
             .spawn()

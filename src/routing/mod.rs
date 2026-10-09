@@ -160,6 +160,7 @@ impl FromStr for ReviewMode {
 /// facts the policy needs.
 pub struct RouteRequest<'a> {
     pub prompt: &'a str,
+    pub has_images: bool,
     pub selection: &'a SelectionMode,
     pub catalog: &'a ModelCatalog,
     pub quota: &'a QuotaSnapshot,
@@ -180,12 +181,18 @@ impl<'a> RouteRequest<'a> {
     ) -> Self {
         Self {
             prompt,
+            has_images: false,
             selection,
             catalog,
             quota,
             policy,
             review: ReviewMode::default(),
         }
+    }
+
+    pub fn images(mut self, has_images: bool) -> Self {
+        self.has_images = has_images;
+        self
     }
 
     pub fn review(mut self, review: ReviewMode) -> Self {
@@ -203,7 +210,11 @@ pub fn route(
     statuses: &BTreeMap<ProviderId, ProviderStatus>,
     request: &RouteRequest<'_>,
 ) -> Option<RouteDecision> {
-    let kind = TaskKind::classify(request.prompt);
+    let kind = if request.has_images {
+        TaskKind::Multimodal
+    } else {
+        TaskKind::classify(request.prompt)
+    };
     let policy = request.policy;
     let scores = rank(
         policy,

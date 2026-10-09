@@ -383,6 +383,9 @@ pub async fn run_turn(
     events: Option<EventSink>,
     interactions: Option<InteractionReceiver>,
 ) -> Result<AgentOutput> {
+    for image in request.images {
+        image.bytes()?;
+    }
     let (approval_policy, sandbox) = policy(request.approval);
 
     // Asked before the app-server is even started, because a turn that cannot
@@ -437,7 +440,7 @@ pub async fn run_turn(
 
     let mut start = json!({
         "threadId": thread_id,
-        "input": [{"type": "text", "text": prompt}],
+        "input": image_input(&prompt, request.images),
         "approvalPolicy": approval_policy,
         "sandboxPolicy": sandbox,
     });
@@ -448,6 +451,32 @@ pub async fn run_turn(
     let turn_id = started.pointer("/turn/id").and_then(Value::as_str);
 
     pump(&mut session, &thread_id, turn_id, events, interactions).await
+}
+
+#[cfg(test)]
+#[test]
+fn image_input_uses_the_installed_local_image_schema() {
+    let image = crate::provider::ImageAttachment {
+        path: "/tmp/ducky-fixture.png".into(),
+        media_type: "image/png".into(),
+    };
+    assert_eq!(
+        image_input("describe", &[image]),
+        vec![
+            json!({"type":"text", "text":"describe"}),
+            json!({"type":"localImage", "path":"/tmp/ducky-fixture.png"})
+        ]
+    );
+}
+
+fn image_input(prompt: &str, images: &[crate::provider::ImageAttachment]) -> Vec<Value> {
+    let mut input = vec![json!({"type": "text", "text": prompt})];
+    input.extend(
+        images
+            .iter()
+            .map(|image| json!({"type": "localImage", "path": image.path})),
+    );
+    input
 }
 
 /// A resumed thread can announce its prior usage while startup replies are
