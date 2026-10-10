@@ -107,22 +107,41 @@ const VIBE = [
   "....SSSSSS.....",
 ];
 
-// Cursor: its cube, unfolded over a duckling. The logo's own greys, the white
-// face that tapers to a point, and the lighter fold running down from it.
+// Cursor: a black duckling, the same shape as its siblings, wearing the logo
+// where a wing would be. The rim is what lets a black duck show on a dark
+// pond. The logo is its own small sprite, drawn at half the duck's pixel size:
+// at the duck's own resolution six facets do not stay a cube, and at half of
+// it they do.
 const CURSOR = [
-  ".......WWWW....",
-  "......GGGGGG...",
-  "......GGGGKGWW.",
-  "......GGGGGGL..",
-  ".......DDDDD...",
-  "G....GGDDDDD...",
-  "GG..WWWWWWWWW..",
-  "DDDDDWWWWWLLD..",
-  ".DDDDDDWLLLDD..",
-  ".DDGGGGLLLDDD..",
-  "..GGGGGLLGGG...",
-  "...GGGGLGGG....",
-  "....GGGLGG.....",
+  ".......EEEE....",
+  "......EBBBBE...",
+  "......EBBBKBOO.",
+  "......EBBBBBo..",
+  ".......EBBBE...",
+  "E....EEBBBBE...",
+  "EE..EBBBBBBBE..",
+  "EBEEBBBBBBBBE..",
+  ".EBBBBBBBBBBE..",
+  ".EBBBBBBBBBBE..",
+  "..EBBBBBBBBE...",
+  "...EBBBBBBE....",
+  "....EEEEEE.....",
+];
+
+const CURSOR_CUBE = [
+  ".....G.....",
+  "...GGGDD...",
+  ".GGGGGDDDD.",
+  "WWWWWWWWWWW",
+  "DDWWWWWWWLD",
+  "DDDDWWWLLLD",
+  "DDDDDWLLLDD",
+  "DDDDGLLLLDD",
+  "DDGGGLLLGDD",
+  "GGGGGLLGGGG",
+  ".GGGGLLGGG.",
+  "...GGLGG...",
+  ".....L.....",
 ];
 
 const CHECK = [
@@ -202,7 +221,10 @@ const DUCKS = [
     label: "cursor",
     ink: "#c4c4c4",
     sprite: CURSOR,
-    pal: { W: "#ffffff", L: "#e3e3e3", G: "#939393", D: "#444444", K: "#000000", H: "#e3e3e3" },
+    // The greys are the icon's own. `at` is where its corner sits on the duck,
+    // in the duck's pixels; `zoom` is how its pixels compare with the duck's.
+    badge: { sprite: CURSOR_CUBE, pal: { W: "#ffffff", L: "#e3e3e3", G: "#939393", D: "#444444" }, at: [4, 5], zoom: 0.5 },
+    pal: { B: "#1e1f24", E: "#4a4b54", K: "#ffffff", O: "#ffffff", o: "#b9b9bd", H: "#e3e3e3" },
     ...SIDE,
   },
 ];
@@ -219,12 +241,13 @@ function dull(pal) {
 }
 
 // Left edge and pixel size of each duck: on the pond, then in the band above
-// the terminal. Mama leads, facing right.
+// the terminal. Mama leads, facing right. Every scale is an even number,
+// because one badge is drawn at half of it and half a pixel is a blur.
 const POND = { water: 628, scale: 8, x: { cursor: 184, vibe: 340, codex: 496, claude: 652, mama: 808 } };
-const BAND = { water: 124, scale: 5, depth: 40, x: { cursor: 28, vibe: 119, codex: 210, claude: 301, mama: 392 } };
+const BAND = { water: 124, scale: 6, depth: 40, x: { cursor: 24, vibe: 128, codex: 232, claude: 336, mama: 440 } };
 
 // The card GitHub shows when the repository is shared: the pond, still.
-const CARD = { water: 452, scale: 7, x: { cursor: 271, vibe: 410, codex: 549, claude: 688, mama: 827 } };
+const CARD = { water: 458, scale: 8, x: { cursor: 240, vibe: 390, codex: 540, claude: 690, mama: 840 } };
 
 // Where the family is: `k` runs from the pond (0) to the band (1).
 function between(k) {
@@ -551,6 +574,10 @@ function drawFamily(t, where) {
     const fade = asleep ? lerp(1, 0.75, span(t, state.since, state.since + 500)) : 1;
     const pal = asleep ? dull(duck.pal) : duck.pal;
     sprite(picture, pal, x, y, scale, fade);
+    if (duck.badge) {
+      const { sprite: mark, pal: inks, at, zoom } = duck.badge;
+      sprite(mark, asleep ? dull(inks) : inks, x + at[0] * scale, y + at[1] * scale, scale * zoom, fade);
+    }
     if (asleep && !duck.asleep) {
       // A closed eye, for a duck with no sleeping picture of its own.
       const [col, row] = duck.eye;
@@ -631,7 +658,7 @@ function drawFamily(t, where) {
     mono(16, 800);
     const label = `${who}!`;
     const width = Math.round(ctx.measureText(label).width) + 26;
-    const bx = BAND.x.mama + 62 - width;
+    const bx = BAND.x.mama + 12 * BAND.scale - width;
     const by = 6 - (1 - pop) * 4;
     ctx.globalAlpha = pop;
     ctx.fillStyle = C.text;
@@ -658,7 +685,7 @@ function drawCaption(t) {
     const inK = easeOut(span(t, from, from + 260));
     const outK = span(t, until - 160, until);
     ctx.globalAlpha = inK * (1 - outK);
-    const x = 558 + (1 - inK) * 14;
+    const x = 620 + (1 - inK) * 14;
     mono(27, 800);
     ctx.fillStyle = C.text;
     ctx.fillText(head, x, 70);
@@ -769,7 +796,7 @@ function renderSocial() {
   ctx.fillText(REACH, w / 2, 290);
   ctx.textAlign = "left";
   drawWater(0, CARD.water, h, 0, w);
-  drawFamily(0, { band: false, scale: CARD.scale, water: CARD.water, x: (id) => CARD.x[id], tag: 20, drop: 37 });
+  drawFamily(0, { band: false, scale: CARD.scale, water: CARD.water, x: (id) => CARD.x[id], tag: 21, drop: 40 });
   return { width: w, height: h };
 }
 

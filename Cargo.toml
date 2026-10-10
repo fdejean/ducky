@@ -8,8 +8,14 @@ repository = "https://github.com/fdejean/ducky"
 readme = "README.md"
 # The README's GIF, video and stills, and the scene that renders them. Megabytes
 # nobody building the crate needs; the README still finds them through
-# `repository`.
-exclude = ["assets/"]
+# `repository`. The provider logos stay: the answer header draws them.
+exclude = [
+    "assets/demo/",
+    "assets/ducky-demo.gif",
+    "assets/ducky-demo.mp4",
+    "assets/providers.png",
+    "assets/social-preview.png",
+]
 
 [[bin]]
 name = "ducky"
@@ -74,6 +80,7 @@ portable-pty = "0.9"
 png = "0.18"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+resvg = { version = "0.48.1", default-features = false }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

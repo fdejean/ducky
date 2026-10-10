@@ -78,7 +78,7 @@ moment, for checking a change without rendering all of it.
   identical.
 - **A duckling says which providers work.** Each is drawn after its CLI — the
   Claude Code mascot with a bill, Codex's blue cloud and prompt, Mistral's bands
-  and blocky M, Cursor's cube unfolded in its own greys — so these are the
+  and blocky M, Cursor's cube as a badge on a black duckling — so these are the
   provider's own colours, not the ones `src/ui/theme.rs` gives it in the
   interface. Draw a new one from the provider's published mark rather than from
   memory: the first Claude duckling wore a spark nobody recognised. A duckling

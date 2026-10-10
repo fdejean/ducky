@@ -13,6 +13,7 @@ pub mod gauge;
 #[cfg(any(test, feature = "harness"))]
 pub mod harness;
 pub mod interaction;
+mod logo;
 mod markdown;
 mod mention;
 mod motion;

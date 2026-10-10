@@ -449,7 +449,12 @@ impl<'a> App<'a> {
                     // The root of a run is the agent Ducky started; everything
                     // deeper is one the provider spawned for itself.
                     let name = if agent.path.is_root() {
-                        format!("{} · {}", run.role.title(), provider_title(run.provider))
+                        match run.role {
+                            RunRole::Primary => provider_title(run.provider).to_owned(),
+                            RunRole::Reviewer => {
+                                format!("reviewer · {}", provider_title(run.provider))
+                            }
+                        }
                     } else {
                         [agent.kind.clone(), Some(agent.label.clone())]
                             .into_iter()

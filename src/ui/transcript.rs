@@ -1,5 +1,6 @@
 //! The conversation as it is drawn: entries, agents, and their sub-agents.
 
+use super::logo::provider_logo;
 use super::*;
 /// Ducky's small hello before the first prompt. It lives in the transcript,
 /// rather than becoming a persistent header, so the conversation keeps the
@@ -161,6 +162,26 @@ fn moment(at: Option<DateTime<Utc>>) -> Option<Span<'static>> {
     })
 }
 
+/// The words beside the provider logo. A reviewer is named, because that is the
+/// case the role exists for. OpenCode has no logo file, so its name stands in.
+fn answer_caption(run: &AgentRun, logo: bool) -> String {
+    let role = match run.role {
+        RunRole::Primary => None,
+        RunRole::Reviewer => Some("reviewer".to_owned()),
+    };
+    let provider = (!logo).then(|| provider_title(run.provider).to_owned());
+    let model = run
+        .root
+        .model
+        .as_ref()
+        .map(|model| model.display_name.clone());
+    [role, provider, model]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// One provider run: who answered, what they said, and what they delegated.
 pub(super) fn draw_run(
     run: &AgentRun,
@@ -169,41 +190,46 @@ pub(super) fn draw_run(
     spinner: &str,
     out: &mut Text<'static>,
 ) {
+    // "primary" is the answering agent, as opposed to a reviewer. It is the
+    // usual case, so the header does not say it. The provider is its logo from
+    // `assets/providers`, not its name; the model name is what the provider
+    // reported, and a restored turn has none to invent.
+    let logo = provider_logo(run.provider);
+    let caption = answer_caption(run, logo.is_some());
     let color = match run.role {
-        RunRole::Primary => theme().primary,
+        RunRole::Primary => provider_color(run.provider),
         RunRole::Reviewer => theme().accent,
     };
-    let model = run
-        .root
-        .model
-        .as_ref()
-        .map(|model| model.display_name.clone());
-    // A restored turn carries no model: the provider's store does not record
-    // which one wrote it, so the label says nothing rather than guessing.
-    let label = [
-        Some(run.role.title().to_owned()),
-        Some(run.provider.to_string()),
-        model,
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
-    let mut header = vec![Span::styled(
-        label,
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
-    )];
-    if run.state == State::Running {
-        header.push(Span::styled(
-            format!("  {spinner} thinking"),
-            Style::default().fg(theme().text_subtle),
-        ));
+    let rows = logo.as_ref().map(|rows| rows.len()).unwrap_or(1).max(1);
+    for index in 0..rows {
+        let mut header = Vec::new();
+        if let Some(row) = logo.as_ref().and_then(|rows| rows.get(index)) {
+            header.extend(row.spans.clone());
+            header.push(Span::raw(" "));
+        }
+        if index == 0 {
+            if !caption.is_empty() {
+                header.push(Span::styled(
+                    caption.clone(),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+            }
+            if run.state == State::Running {
+                header.push(Span::styled(
+                    format!("  {spinner} thinking"),
+                    Style::default().fg(theme().text_subtle),
+                ));
+            }
+            // A run always knows when it started — the tree records it and the
+            // store keeps it — so a restored answer can say when it was given
+            // even where the prompt above it cannot.
+            header.extend(moment(timestamps.then_some(run.root.started_at)));
+        }
+        if header.is_empty() {
+            header.push(Span::raw(""));
+        }
+        out.push_line(Line::from(header));
     }
-    // A run always knows when it started — the tree records it and the store
-    // keeps it — so a restored answer can say when it was given even where the
-    // prompt above it cannot.
-    header.extend(moment(timestamps.then_some(run.root.started_at)));
-    out.push_line(Line::from(header));
 
     draw_nodes(&run.root, 0, details, spinner, out);
     draw_protocol(run, details, out);
@@ -603,7 +629,9 @@ impl<'a> App<'a> {
                         })
                     }
                 } else {
-                    None
+                    // The width is only known here. Reflow before the paragraph
+                    // wraps, or the next row starts at the left edge.
+                    Some(reflow_line(line.clone(), area.width))
                 };
                 for line in rows.unwrap_or_else(|| vec![line]) {
                     row = row.saturating_add(wrapped_height(
@@ -923,6 +951,11 @@ mod tests {
         code: false,
     };
 
+    /// A half-block row from a rasterized provider mark.
+    fn logo_row(line: &str) -> bool {
+        line.contains('▀') || line.contains('▄') || line.contains('█')
+    }
+
     /// Drawn text as the plain lines it would put on screen, with the styling
     /// dropped.
     fn transcript_lines(text: &Text<'static>) -> Vec<String> {
@@ -971,7 +1004,14 @@ mod tests {
         }
         let text = rendered(&run, PLAIN);
 
-        assert!(text.contains("primary · claude"), "{text}");
+        assert!(
+            !text.contains("primary · claude"),
+            "the answering agent is the usual case, and the provider is its logo: {text}"
+        );
+        assert!(
+            text.lines().take(4).any(logo_row),
+            "the claude mark comes from assets/providers: {text}"
+        );
         let card = text
             .lines()
             .find(|line| line.contains("┌─ Explore · Find functions in src/"))
@@ -1203,7 +1243,16 @@ mod tests {
         let text = rendered(&run, PLAIN);
         assert!(text.contains("an older answer"));
         assert!(!text.contains("answered in"), "{text}");
-        assert_eq!(text.lines().next(), Some("primary · claude"), "{text}");
+        assert!(
+            text.lines().take(4).any(logo_row),
+            "a restored turn still carries the provider mark: {text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("primary") || line.contains("claude")),
+            "and names neither the role nor the provider: {text}"
+        );
     }
 
     /// Follow means the *last* line is on screen. This is the whole of Ducky's
@@ -1253,6 +1302,51 @@ mod tests {
             .map(|x| buffer.cell((x, 9)).unwrap().symbol())
             .collect::<String>();
         assert_eq!(bottom.trim(), "area", "the tail of the newest line");
+    }
+
+    /// The answer in the screenshot: a bullet wrapped by the paragraph widget
+    /// used to start the next row at the left edge, so the rest of the item
+    /// read as a new paragraph. The continuation belongs under the text.
+    #[test]
+    fn a_wrapped_answer_keeps_its_bullet_indent_on_screen() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        let mut run = AgentRun::new(RunRole::Primary, ProviderId::Claude, None);
+        run.apply(RunEvent::Text {
+            path: crate::agent::event::AgentPath::root(),
+            chunk: "- Client: alpha beta gamma delta\n".into(),
+        });
+        app.entries.push(Entry::Run(Box::new(run)));
+
+        let width = 24;
+        let height = 16;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| app.draw_transcript(frame, Rect::new(0, 0, width, height)))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rows: Vec<String> = (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect()
+            })
+            .collect();
+        let bullet = rows
+            .iter()
+            .position(|row| row.contains('•'))
+            .expect("the answer draws a bullet");
+        let marker = rows[bullet].chars().position(|ch| ch == '•').unwrap();
+        let text_column = marker + 2;
+        let continued = rows[bullet + 1]
+            .chars()
+            .position(|ch| !ch.is_whitespace())
+            .expect("the item continues on the next row");
+        assert_eq!(
+            continued, text_column,
+            "the wrap stays under the words, not at the left edge: {rows:?}"
+        );
     }
 
     /// An `App` whose transcript holds `messages` sent prompts, drawn into a
