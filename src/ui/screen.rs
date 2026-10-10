@@ -96,11 +96,13 @@ pub(crate) trait Screen {
 
 impl Screen for DefaultTerminal {
     fn render(&mut self, draw: &mut dyn FnMut(&mut Frame)) -> std::io::Result<()> {
+        super::logo::prepare();
         self.draw(|frame| draw(frame))?;
         Ok(())
     }
 
     fn suspend(&mut self) {
+        super::logo::invalidate();
         super::mouse::disable();
         ratatui::restore();
     }
@@ -133,6 +135,7 @@ impl Screen for DefaultTerminal {
         // liked, and `ratatui::init` does not ask for bracketed paste.
         super::paste::enable_bracketed_paste();
         super::mouse::enable();
+        super::logo::prepare();
         let _ = self.draw(|frame| draw(frame));
         let _ = crossterm::execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
     }

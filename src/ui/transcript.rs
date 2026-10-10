@@ -201,13 +201,15 @@ pub(super) fn draw_run(
         RunRole::Reviewer => theme().accent,
     };
     let rows = logo.as_ref().map(|rows| rows.len()).unwrap_or(1).max(1);
+    // The mark is one row, so the model name sits on that same line.
+    let caption_row = rows / 2;
     for index in 0..rows {
         let mut header = Vec::new();
         if let Some(row) = logo.as_ref().and_then(|rows| rows.get(index)) {
             header.extend(row.spans.clone());
             header.push(Span::raw(" "));
         }
-        if index == 0 {
+        if index == caption_row {
             if !caption.is_empty() {
                 header.push(Span::styled(
                     caption.clone(),
@@ -951,9 +953,9 @@ mod tests {
         code: false,
     };
 
-    /// A half-block row from a rasterized provider mark.
+    /// A cell of the provider mark. The terminal paints the SVG there.
     fn logo_row(line: &str) -> bool {
-        line.contains('▀') || line.contains('▄') || line.contains('█')
+        line.contains('\u{10EEEE}')
     }
 
     /// Drawn text as the plain lines it would put on screen, with the styling
@@ -1008,9 +1010,10 @@ mod tests {
             !text.contains("primary · claude"),
             "the answering agent is the usual case, and the provider is its logo: {text}"
         );
-        assert!(
-            text.lines().take(4).any(logo_row),
-            "the claude mark comes from assets/providers: {text}"
+        assert_eq!(
+            text.lines().filter(|line| logo_row(line)).count(),
+            1,
+            "the claude mark is one line: {text}"
         );
         let card = text
             .lines()
@@ -1236,6 +1239,32 @@ mod tests {
         assert!(!text.contains("waiting on you"), "{text}");
     }
 
+    /// The mark and the model name share a line. A taller mark pushes the name
+    /// off the row the eye reads as the header.
+    #[test]
+    fn the_model_name_sits_on_the_logo_line() {
+        let run = AgentRun::new(
+            RunRole::Primary,
+            ProviderId::Claude,
+            Some(crate::provider::metadata::ModelIdentity {
+                id: "claude-sonnet-5.5".into(),
+                display_name: "Claude Sonnet 5.5".into(),
+            }),
+        );
+        let text = rendered(&run, PLAIN);
+        let header = text.lines().next().expect("a header");
+        assert!(logo_row(header), "{text}");
+        assert!(
+            header.contains("Claude Sonnet 5.5"),
+            "the name stays on the mark's line: {text}"
+        );
+        assert_eq!(
+            text.lines().filter(|line| logo_row(line)).count(),
+            1,
+            "{text}"
+        );
+    }
+
     /// A run read back from a provider's history was not timed or paid for here.
     #[test]
     fn a_restored_turn_claims_neither_a_duration_nor_a_model() {
@@ -1243,9 +1272,10 @@ mod tests {
         let text = rendered(&run, PLAIN);
         assert!(text.contains("an older answer"));
         assert!(!text.contains("answered in"), "{text}");
-        assert!(
-            text.lines().take(4).any(logo_row),
-            "a restored turn still carries the provider mark: {text}"
+        assert_eq!(
+            text.lines().filter(|line| logo_row(line)).count(),
+            1,
+            "a restored turn still carries the provider mark, on one line: {text}"
         );
         assert!(
             !text
