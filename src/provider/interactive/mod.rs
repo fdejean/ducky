@@ -34,18 +34,16 @@ use async_trait::async_trait;
 
 /// Why a question came back without an answer.
 ///
-/// These are the three cases `AGENTS.md` names, and every one of them means
-/// refuse. They are an enum rather than an `Option` because Claude's protocol
-/// carries a reason back to the provider, and "the turn was cancelled" is a
-/// better thing to tell it than "no".
+/// These are the cases `AGENTS.md` names, and every one of them means refuse.
+/// They are an enum rather than an `Option` because Claude's protocol carries
+/// a reason back to the provider, and "the turn was cancelled" is a better
+/// thing to tell it than "no".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unanswered {
     /// The turn has no interaction channel. Nobody could have answered.
     NobodyWatching,
     /// The mailbox closed: the UI is gone and the turn was cancelled.
     Cancelled,
-    /// An answer arrived for a different question.
-    WrongQuestion,
 }
 
 impl Unanswered {
@@ -54,7 +52,6 @@ impl Unanswered {
         match self {
             Self::NobodyWatching => "no one is watching this turn",
             Self::Cancelled => "the turn was cancelled",
-            Self::WrongQuestion => "answered a different request",
         }
     }
 }
@@ -71,9 +68,13 @@ impl Unanswered {
 /// Codex sends the response `declined` builds. What they must agree on is
 /// *when*, and an `Err` from here is the only correct input to any of them.
 ///
-/// Note it never returns an answer to a different question. The id check is not
-/// a sanity check — a mismatched id means approving an operation the user did
-/// not see, so it is a refusal like the others.
+/// It never returns an answer to a different question. An answer whose id does
+/// not match is an answer to something the user was shown earlier, and applying
+/// it here would approve an operation they never saw — so it is dropped on the
+/// floor and the wait goes on. Dropped rather than treated as a refusal: this
+/// question is still open on the user's screen, and declining it behind their
+/// back would leave that dialog standing, so that the answer they then gave it
+/// arrived as the stray for the *next* question, and so on down the turn.
 pub(super) async fn ask(
     request: &InteractionRequest,
     events: &Option<EventSink>,
@@ -91,13 +92,15 @@ pub(super) async fn ask(
     {
         return Err(Unanswered::Cancelled);
     }
-    let Some(response) = interactions.lock().await.recv().await else {
-        return Err(Unanswered::Cancelled);
-    };
-    if response.id() != &request.id {
-        return Err(Unanswered::WrongQuestion);
+    let mut interactions = interactions.lock().await;
+    loop {
+        let Some(response) = interactions.recv().await else {
+            return Err(Unanswered::Cancelled);
+        };
+        if response.id() == &request.id {
+            return Ok(response);
+        }
     }
-    Ok(response)
 }
 
 /// Forwards whatever the transcoder makes of one line of the provider's stream.
@@ -256,8 +259,9 @@ mod tests {
     }
 
     /// The one that matters most. An answer whose id does not match the question
-    /// is refused, because the alternative is approving an operation the user
-    /// never saw — they approved a *different* one.
+    /// is never applied to it, because that would approve an operation the user
+    /// never saw — they approved a *different* one. It is dropped, and the
+    /// question stays open until the answer to *it* arrives.
     #[tokio::test]
     async fn an_answer_to_a_different_question_is_not_an_answer() {
         let (sink, _events) = mpsc::unbounded_channel();
@@ -269,11 +273,49 @@ mod tests {
                 decision: ApprovalDecision::ApproveOnce,
             })
             .unwrap();
+        sender
+            .send(InteractionResponse::Approval {
+                id: InteractionId("req-1".into()),
+                decision: ApprovalDecision::Decline,
+            })
+            .unwrap();
 
+        let response = ask(&approval(), &Some(sink), &interactions)
+            .await
+            .expect("the question is answered once its own answer arrives");
         assert_eq!(
-            ask(&approval(), &Some(sink), &interactions).await,
-            Err(Unanswered::WrongQuestion),
+            response,
+            InteractionResponse::Approval {
+                id: InteractionId("req-1".into()),
+                decision: ApprovalDecision::Decline,
+            },
             "an approval for another question was accepted for this one"
+        );
+    }
+
+    /// A stray answer must not decline the question either: the dialog for it
+    /// is still on screen, and a question refused behind the user's back turns
+    /// the answer they go on to give into the stray for the next one.
+    #[tokio::test]
+    async fn a_stray_answer_leaves_the_question_open_rather_than_declining_it() {
+        let (sink, _events) = mpsc::unbounded_channel();
+        let (sender, interactions) = mailbox();
+
+        sender
+            .send(InteractionResponse::Approval {
+                id: InteractionId("some-other-request".into()),
+                decision: ApprovalDecision::ApproveOnce,
+            })
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                ask(&approval(), &Some(sink), &interactions),
+            )
+            .await
+            .is_err(),
+            "the question was settled by an answer to a different one"
         );
     }
 

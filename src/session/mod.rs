@@ -668,6 +668,21 @@ impl Conversation {
     pub fn in_directory(&self, cwd: &Path) -> bool {
         self.cwd == cwd
     }
+
+    /// The directory whose trust answer governs this conversation.
+    ///
+    /// A session worktree is Ducky's own checkout of the directory the user
+    /// opened, made at their request from the repository they were asked about.
+    /// The answer they gave there covers it: asking again about a path Ducky
+    /// itself just created — and again for every `/new` — would be asking the
+    /// same question with a different number on the end. Anything that is not
+    /// a session worktree is answered for on its own account.
+    pub fn trust_root(&self) -> &Path {
+        match &self.worktree {
+            Some(tree) if tree.path == self.cwd => &tree.original_directory,
+            _ => &self.cwd,
+        }
+    }
 }
 
 #[cfg(test)]

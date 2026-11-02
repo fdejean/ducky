@@ -1,7 +1,7 @@
 //! Working out whether a provider needs the user to vouch for this directory,
 //! before a request is spent finding out the hard way.
 
-use crate::provider::ProviderId;
+use crate::provider::{ProviderHomes, ProviderId};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -38,7 +38,7 @@ impl TrustRequest {
     pub fn body(&self) -> String {
         if self.need == TrustNeed::Workspace {
             return format!(
-                "Trust files, project instructions, settings, hooks and tools here?\n\n  {}\n\nDucky will confirm the native CLI's workspace trust prompt. The provider may remember consent for this folder or its Git repository, including other worktrees, even with Ducky's checkbox off.\n\nTool permissions and sandbox settings do not change. Only trust code and authors you trust; Git only restores tracked files.",
+                "Trust files, project instructions, settings, hooks and tools here?\n\n  {}\n\nA session worktree Ducky makes from this directory is covered by this answer. Ducky will confirm the native CLI's workspace trust prompt. The provider may remember consent for this folder or its Git repository, including other worktrees, even with Ducky's checkbox off.\n\nTool permissions and sandbox settings do not change. Only trust code and authors you trust; Git only restores tracked files.",
                 self.directory,
             );
         }
@@ -117,19 +117,22 @@ fn provider_name(provider: ProviderId) -> &'static str {
 /// What `provider` needs from the user before it can work properly in `cwd`.
 ///
 /// `None` means it is already fine there and the user is never asked: Codex
-/// inside a git repository, Vibe in a folder it already trusts.
-pub fn trust_need(provider: ProviderId, cwd: &Path) -> Option<TrustNeed> {
+/// inside a git repository, Vibe in a folder it already trusts. Whether Vibe
+/// trusts it is read from Vibe's own file, which `homes` says where to find —
+/// or says is nowhere, in which case Vibe is taken not to, and asked. See
+/// [`ProviderHomes`].
+pub fn trust_need(provider: ProviderId, cwd: &Path, homes: &ProviderHomes) -> Option<TrustNeed> {
     match provider {
         ProviderId::Cursor => Some(TrustNeed::Workspace),
         ProviderId::Codex if !is_version_controlled(cwd) => Some(TrustNeed::Refuses),
-        ProviderId::Mistral if !vibe_trusts(cwd) => Some(TrustNeed::Degrades),
+        ProviderId::Mistral if !vibe_trusts_in(cwd, homes.vibe()) => Some(TrustNeed::Degrades),
         _ => None,
     }
 }
 
 /// The request to put to the user, if `provider` has one for `cwd`.
-pub fn request(provider: ProviderId, cwd: &Path) -> Option<TrustRequest> {
-    trust_need(provider, cwd).map(|need| TrustRequest {
+pub fn request(provider: ProviderId, cwd: &Path, homes: &ProviderHomes) -> Option<TrustRequest> {
+    trust_need(provider, cwd, homes).map(|need| TrustRequest {
         provider,
         need,
         directory: cwd.display().to_string(),
@@ -179,17 +182,11 @@ fn read_git_reference(path: &Path) -> Option<String> {
         .map(|text| text.trim().to_owned())
 }
 
-/// Whether Vibe already trusts this folder, from its own `trusted_folders.toml`.
+/// Whether Vibe already trusts this folder, from its own `trusted_folders.toml`
+/// under `vibe_home`.
 ///
 /// Read only to avoid asking a question Vibe has already asked and had answered.
 /// Ducky never writes this file: Vibe's trust is Vibe's to keep.
-fn vibe_trusts(cwd: &Path) -> bool {
-    let vibe_home = std::env::var_os("VIBE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".vibe")));
-    vibe_trusts_in(cwd, vibe_home.as_deref())
-}
-
 fn vibe_trusts_in(cwd: &Path, vibe_home: Option<&Path>) -> bool {
     let Some(path) = vibe_home.map(|home| home.join("trusted_folders.toml")) else {
         return false;
@@ -221,7 +218,7 @@ mod tests {
     fn codex_refuses_a_directory_git_does_not_track() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            trust_need(ProviderId::Codex, dir.path()),
+            trust_need(ProviderId::Codex, dir.path(), &ProviderHomes::none()),
             Some(TrustNeed::Refuses)
         );
     }
@@ -233,8 +230,14 @@ mod tests {
         fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let nested = dir.path().join("src/deep");
         fs::create_dir_all(&nested).unwrap();
-        assert_eq!(trust_need(ProviderId::Codex, dir.path()), None);
-        assert_eq!(trust_need(ProviderId::Codex, &nested), None);
+        assert_eq!(
+            trust_need(ProviderId::Codex, dir.path(), &ProviderHomes::none()),
+            None
+        );
+        assert_eq!(
+            trust_need(ProviderId::Codex, &nested, &ProviderHomes::none()),
+            None
+        );
     }
 
     /// A worktree or submodule records `.git` as a file.
@@ -293,7 +296,8 @@ mod tests {
     #[test]
     fn the_two_providers_state_different_consequences() {
         let dir = tempfile::tempdir().unwrap();
-        let codex = request(ProviderId::Codex, dir.path()).expect("codex asks");
+        let codex =
+            request(ProviderId::Codex, dir.path(), &ProviderHomes::none()).expect("codex asks");
         assert_eq!(codex.need, TrustNeed::Refuses);
         assert!(codex.body().contains("will not edit files here"));
         assert!(codex.declined().contains("/use claude"));
@@ -310,7 +314,7 @@ mod tests {
     #[test]
     fn cursor_preflight_discloses_workspace_consent_before_headless_trust() {
         let dir = tempfile::tempdir().unwrap();
-        let request = request(ProviderId::Cursor, dir.path()).unwrap();
+        let request = request(ProviderId::Cursor, dir.path(), &ProviderHomes::none()).unwrap();
         assert_eq!(request.need, TrustNeed::Workspace);
         assert!(request.body().contains("provider may remember consent"));
         assert!(
@@ -323,8 +327,43 @@ mod tests {
     #[test]
     fn claude_never_asks() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(trust_need(ProviderId::Claude, dir.path()), None);
-        assert_eq!(request(ProviderId::Claude, dir.path()), None);
+        assert_eq!(
+            trust_need(ProviderId::Claude, dir.path(), &ProviderHomes::none()),
+            None
+        );
+        assert_eq!(
+            request(ProviderId::Claude, dir.path(), &ProviderHomes::none()),
+            None
+        );
+    }
+
+    /// Where Vibe keeps its trust file is a value, and "nowhere" is a value: an
+    /// orchestrator that has not been told reads none of the developer's files,
+    /// and Vibe is taken to need asking. Told where, the answer Vibe already has
+    /// spares the user the question.
+    #[test]
+    fn vibe_is_asked_unless_its_own_trust_file_is_found_where_ducky_was_told_to_look() {
+        let vibe_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        assert_eq!(
+            trust_need(ProviderId::Mistral, project.path(), &ProviderHomes::none()),
+            Some(TrustNeed::Degrades),
+            "nowhere to look means nothing Vibe has answered"
+        );
+        fs::write(
+            vibe_home.path().join("trusted_folders.toml"),
+            format!(
+                "trusted = [{}]\n",
+                toml::Value::String(project.path().to_string_lossy().into_owned())
+            ),
+        )
+        .unwrap();
+        let homes = ProviderHomes::none().with_vibe(vibe_home.path());
+        assert_eq!(
+            trust_need(ProviderId::Mistral, project.path(), &homes),
+            None,
+            "Vibe had already answered, and the user was asked again"
+        );
     }
 
     #[test]

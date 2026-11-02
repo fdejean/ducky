@@ -32,10 +32,21 @@ Tests must not invoke external models, consume subscription quota, require provi
 They must also not touch the machine running them. Every file Ducky owns has a seam,
 and a test that skips one is reading or writing the developer's own: `Store::open_at`
 (the ledger), `Orchestrator::with_store` (which starts with an **in-memory**
-`TrustStore` — only `Orchestrator::new` loads `trust.toml`), `TrustStore::at`,
-`HistoryIndex::new` and `ClaudeHistory::new` (the provider chat stores), and
-`usage::open_at`. `usage::sample`, `native::claude_windows` and
+`TrustStore` and with the providers' homes set to **nowhere** — only
+`Orchestrator::new` loads `trust.toml` and `ProviderHomes::from_environment`),
+`TrustStore::at`, `HistoryIndex::new` and `ClaudeHistory::new` (the provider chat
+stores), and `usage::open_at`. `usage::sample`, `native::claude_windows` and
 `native::mistral_metadata` are pure and need no seam at all — prefer those.
+
+The files Ducky reads of a *provider's* have the same seam. `provider::ProviderHomes`
+is where the CLIs keep their state — Vibe's `trusted_folders.toml`, and the `meta.json`
+it writes per session — and every read of one goes through it: `preflight::trust_need`
+takes it, `CommandAdapter::with_homes` hands it to the adapter, and the adapter passes
+it to its transport on `RunRequest::provider_home`. `ProviderHomes::none()` reads
+nothing, and is what `with_store` and the fixtures start with; `with_vibe` points a
+test at a temporary home. Before this, `preflight` found `~/.vibe` on its own, so
+whether an e2e test saw Vibe's trust question depended on what the developer had
+trusted in Vibe.
 
 A seam that exists is not a seam that is *used*. `usage::open_at` was on that list
 while every caller in the interface went through `usage::open`, which finds the ledger
@@ -90,6 +101,13 @@ bug; the key never reached it. `Harness::text` is the honest question. Reserve
 `Fixture::with_quota` seeds provider metadata before the interface is built;
 `Fixture::with_directory_trust` grants only in-memory fixture trust. Use those seams
 rather than probing a provider account or trust file to arrange a UI test.
+
+`Fixture::with_repository` makes the fixture directory a real repository, which the
+marker `Fixture::new` leaves is not; `Harness::start_session_with_worktree` then starts
+the session the way the binary does — the workspace question first, the worktree after —
+and `Harness::leave` ends it the way the event loop does, letting go of a worktree
+nothing was said in. `tests/e2e_workspaces.rs` is what those prove: no worktree before
+consent, none left behind after an unused session.
 
 Fixtures replace the CLI adapters, disable native account/session probes with
 `Orchestrator::without_native_usage`, and use their own usage ledger for both reads
@@ -172,7 +190,7 @@ The crate is layered, and the layers only point downwards. Every module carries 
 
   Rules for anything added here:
 
-  - **A question nobody can answer is declined, never guessed.** No interaction channel, a cancelled turn, or an answer whose id does not match the question all mean `decline`. Fabricating an approval is the one bug that lets an agent do what the user never agreed to.
+  - **A question nobody can answer is declined, never guessed.** No interaction channel or a cancelled turn means `decline`. An answer whose id does not match the question is never applied to it — it is set aside and the question stays open, because declining it would leave its dialog standing on the user's screen, and the answer they then gave it would arrive as the stray for the next question. Fabricating an approval is the one bug that lets an agent do what the user never agreed to.
 
     `interactive::ask` is that rule, and it is the only copy. Each transport used to carry its own, which is three chances at the one bug — and all three rested on the `#[ignore]`d live tests below, which is to say on nothing that runs. Ask it, and refuse on any `Err`. *How* to refuse stays yours, because it is protocol: Claude carries a reason (`Unanswered::why`), ACP picks its reject option, Codex sends what `declined` builds. *When* to refuse is not yours to decide.
   - **Send `RunRequest::full_prompt`, never `RunRequest::prompt`.** Plan mode is a thing to be told as well as enforced, and `full_prompt` is where the preamble meets the prompt. All four ways of starting a turn used to assemble that themselves, and only the command-line one was tested — the three transports here could each have dropped it silently, because a Plan-mode turn that lost its preamble still refuses to write. It does not fail; it just stops explaining itself and starts arguing with a sandbox nobody told it about. One copy, one test.
@@ -232,6 +250,20 @@ usage from the raw log even though the stream already delivered them as `RunEven
 `retitle_run` exists only to reconcile the two. Collapse these into the stream rather
 than adding a sixth parser.
 
+Where a recorded log *is* replayed through a transcoder (`transcode::normalized_output`,
+which `usage::sample` uses for the ledger), the transcoder is chosen by protocol **and**
+provider: JSON-RPC from Codex is its app-server, and JSON-RPC from anyone else is ACP.
+It used to be "JSON-RPC means ACP", and every interactive Codex turn went into the
+ledger as costing nothing while the footer beside it showed the real count — the same
+two-formats-nearly-alike mistake described under the interactive transports, made again
+one layer up.
+
+Provider status is probed once a minute, not once a turn. `Orchestrator::statuses`
+answers from the last probe for `STATUS_CACHE_TTL`; the panel's `r` always asks and
+what it learns is what the next turn routes by. Cooldowns are laid over the cached
+answer, never stored in it, and a probe in which any provider errored or timed out is
+not cached at all.
+
 *Approval* now means exactly one thing: `provider::approval::ApprovalMode`, how much a
 turn may do without asking. The y/N questions `ducky run` puts to the user on the
 terminal are `crate::confirm`, which is the asking. Keep those two apart.
@@ -289,8 +321,9 @@ A provider's own safety guard is not Ducky's to waive:
   repository must not inherit a parent repository’s protection.
 - Anything Ducky can predict a provider will do to an unvouched-for directory belongs in `src/trust/preflight.rs`, checked before a session is created or a request is spent. Codex refuses a directory git does not track (`TrustNeed::Refuses`), because its `workspace-write` edits could not be undone there. Vibe runs but drops the project's `AGENTS.md` (`TrustNeed::Degrades`). State the consequence each provider actually has; do not flatten them into one warning.
 - Put it to the user as a question, not a failed request: what will happen, why, and what they are agreeing to. Never bypass another tool's guard on the user's behalf, and never quietly. The prompt that raised the question rides on it, so answering resends the turn instead of making the user retype it.
-- An answer applies to the session. It reaches `~/.config/ducky/trust.toml` only when the user ticks "don't ask again": "yes, just this once" must never become "yes, forever". This is the split Vibe draws between `trusted_folders.toml` and `--trust`.
-- Trust is Ducky's own and is only ever passed outward, per invocation — `--skip-git-repo-check` to Codex, `--trust` to Vibe. Never write to a provider's trust file. Read one only to avoid asking a question that provider has already had answered.
+- An answer applies to the session. It reaches `~/.config/ducky/trust.toml` only when the user ticks "don't ask again": "yes, just this once" must never become "yes, forever". This is the split Vibe draws between `trusted_folders.toml` and `--trust`. The same line runs through a provider's own "remember this": Claude's "approve for the session" sends back only the rules Claude itself suggested, each re-scoped to `destination: "session"` (`claude::session_rules`), and ACP's picks `allow_always` and never `allow_always_permanent`.
+- The answer is given for the directory the user opened, and it covers the session worktrees Ducky makes from it (`Conversation::trust_root`). The worktree is made *after* the answer, never before: it is a branch and a checkout written into the repository's `.git`, and whether Ducky may work in that repository is the question. A session closed with nothing said in it takes its worktree and branch with it (`worktree::discard_session`), which refuses anything that is not a linked Ducky worktree on a `ducky/` branch — it is the one operation in the crate that deletes a checkout, and the path it is given comes from a saved record.
+- Trust is Ducky's own and is only ever passed outward, per invocation — `--skip-git-repo-check` to Codex, `--trust` to Vibe. Never write to a provider's trust file. Read one only to avoid asking a question that provider has already had answered. In `ducky run` that outward pass is `--trust`, and nothing else: `--yes` answers Ducky's own launch and integration questions and does not vouch for a directory, and neither does `require_launch_approval = false`. Both used to, which handed Cursor a persistent `--trust` to anyone who found the launch prompt tedious.
 - Cursor `--trust` is provider-persistent, unlike Vibe’s per-invocation flag. Pass it only after explicit Ducky workspace consent with the provider-persistence disclosure; the CLI writes its own marker, never Ducky. Ducky’s unchecked remember box controls only Ducky’s trust store.
 - Default the dialog's focus to "No" and the checkbox to off. A safety question must not be answerable by a reflex Enter.
 

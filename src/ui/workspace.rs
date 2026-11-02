@@ -9,15 +9,32 @@ pub(super) struct WorkspaceDialog {
 }
 
 impl App<'_> {
+    /// Gives the session its checkout: a worktree, once the user has vouched for
+    /// the directory it is made from.
+    ///
+    /// Consent first. A worktree is a branch and a checkout written into the
+    /// repository's `.git`, and whether Ducky may work in this repository at
+    /// all is exactly what the startup question asks — so the question is put
+    /// before anything is written, not after. It used to be the other way
+    /// round: the worktree was made, *then* the dialog asked about it, under a
+    /// path the user had never typed; and a "no" left the worktree behind.
+    /// `answer_trust` comes back here once the answer is yes.
     pub(super) async fn prepare_workspace(&mut self) {
         if self.workspace_ready {
             return;
         }
-        self.workspace_ready = true;
         if !self.worktrees {
+            self.workspace_ready = true;
             self.check_workspace_trust();
             return;
         }
+        if self.workspace_trust_required && self.workspace_consent().is_none() {
+            // Asks, unless the answer was already no — in which case nothing is
+            // created, and a prompt sent here is turned away by `send`.
+            self.check_workspace_trust();
+            return;
+        }
+        self.workspace_ready = true;
         match crate::worktree::prepare_session(
             &self.cwd,
             &self.conversation.id,
@@ -59,6 +76,45 @@ impl App<'_> {
             ),
         }
         self.check_workspace_trust();
+    }
+
+    /// Lets go of a checkout this session made and never used.
+    ///
+    /// A Ducky opened and closed is not a conversation, and the worktree and
+    /// branch made for it are not worth keeping — one of each per launch was
+    /// how a repository filled up with `ducky/` branches nobody remembered.
+    /// Only a checkout exactly as it was made goes (see
+    /// [`crate::worktree::discard_session`]); one somebody edited in by hand
+    /// is kept, and stays resumable. The conversation goes with the worktree,
+    /// since the worktree was its only reason to be stored.
+    pub(super) async fn discard_unused_worktree(&mut self) {
+        if !self.conversation.is_empty() {
+            return;
+        }
+        let Some(tree) = self.conversation.worktree.clone() else {
+            return;
+        };
+        match crate::worktree::discard_session(&tree).await {
+            Ok(true) => {
+                self.conversation.worktree = None;
+                self.conversation.cwd = tree.original_directory;
+                self.cwd = self.conversation.cwd.clone();
+                if let Err(error) = self.orchestrator.forget_conversation(&self.conversation.id) {
+                    self.status_card(
+                        "Session not forgotten",
+                        format!("Its worktree is gone, but the record stayed: {error:#}"),
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(error) => self.status_card(
+                "Worktree kept",
+                format!(
+                    "Could not remove the unused session worktree {}: {error:#}",
+                    tree.path.display()
+                ),
+            ),
+        }
     }
 
     pub(super) async fn workspace_key(&mut self, key: KeyEvent) {

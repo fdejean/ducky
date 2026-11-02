@@ -643,20 +643,30 @@ pub async fn run_with_options(
     let mut app = App::new(orchestrator, cwd);
     app.workspace_trust_required = true;
     app.worktrees = options.worktrees;
+    let resuming = options.resume.is_some();
     if let Some(id) = options.resume {
         app.restore_conversation(&id).await;
     } else {
         app.workspace_ready = false;
-        app.prepare_workspace().await;
     }
     let mut terminal = ratatui::init();
-    app.check_workspace_trust();
+    // After the screen is up, because the first thing a new session does is
+    // ask: the worktree waits on the workspace question, and the question is a
+    // dialog. See `prepare_workspace`.
+    if resuming {
+        app.check_workspace_trust();
+    } else {
+        app.prepare_workspace().await;
+    }
+    // Guards, not calls: each of these is a terminal mode Ducky has to hand
+    // back, and a panic mid-session has to hand them back too. Ratatui's own
+    // panic hook covers the alternate screen and raw mode and nothing else.
     let mouse_capture = mouse::Capture::new();
-    enable_bracketed_paste();
-    notify::push_title();
+    let paste_capture = paste::Capture::new();
+    let title = notify::TitleLease::new();
     let result = app.run(&mut terminal).await;
-    notify::pop_title();
-    disable_bracketed_paste();
+    drop(title);
+    drop(paste_capture);
     drop(mouse_capture);
     ratatui::restore();
     result
@@ -864,13 +874,24 @@ impl<'a> App<'a> {
                 screen.render(&mut |frame| self.draw(frame))?;
             }
         }
+        Ok(self.close().await)
+    }
+
+    /// The end of a session: write the conversation down, and say what to type
+    /// to come back to it.
+    ///
+    /// A session that was never used leaves nothing behind — no worktree, no
+    /// branch, no row to resume — so the checkout is let go of first, and the
+    /// save skips a conversation that has nothing in it.
+    pub(super) async fn close(&mut self) -> ExitReceipt {
+        self.discard_unused_worktree().await;
         self.save_conversation();
         let session_id = self
             .orchestrator
             .load_conversation(&self.conversation.id)
             .ok()
             .map(|saved| saved.id);
-        Ok(ExitReceipt { session_id })
+        ExitReceipt { session_id }
     }
 
     /// Ratatui re-measures the transcript and panel on the next `draw`, and both

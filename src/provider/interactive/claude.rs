@@ -255,8 +255,12 @@ async fn answer(
     use crate::agent::interaction::InteractionResponse;
     match response {
         InteractionResponse::Approval { decision, .. } => match decision {
-            ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveForSession => {
-                allow(session, &request_id, value).await
+            ApprovalDecision::ApproveOnce => allow(session, &request_id, value).await,
+            // "For the session" has to reach Claude, or it is "once" wearing a
+            // different label: the dialog said the question would not come
+            // back, and Claude would ask it again on the next command.
+            ApprovalDecision::ApproveForSession => {
+                allow_for_session(session, &request_id, value).await
             }
             ApprovalDecision::Decline | ApprovalDecision::Cancel => {
                 deny(session, &request_id, "the user declined").await
@@ -346,6 +350,66 @@ async fn allow(session: &mut Session, request_id: &str, request: &Value) -> Resu
         .await
 }
 
+/// `allow`, plus the rules that stop Claude asking again — for this session.
+///
+/// The SDK's `PermissionResult` carries them as `updatedPermissions`, and the
+/// ones sent are Claude's own suggestions from the request, re-scoped by
+/// [`session_rules`]. Nothing here is invented: Ducky only ever hands back a
+/// rule Claude proposed, and only with the destination the dialog promised.
+async fn allow_for_session(session: &mut Session, request_id: &str, request: &Value) -> Result<()> {
+    let input = request
+        .pointer("/request/input")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let rules = request
+        .get("request")
+        .map(session_rules)
+        .unwrap_or_default();
+    session
+        .send(&json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": input,
+                    "updatedPermissions": rules
+                }
+            }
+        }))
+        .await
+}
+
+/// The rules Claude suggested remembering, scoped to this session and nothing
+/// wider.
+///
+/// `permission_suggestions` are the SDK's `PermissionUpdate`s. Each names a
+/// `destination`, and Claude's own interface writes some of them to
+/// `localSettings` or `projectSettings` — which is "forever", on disk, in a file
+/// that is Claude's and not Ducky's. The dialog said "for this session", so
+/// every suggestion goes back with `destination: "session"`, the one that lives
+/// and dies with the process. This is the line [`super::acp::session_scoped`]
+/// draws for ACP and the trust store draws for directories: "just this once"
+/// must never quietly become "always".
+///
+/// Only `addRules` is sent at all. A `setMode` suggestion would change how much
+/// the whole turn may do, and nothing but Shift+Tab in the composer may do that.
+fn session_rules(request: &Value) -> Vec<Value> {
+    request
+        .get("permission_suggestions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|suggestion| suggestion.get("type").and_then(Value::as_str) == Some("addRules"))
+        .map(|suggestion| {
+            let mut rule = suggestion.clone();
+            rule["destination"] = json!("session");
+            rule
+        })
+        .collect()
+}
+
 /// The safe answer, used whenever a real approval cannot be obtained.
 async fn deny(session: &mut Session, request_id: &str, message: &str) -> Result<()> {
     session
@@ -405,10 +469,10 @@ pub fn permission_request(value: &Value) -> Option<InteractionRequest> {
         kind: InteractionKind::Approval {
             title: format!("Approve {tool}?"),
             detail,
-            allow_session: request
-                .get("permission_suggestions")
-                .and_then(Value::as_array)
-                .is_some_and(|suggestions| !suggestions.is_empty()),
+            // Offered only when there is a rule Ducky would actually send back:
+            // a button that says "for the session" over an answer that is
+            // really "once" is the dialog lying.
+            allow_session: !session_rules(request).is_empty(),
         },
     })
 }
@@ -611,19 +675,59 @@ mod tests {
     }
 
     /// Without a suggested rule there is nothing to remember, so the dialog must
-    /// not offer to remember it.
+    /// not offer to remember it. A suggestion Ducky will not send back — a mode
+    /// change — counts as nothing to remember.
     #[test]
     fn no_suggested_rule_means_no_session_approval() {
-        let mut value = can_use_tool();
-        value["request"]["permission_suggestions"] = json!([]);
-        let request = permission_request(&value).unwrap();
-        assert!(matches!(
-            request.kind,
-            InteractionKind::Approval {
-                allow_session: false,
-                ..
-            }
-        ));
+        for suggestions in [
+            json!([]),
+            json!([{"type": "setMode", "mode": "bypassPermissions", "destination": "session"}]),
+        ] {
+            let mut value = can_use_tool();
+            value["request"]["permission_suggestions"] = suggestions.clone();
+            let request = permission_request(&value).unwrap();
+            assert!(
+                matches!(
+                    request.kind,
+                    InteractionKind::Approval {
+                        allow_session: false,
+                        ..
+                    }
+                ),
+                "offered to remember {suggestions} when nothing would be sent back"
+            );
+        }
+    }
+
+    /// "For the session" is kept to the session. Claude's suggestion may name a
+    /// settings file as its destination — that is Claude's own "don't ask again"
+    /// writing to disk — and it goes back re-scoped, so the answer the dialog
+    /// described is the answer Claude receives. A `setMode` suggestion is not
+    /// sent at all: only Shift+Tab changes how much a turn may do.
+    #[test]
+    fn approving_for_the_session_never_writes_a_rule_to_disk_or_changes_the_mode() {
+        let request = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {"command": "cargo test"},
+            "permission_suggestions": [
+                {"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "cargo test:*"}],
+                 "behavior": "allow", "destination": "localSettings"},
+                {"type": "setMode", "mode": "bypassPermissions", "destination": "session"}
+            ]
+        });
+        let rules = session_rules(&request);
+        assert_eq!(rules.len(), 1, "only the rule is sent back: {rules:?}");
+        assert_eq!(rules[0]["type"], "addRules");
+        assert_eq!(rules[0]["rules"][0]["ruleContent"], "cargo test:*");
+        assert_eq!(
+            rules[0]["destination"], "session",
+            "a rule Claude wanted in a settings file was sent there"
+        );
+        assert!(
+            !rules.iter().any(|rule| rule["type"] == "setMode"),
+            "a mode change rode along on an approval"
+        );
     }
 
     /// The user judges the command, not the JSON. A Bash call with no

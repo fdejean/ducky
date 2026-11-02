@@ -231,6 +231,12 @@ impl<'a> App<'a> {
             );
             return;
         }
+        // The session being left behind: if nothing was said in it, its
+        // checkout goes with it. Not when it is this very conversation being
+        // reopened — that would pull the worktree out from under the restore.
+        if conversation.id != self.conversation.id {
+            self.discard_unused_worktree().await;
+        }
         self.cwd = conversation.cwd.clone();
         self.workspace_ready = true;
         self.reset_draft();

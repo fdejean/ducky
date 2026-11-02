@@ -71,7 +71,6 @@ fn script(directory: &Path, name: &str, body: &str) -> ProviderConfig {
         args: vec!["{prompt}".into()],
         review_args: Vec::new(),
         strengths: Vec::new(),
-        daily_request_limit: None,
     }
 }
 

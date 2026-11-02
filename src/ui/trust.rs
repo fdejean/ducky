@@ -69,17 +69,48 @@ pub(super) fn button(label: &str, focused: bool, color: Color) -> Span<'static> 
     Span::styled(label.to_owned(), style)
 }
 impl<'a> App<'a> {
+    /// The directory the trust question is about. For a session worktree that
+    /// is the directory it was made from — see [`Conversation::trust_root`] —
+    /// and for anything else it is the directory itself.
+    fn trust_root(&self) -> PathBuf {
+        self.conversation.trust_root().to_path_buf()
+    }
+
+    /// The user's answer for the directory this session is answered for.
+    pub(super) fn directory_trust(&self) -> Option<Trust> {
+        self.orchestrator.directory_trust(&self.trust_root())
+    }
+
+    /// Workspace consent for the directory being worked in, if it was given —
+    /// naming that directory, which for a session worktree is the worktree
+    /// rather than the directory the question was asked about. A native CLI is
+    /// opened in the worktree, and its own workspace guard will name it.
+    pub(super) fn workspace_consent(&self) -> Option<crate::trust::WorkspaceConsent> {
+        let consent = self.orchestrator.workspace_consent(&self.trust_root())?;
+        if self.conversation.trust_root() == self.cwd {
+            Some(consent)
+        } else {
+            consent.extended_to(&self.cwd)
+        }
+    }
+
+    /// The startup question, about the directory the user opened — never about
+    /// a worktree Ducky made, which they did not open and may not recognise.
+    pub(super) fn workspace_request(&self) -> TrustRequest {
+        preflight::workspace_request(&self.trust_root())
+    }
+
     /// The trust question this directory raises, if any provider raises one.
     ///
     /// Codex speaks first because it refuses outright, where Vibe only loses
     /// AGENTS.md — the harder consequence is the one worth stating.
     pub(super) fn trust_question(&self) -> Option<TrustRequest> {
         if self.workspace_trust_required {
-            return Some(preflight::workspace_request(&self.cwd));
+            return Some(self.workspace_request());
         }
         ProviderId::ALL
             .into_iter()
-            .find_map(|provider| preflight::request(provider, &self.cwd))
+            .find_map(|provider| self.orchestrator.trust_request(provider, &self.cwd))
     }
 
     pub(super) fn open_trust_dialog(
@@ -104,10 +135,10 @@ impl<'a> App<'a> {
     pub(super) fn check_workspace_trust(&mut self) {
         if self.workspace_trust_required
             && self.workspace_dialog.is_none()
-            && self.orchestrator.workspace_consent(&self.cwd).is_none()
-            && self.orchestrator.directory_trust(&self.cwd) != Some(Trust::Untrusted)
+            && self.workspace_consent().is_none()
+            && self.directory_trust() != Some(Trust::Untrusted)
         {
-            self.open_trust_dialog(preflight::workspace_request(&self.cwd), None);
+            self.open_trust_dialog(self.workspace_request(), None);
         }
     }
 
@@ -115,19 +146,14 @@ impl<'a> App<'a> {
         if !self.workspace_trust_required {
             return true;
         }
-        match self.orchestrator.directory_trust(&self.cwd) {
-            Some(Trust::Trusted) if self.orchestrator.workspace_consent(&self.cwd).is_some() => {
-                true
-            }
+        match self.directory_trust() {
+            Some(Trust::Trusted) if self.workspace_consent().is_some() => true,
             Some(Trust::Untrusted) => {
-                self.status_card(
-                    "Workspace not trusted",
-                    preflight::workspace_request(&self.cwd).declined(),
-                );
+                self.status_card("Workspace not trusted", self.workspace_request().declined());
                 false
             }
             None | Some(Trust::Trusted) => {
-                self.open_trust_dialog(preflight::workspace_request(&self.cwd), None);
+                self.open_trust_dialog(self.workspace_request(), None);
                 if let Some(dialog) = self.trust_dialog.as_mut() {
                     dialog.native_session = Some(index);
                 }
@@ -160,12 +186,13 @@ impl<'a> App<'a> {
         } else {
             Trust::Untrusted
         };
+        let root = self.trust_root();
         let answer = if dialog.request.need == preflight::TrustNeed::Workspace {
             self.orchestrator
-                .answer_workspace_trust(&self.cwd, trust, dialog.remember)
+                .answer_workspace_trust(&root, trust, dialog.remember)
         } else {
             self.orchestrator
-                .answer_directory_trust(&self.cwd, trust, dialog.remember)
+                .answer_directory_trust(&root, trust, dialog.remember)
         };
         if let Err(error) = answer {
             self.status_card("Could not save your answer", format!("{error:#}"));
@@ -181,6 +208,12 @@ impl<'a> App<'a> {
         } else {
             "directory trusted for this session".into()
         };
+        // The session's checkout waited on this answer: a worktree is written
+        // into the repository's `.git`, and it is not written into one the user
+        // has not vouched for. See `prepare_workspace`.
+        if dialog.request.need == preflight::TrustNeed::Workspace && !self.workspace_ready {
+            self.prepare_workspace().await;
+        }
         // The user said yes to the question the prompt raised, so send it.
         if let Some(index) = dialog.native_session {
             self.open_session_at(index, screen).await;

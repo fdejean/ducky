@@ -306,7 +306,9 @@ impl<'a> App<'a> {
             "/new" | "/clear" => {
                 // The conversation that was being had is already saved, and is
                 // still in `/resume`. This starts another one beside it, under
-                // the same settings, rather than throwing anything away.
+                // the same settings, rather than throwing anything away — except
+                // a checkout nothing was ever said in, which is not anything.
+                self.discard_unused_worktree().await;
                 self.save_conversation();
                 self.conversation = self.conversation.successor();
                 self.cwd = self.conversation.cwd.clone();

@@ -265,6 +265,11 @@ async fn cursor_malformed_plan_cannot_trigger_the_cli_success_fallback() {
     assert!(requests[4].get("error").is_none());
 }
 
+/// An answer naming an option the question never offered is not an answer, and
+/// an answer to a *different* question is never applied to this one: it is set
+/// aside, and the question stays open until its own answer arrives — here it
+/// never does, because the user goes away (the mailbox closes), which is the
+/// cancelled turn and the typed cancellation Cursor expects.
 #[tokio::test]
 async fn cursor_unknown_options_and_wrong_request_ids_are_cancelled() {
     let responses = [
@@ -292,6 +297,8 @@ async fn cursor_unknown_options_and_wrong_request_ids_are_cancelled() {
         let (events, _received) = mpsc::unbounded_channel();
         let (sender, receiver) = mpsc::unbounded_channel();
         sender.send(response).unwrap();
+        // Nothing else is ever going to be answered: the user is gone.
+        drop(sender);
         acp::run_turn(
             command.to_str().unwrap(),
             ProviderId::Cursor,

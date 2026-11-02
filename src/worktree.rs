@@ -170,6 +170,108 @@ pub async fn prepare_session(
     }))
 }
 
+/// Removes a session worktree Ducky made and nobody used, and its branch.
+///
+/// Only a checkout exactly as [`prepare_session`] left it goes: nothing changed
+/// in the tree, nothing untracked, no commit that exists nowhere else. Anything
+/// more is somebody's work — a Ducky left idle while its user edited there by
+/// hand — and work is kept however the session ended. Returns whether the
+/// worktree was removed; `false` is "kept", and is not an error.
+///
+/// This is the one operation in the crate that deletes a checkout, and the path
+/// comes from a saved conversation, so it is checked before it is believed: the
+/// branch must be Ducky's, the path must lie under `ducky-worktrees`, and git
+/// itself must list it as a *linked* worktree of the original directory's
+/// repository — never the main one. A path that fails any of these is left
+/// alone, and the caller is told why.
+pub async fn discard_session(tree: &SessionWorktree) -> Result<bool> {
+    anyhow::ensure!(
+        tree.branch.starts_with("ducky/"),
+        "refusing to remove {}: {} is not a Ducky session branch",
+        tree.path.display(),
+        tree.branch
+    );
+    anyhow::ensure!(
+        tree.path
+            .components()
+            .any(|component| component.as_os_str() == "ducky-worktrees"),
+        "refusing to remove {}: it is not a Ducky session worktree",
+        tree.path.display()
+    );
+    if !tree.path.is_dir() {
+        return Ok(false); // already gone; nothing to discard
+    }
+    // The session may have started in a subdirectory, in which case `path` is
+    // inside the worktree rather than its root. Git names the root.
+    let Some(root) = git_text(&tree.path, &["rev-parse", "--show-toplevel"]).await? else {
+        return Ok(false);
+    };
+    let root = PathBuf::from(root)
+        .canonicalize()
+        .context("resolving the session worktree")?;
+    let listed = git_text(
+        &tree.original_directory,
+        &["worktree", "list", "--porcelain"],
+    )
+    .await?
+    .unwrap_or_default();
+    // The first block is the main worktree, which this must never touch.
+    let linked = listed.split("\n\n").skip(1).any(|entry| {
+        entry
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+            .and_then(|path| Path::new(path).canonicalize().ok())
+            .is_some_and(|path| path == root)
+    });
+    if !linked {
+        return Ok(false);
+    }
+    let dirty = git_text(&root, &["status", "--porcelain", "--untracked-files=all"])
+        .await?
+        .is_none_or(|status| !status.is_empty());
+    if dirty {
+        return Ok(false);
+    }
+    // Commits reachable from this worktree's HEAD and from no other ref. The
+    // branch is excluded so that it does not vouch for itself, and the refs
+    // are named kind by kind rather than with `--all`, which would count this
+    // worktree's own HEAD among the alibis.
+    let exclusive = git_text(
+        &root,
+        &[
+            "rev-list",
+            "--count",
+            "HEAD",
+            "--not",
+            &format!("--exclude={}", tree.branch),
+            "--branches",
+            "--tags",
+            "--remotes",
+        ],
+    )
+    .await?;
+    if exclusive.as_deref() != Some("0") {
+        return Ok(false);
+    }
+    checked_output(
+        git()
+            .args(["worktree", "remove"])
+            .arg(&root)
+            .current_dir(&tree.original_directory),
+        "removing the session worktree",
+    )
+    .await?;
+    checked_output(
+        git()
+            .args(["branch", "-D", &tree.branch])
+            .current_dir(&tree.original_directory),
+        "removing the session branch",
+    )
+    .await?;
+    Ok(true)
+}
+
 struct WorktreeStart {
     /// The commit-ish `git worktree add` checks out.
     revision: String,
@@ -326,6 +428,35 @@ impl WorktreeManager {
             );
         }
         Ok((path, branch))
+    }
+
+    /// Removes a lead worktree this manager created, and its branch.
+    ///
+    /// For the two ends of a `ducky run` that leave nothing worth keeping: the
+    /// changes were applied to the checkout, or there were none. A worktree
+    /// whose changes the user declined is not removed by anything — it is the
+    /// only copy of that work. `--force`, because an integrated worktree still
+    /// holds the uncommitted edits that were just copied out of it.
+    pub async fn remove(&self, worktree: &Path, branch: &str) -> Result<()> {
+        anyhow::ensure!(
+            branch.starts_with("ducky/"),
+            "refusing to remove {}: {branch} is not a Ducky branch",
+            worktree.display()
+        );
+        checked_output(
+            git()
+                .args(["worktree", "remove", "--force"])
+                .arg(worktree)
+                .current_dir(&self.repo),
+            "removing the lead worktree",
+        )
+        .await?;
+        checked_output(
+            git().args(["branch", "-D", branch]).current_dir(&self.repo),
+            "removing the lead branch",
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn diff(&self, worktree: &Path) -> Result<String> {
@@ -583,6 +714,134 @@ mod tests {
         assert_eq!(
             from_current.base,
             "the branch Ducky was started on (feature)"
+        );
+    }
+
+    async fn committed_repository() -> tempfile::TempDir {
+        let temp = repository().await;
+        std::fs::write(temp.path().join("file"), "committed\n").unwrap();
+        command(temp.path(), &["add", "."]).await;
+        command(temp.path(), &["commit", "-qm", "initial"]).await;
+        temp
+    }
+
+    async fn branches(repo: &Path) -> String {
+        git_text(repo, &["branch", "--list", "ducky/*"])
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// Opening Ducky and closing it again used to leave a worktree and a branch
+    /// behind in the repository, every time. A checkout nobody touched goes.
+    #[tokio::test]
+    async fn an_untouched_session_worktree_is_discarded_with_its_branch() {
+        let temp = committed_repository().await;
+        let project = temp.path().join("nested");
+        std::fs::create_dir_all(&project).unwrap();
+        command(temp.path(), &["add", "."]).await;
+        let tree = session(&project, "idle").await.unwrap().unwrap();
+        assert!(tree.path.is_dir());
+        assert!(branches(temp.path()).await.contains(&tree.branch));
+
+        assert!(discard_session(&tree).await.unwrap());
+
+        assert!(!tree.path.exists(), "the worktree was left behind");
+        assert!(
+            !branches(temp.path()).await.contains(&tree.branch),
+            "the branch was left behind"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("file")).unwrap(),
+            "committed\n",
+            "the checkout Ducky was started in is untouched"
+        );
+        assert!(
+            !discard_session(&tree).await.unwrap(),
+            "a worktree that is already gone is nothing to discard"
+        );
+    }
+
+    /// Work in the worktree — an edit, a new file, a commit of its own — is
+    /// somebody's, and it stays whatever the session did.
+    #[tokio::test]
+    async fn a_session_worktree_with_work_in_it_is_kept() {
+        let temp = committed_repository().await;
+        let edited = session(temp.path(), "edited").await.unwrap().unwrap();
+        std::fs::write(edited.path.join("file"), "changed by hand\n").unwrap();
+        assert!(!discard_session(&edited).await.unwrap());
+        assert!(edited.path.is_dir());
+
+        let added = session(temp.path(), "added").await.unwrap().unwrap();
+        std::fs::write(added.path.join("new.txt"), "untracked\n").unwrap();
+        assert!(!discard_session(&added).await.unwrap());
+        assert!(added.path.is_dir());
+
+        let committed = session(temp.path(), "committed").await.unwrap().unwrap();
+        std::fs::write(committed.path.join("file"), "committed here\n").unwrap();
+        command(&committed.path, &["add", "."]).await;
+        command(&committed.path, &["commit", "-qm", "work on the branch"]).await;
+        assert!(
+            !discard_session(&committed).await.unwrap(),
+            "a commit that exists on no other branch would be lost"
+        );
+        assert!(committed.path.is_dir());
+        assert!(branches(temp.path()).await.contains(&committed.branch));
+    }
+
+    /// The path in a saved conversation is data, and this is the one operation
+    /// that deletes a checkout. A record that names the main checkout, or
+    /// anything that is not a Ducky worktree on a Ducky branch, is refused.
+    #[tokio::test]
+    async fn discarding_never_touches_a_checkout_that_is_not_a_ducky_session_worktree() {
+        let temp = committed_repository().await;
+        let main_checkout = SessionWorktree {
+            original_directory: temp.path().to_path_buf(),
+            path: temp.path().to_path_buf(),
+            branch: "ducky/forged".into(),
+            base: String::new(),
+        };
+        assert!(discard_session(&main_checkout).await.is_err());
+        assert!(temp.path().join("file").is_file());
+
+        let foreign_branch = SessionWorktree {
+            branch: "main".into(),
+            ..session(temp.path(), "real").await.unwrap().unwrap()
+        };
+        assert!(discard_session(&foreign_branch).await.is_err());
+        assert!(foreign_branch.path.is_dir());
+
+        // A plain directory under a convincing name is not a linked worktree.
+        let impostor = temp.path().join("ducky-worktrees/impostor");
+        std::fs::create_dir_all(&impostor).unwrap();
+        std::fs::write(impostor.join("precious"), "mine").unwrap();
+        let not_a_worktree = SessionWorktree {
+            original_directory: temp.path().to_path_buf(),
+            path: impostor.clone(),
+            branch: "ducky/impostor".into(),
+            base: String::new(),
+        };
+        assert!(!discard_session(&not_a_worktree).await.unwrap());
+        assert!(impostor.join("precious").is_file());
+    }
+
+    /// A `ducky run` whose work was applied, or that did no work, leaves no
+    /// worktree behind; the branch goes with it.
+    #[tokio::test]
+    async fn a_lead_worktree_is_removed_with_its_branch() {
+        let temp = committed_repository().await;
+        let manager = WorktreeManager::discover(temp.path())
+            .await
+            .unwrap()
+            .unwrap();
+        let (path, branch) = manager.create("lead").await.unwrap();
+        std::fs::write(path.join("file"), "integrated edit\n").unwrap();
+        manager.remove(&path, &branch).await.unwrap();
+        assert!(!path.exists());
+        assert!(!branches(temp.path()).await.contains(&branch));
+        assert!(
+            manager.remove(&path, "main").await.is_err(),
+            "only a Ducky branch may be removed this way"
         );
     }
 }

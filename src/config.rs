@@ -75,14 +75,21 @@ pub struct RoutingConfig {
     pub provider_policy: ProviderPolicy,
 }
 
+/// The questions `ducky run` asks before it spends a request or touches the
+/// primary checkout. See [`crate::confirm`].
+///
+/// A setting here is one the code reads. Two that shipped for a while were
+/// not — `allow_network_tools` and `providers.<id>.daily_request_limit` were
+/// parsed, shown in `/config`, and consulted by nothing — and a knob that turns
+/// nothing is worse than no knob, because the person who set it believes it
+/// held. Both are gone; [`Config::load`] says so once to anyone whose file
+/// still has them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default = "default_true")]
     pub require_launch_approval: bool,
     #[serde(default = "default_true")]
     pub require_integration_approval: bool,
-    #[serde(default)]
-    pub allow_network_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,8 +103,6 @@ pub struct ProviderConfig {
     pub review_args: Vec<String>,
     #[serde(default)]
     pub strengths: Vec<String>,
-    #[serde(default)]
-    pub daily_request_limit: Option<u64>,
 }
 
 impl Default for Config {
@@ -127,7 +132,6 @@ impl Default for PolicyConfig {
         Self {
             require_launch_approval: true,
             require_integration_approval: true,
-            allow_network_tools: false,
         }
     }
 }
@@ -201,6 +205,32 @@ impl Config {
                 "removing the obsolete Codex `review --uncommitted` review_args; reviews now use the standard JSON exec stream",
             );
         }
+        // Settings that were parsed and never read. Serde would drop them without
+        // a word, which is how they went unnoticed as settings; the person who
+        // set one is told that it never did anything, once, so they can take it
+        // out rather than go on relying on it.
+        if value
+            .get("policy")
+            .and_then(|policy| policy.get("allow_network_tools"))
+            .is_some()
+        {
+            notices.push(
+                "ignoring `policy.allow_network_tools`: Ducky never enforced it and the setting has been removed; a provider's network access is governed by its own sandbox",
+            );
+        }
+        if value
+            .get("providers")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|providers| {
+                providers
+                    .values()
+                    .any(|provider| provider.get("daily_request_limit").is_some())
+            })
+        {
+            notices.push(
+                "ignoring `providers.*.daily_request_limit`: Ducky never enforced it and the setting has been removed; routing is bounded by `routing.provider_policy` instead",
+            );
+        }
         let mut config: Self = value.try_into()?;
         // Older saved configurations name every provider explicitly. Introduce
         // the new CLI without replacing a user's disabled or customized entry.
@@ -269,7 +299,6 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                 ],
                 review_args: vec![],
                 strengths: vec!["analysis".into(), "review".into(), "large-context".into()],
-                daily_request_limit: None,
             },
         ),
         (
@@ -286,7 +315,6 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                 ],
                 review_args: vec![],
                 strengths: vec!["implementation".into(), "debugging".into(), "review".into()],
-                daily_request_limit: None,
             },
         ),
         (
@@ -307,7 +335,6 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                 // matched a task and scored Mistral nothing. Tier is chosen by
                 // `/tier`, not by claiming it as a strength.
                 strengths: vec!["implementation".into()],
-                daily_request_limit: None,
             },
         ),
         (
@@ -324,7 +351,6 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                 ],
                 review_args: vec![],
                 strengths: vec!["implementation".into(), "debugging".into(), "review".into()],
-                daily_request_limit: None,
             },
         ),
         (
@@ -341,7 +367,6 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                 ],
                 review_args: vec![],
                 strengths: vec!["implementation".into(), "debugging".into(), "review".into()],
-                daily_request_limit: None,
             },
         ),
     ]
@@ -508,11 +533,43 @@ mod tests {
         let light: Config = toml::from_str("[interface]\nappearance = \"light\"\n").unwrap();
         assert_eq!(light.interface.appearance, Appearance::Light);
 
-        let existing: Config = toml::from_str("[policy]\nallow_network_tools = true\n").unwrap();
+        let existing: Config =
+            toml::from_str("[policy]\nrequire_integration_approval = false\n").unwrap();
         assert_eq!(existing.interface.appearance, Appearance::Dark);
         assert!(
             existing.interface.notify,
             "a config written before the switch existed still notifies"
+        );
+    }
+
+    /// A setting nothing reads is removed rather than left to reassure. A file
+    /// that still carries one goes on loading — the rest of it is fine — and its
+    /// owner is told, once, that the knob never turned anything.
+    #[test]
+    fn settings_that_never_did_anything_are_named_rather_than_silently_dropped() {
+        let (config, notices) = Config::parse_saved(
+            "[policy]\nallow_network_tools = false\n\n[providers.codex]\ncommand = 'codex'\ndaily_request_limit = 40\n",
+        )
+        .unwrap();
+        assert_eq!(config.providers[&ProviderId::Codex].command, "codex");
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("allow_network_tools")
+                    && notice.contains("never enforced")),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("daily_request_limit")
+                    && notice.contains("never enforced")),
+            "{notices:?}"
+        );
+        let written = toml::to_string(&Config::default()).unwrap();
+        assert!(
+            !written.contains("allow_network_tools") && !written.contains("daily_request_limit"),
+            "a fresh config must not offer a setting that does nothing: {written}"
         );
     }
 

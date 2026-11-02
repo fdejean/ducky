@@ -238,6 +238,54 @@ pub(crate) fn test_image() -> Vec<u8> {
     bytes
 }
 
+/// Where the provider CLIs keep their own state, for the few things Ducky reads
+/// out of it.
+///
+/// Ducky reads a provider's files for three reasons and writes them for none:
+/// Vibe's `trusted_folders.toml`, to avoid asking a question Vibe has already
+/// had answered; the `meta.json` Vibe writes for a session, to learn the id of
+/// one it just ran; and the counters in that file, to subtract a resumed
+/// session's earlier spend. Every one of those is the user's own data, and a
+/// test that reaches them is reading the developer's — which AGENTS.md calls
+/// the quieter violation, because the test passes either way and asserts
+/// against whoever ran it. So the locations are a value: [`from_environment`]
+/// for the binary, [`none`] for everything that must read nothing.
+///
+/// [`from_environment`]: Self::from_environment
+/// [`none`]: Self::none
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderHomes {
+    vibe: Option<PathBuf>,
+}
+
+impl ProviderHomes {
+    /// The installed CLIs' real locations: `VIBE_HOME`, or `~/.vibe`.
+    pub fn from_environment() -> Self {
+        Self {
+            vibe: std::env::var_os("VIBE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| dirs::home_dir().map(|home| home.join(".vibe"))),
+        }
+    }
+
+    /// Nowhere. Nothing of a provider's is read.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Vibe's home at `home` — a fixture's, in a test.
+    #[must_use]
+    pub fn with_vibe(mut self, home: impl Into<PathBuf>) -> Self {
+        self.vibe = Some(home.into());
+        self
+    }
+
+    /// Vibe's home, if there is one to read.
+    pub fn vibe(&self) -> Option<&Path> {
+        self.vibe.as_deref()
+    }
+}
+
 /// One provider invocation. `resume` continues an existing provider-native
 /// conversation instead of starting a new one.
 #[derive(Debug, Clone)]
@@ -255,6 +303,11 @@ pub struct RunRequest<'a> {
     /// this is the only chance the user gets to say.
     pub approval: ApprovalMode,
     pub interactions: Option<InteractionReceiver>,
+    /// Where this provider keeps its own state, for what a turn reads from it:
+    /// the session it saved, and the counters it saved with it. See
+    /// [`ProviderHomes`]. `None` reads nothing, and is what every request
+    /// starts as; the adapter that knows where its provider lives fills it in.
+    pub provider_home: Option<&'a Path>,
 }
 
 impl<'a> RunRequest<'a> {
@@ -269,7 +322,14 @@ impl<'a> RunRequest<'a> {
             trusted: false,
             approval: ApprovalMode::default(),
             interactions: None,
+            provider_home: None,
         }
+    }
+
+    /// Let this turn read the provider's own saved state from `home`.
+    pub fn provider_home(mut self, home: Option<&'a Path>) -> Self {
+        self.provider_home = home;
+        self
     }
 
     pub fn images(mut self, images: &'a [ImageAttachment]) -> Self {
@@ -369,10 +429,30 @@ pub trait AgentAdapter: Send + Sync {
 pub struct CommandAdapter {
     id: ProviderId,
     config: ProviderConfig,
+    /// Where this provider keeps its state. `None` until
+    /// [`with_homes`](Self::with_homes) says, and `None` reads nothing.
+    home: Option<PathBuf>,
 }
 impl CommandAdapter {
     pub fn new(id: ProviderId, config: ProviderConfig) -> Self {
-        Self { id, config }
+        Self {
+            id,
+            config,
+            home: None,
+        }
+    }
+
+    /// Tell the adapter where its provider lives, so a turn can read what the
+    /// provider saved. See [`ProviderHomes`].
+    #[must_use]
+    pub fn with_homes(mut self, homes: &ProviderHomes) -> Self {
+        self.home = match self.id {
+            ProviderId::Mistral => homes.vibe().map(Path::to_path_buf),
+            ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode | ProviderId::Cursor => {
+                None
+            }
+        };
+        self
     }
     fn rendered_args(&self, request: &RunRequest<'_>) -> Result<Vec<String>> {
         anyhow::ensure!(
@@ -385,6 +465,16 @@ impl CommandAdapter {
             &self.config.args
         };
         let prompt = request.full_prompt();
+        // The prompt goes to the CLI as one argument, and every CLI Ducky runs
+        // reads an argument that opens with `-` as a flag. The interactive
+        // transports carry the prompt inside a protocol message and have no
+        // such edge; this path is argv, so it refuses rather than let the task
+        // become somebody else's option.
+        anyhow::ensure!(
+            !prompt.starts_with('-'),
+            "the prompt begins with `-`, which `{}` would read as a command-line flag rather than as the task; rephrase it so it does not open with a dash",
+            self.config.command
+        );
         let mut args = template
             .iter()
             .map(|arg| arg.replace("{prompt}", &prompt))
@@ -518,6 +608,9 @@ impl AgentAdapter for CommandAdapter {
                 Arc::new(AsyncMutex::new(receiver))
             })
         });
+        // The adapter is what knows where its provider lives; the request
+        // arrives not knowing, and is told before a transport reads anything.
+        let request = request.provider_home(self.home.as_deref());
         if let Some(interactions) = interactions
             && let Some(transport) = interactive::transport_for(self.id)
         {
@@ -539,6 +632,10 @@ impl AgentAdapter for CommandAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Its own process group, so that stopping the run stops the commands
+        // the agent started and not only the agent. See [`ProcessGroup`].
+        #[cfg(unix)]
+        command.process_group(0);
         match self.id {
             ProviderId::Mistral => {
                 if let Some(model) = request.model {
@@ -560,6 +657,7 @@ impl AgentAdapter for CommandAdapter {
         let mut child = command
             .spawn()
             .with_context(|| format!("launching {}", self.config.command))?;
+        let mut group = ProcessGroup::of(&child);
         let stdout = child.stdout.take().context("missing agent stdout")?;
         let stderr = child.stderr.take().context("missing agent stderr")?;
         let provider = self.id;
@@ -601,10 +699,16 @@ impl AgentAdapter for CommandAdapter {
             events
         });
         let status = child.wait().await?;
+        // The agent has exited; anything still in its group is a command it
+        // left behind, and one still holding the pipes would keep the two
+        // readers below from ever finishing.
+        group.kill();
         let (mut events, mut transcoder) = stdout_task.await?;
         events.extend(stderr_task.await?);
         if self.id == ProviderId::Mistral
-            && let Some(session_id) = latest_vibe_session_id(request.cwd, started_at)
+            && let Some(home) = &self.home
+            && let Some(session_id) =
+                find_vibe_session(&home.join("logs/session"), request.cwd, started_at)
         {
             events.push(AgentEvent::Json(serde_json::json!({
                 "type": "ducky.session",
@@ -633,13 +737,55 @@ impl AgentAdapter for CommandAdapter {
     }
 }
 
-fn latest_vibe_session_id(cwd: &Path, started_at: SystemTime) -> Option<String> {
-    let vibe_home = std::env::var_os("VIBE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".vibe")))?;
-    find_vibe_session(&vibe_home.join("logs/session"), cwd, started_at)
+/// The process group a one-shot provider runs in, and the end of it.
+///
+/// `kill_on_drop` reaches the CLI and nothing the CLI spawned: a `cargo build`
+/// the agent started outlived Esc, still writing into the working tree after
+/// the run that asked for it was gone. The interactive transports already put
+/// each provider in a group of its own ([`interactive::process::Process`]) and
+/// signal the group; this is the same rule for the one-shot path, which predates
+/// them and had the leak.
+///
+/// Dropping it is the cancellation: the future that owns the run is dropped,
+/// and the group goes with it. A completed run kills the group too, after the
+/// agent has exited, so a leftover descendant can neither keep working nor keep
+/// the output pipes open.
+struct ProcessGroup {
+    #[cfg(unix)]
+    id: Option<nix::unistd::Pid>,
 }
 
+impl ProcessGroup {
+    fn of(child: &tokio::process::Child) -> Self {
+        #[cfg(not(unix))]
+        let _ = child;
+        Self {
+            #[cfg(unix)]
+            id: child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .map(nix::unistd::Pid::from_raw),
+        }
+    }
+
+    /// Signal every process in the group, once. A group that is already empty
+    /// is simply not there to signal, which is not an error.
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.id.take() {
+            let _ = nix::sys::signal::killpg(id, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// The session Vibe just wrote for `cwd`: its programmatic output omits the id,
+/// so the `meta.json` it saved since the run began is the only place to read it.
 fn find_vibe_session(save_dir: &Path, cwd: &Path, started_at: SystemTime) -> Option<String> {
     let threshold = started_at
         .checked_sub(Duration::from_secs(2))
@@ -672,6 +818,31 @@ fn find_vibe_session(save_dir: &Path, cwd: &Path, started_at: SystemTime) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An adapter that has not been told where its provider lives reads none
+    /// of the provider's files — which is what every test gets, and what a
+    /// machine with no home directory gets. Only Vibe has anything to be read.
+    #[test]
+    fn an_adapter_reads_a_providers_home_only_when_told_where_it_is() {
+        let homes = ProviderHomes::none().with_vibe("/isolated/vibe");
+        assert_eq!(
+            adapter(ProviderId::Mistral)
+                .with_homes(&homes)
+                .home
+                .as_deref(),
+            Some(Path::new("/isolated/vibe"))
+        );
+        assert_eq!(adapter(ProviderId::Mistral).home, None);
+        for id in [
+            ProviderId::Claude,
+            ProviderId::Codex,
+            ProviderId::OpenCode,
+            ProviderId::Cursor,
+        ] {
+            assert_eq!(adapter(id).with_homes(&homes).home, None, "{id}");
+        }
+        assert_eq!(ProviderHomes::none(), ProviderHomes::default());
+    }
 
     /// `as_str` is the canonical spelling, so every provider must round-trip
     /// through it. A new variant that forgets an arm fails here rather than
@@ -708,7 +879,6 @@ mod tests {
                 args: vec!["--json".into(), "{prompt}".into()],
                 review_args: vec![],
                 strengths: vec![],
-                daily_request_limit: None,
             },
         )
     }
@@ -808,6 +978,38 @@ mod tests {
                 "{provider} ignored the user's trust"
             );
         }
+    }
+
+    /// A one-shot prompt is one argv entry, and an entry that opens with `-` is
+    /// a flag to every CLI here. `--dangerously-skip-permissions` typed as a
+    /// task would be obeyed as an option, so it is refused rather than passed.
+    /// A plan-mode prompt opens with the preamble and is not affected.
+    #[test]
+    fn a_one_shot_prompt_that_opens_with_a_dash_is_refused_not_passed_as_a_flag() {
+        let error = adapter(ProviderId::Claude)
+            .rendered_args(&RunRequest::new(
+                "--dangerously-skip-permissions",
+                Path::new("."),
+            ))
+            .expect_err("a prompt the CLI would read as a flag must not be rendered");
+        assert!(error.to_string().contains("flag"), "{error}");
+        assert!(
+            adapter(ProviderId::Claude)
+                .rendered_args(
+                    &RunRequest::new("- fix the lexer", Path::new("."))
+                        .approval(ApprovalMode::Plan)
+                )
+                .is_ok(),
+            "the plan preamble is what the CLI sees first"
+        );
+        assert_eq!(
+            args(
+                ProviderId::Claude,
+                RunRequest::new("fix -v handling", Path::new("."))
+            ),
+            vec!["--json", "fix -v handling"],
+            "a dash inside the prompt is text"
+        );
     }
 
     /// Claude has no such guard, so nothing is appended to its command.
@@ -947,6 +1149,102 @@ mod tests {
             .expect_err("codex cannot resume without an exec command");
         assert!(error.to_string().contains("exec"), "{error}");
     }
+    /// A stand-in provider that starts a background command writing a heartbeat,
+    /// as an agent running `cargo build` would. Returns the adapter and the
+    /// heartbeat file.
+    #[cfg(unix)]
+    fn provider_with_a_background_command(
+        directory: &Path,
+        body_after_spawn: &str,
+    ) -> (CommandAdapter, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let heartbeat = directory.join("heartbeat");
+        let script = directory.join("agent.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n( while :; do printf x >> '{}'; sleep 0.05; done ) &\n{body_after_spawn}\n",
+                heartbeat.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let adapter = CommandAdapter::new(
+            ProviderId::Claude,
+            ProviderConfig {
+                enabled: true,
+                command: script.to_string_lossy().into_owned(),
+                args: vec!["{prompt}".into()],
+                review_args: vec![],
+                strengths: vec![],
+            },
+        );
+        (adapter, heartbeat)
+    }
+
+    #[cfg(unix)]
+    async fn heartbeat_has_stopped(heartbeat: &Path) -> bool {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = fs::read(heartbeat).map(|bytes| bytes.len()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after = fs::read(heartbeat).map(|bytes| bytes.len()).unwrap_or(0);
+        before == after
+    }
+
+    /// The agent exits; the command it started does not. It is in the agent's
+    /// group, so the end of the run is the end of it — and the run *has* an
+    /// end, which it would not if the command kept the output pipe open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finished_run_does_not_leave_the_agents_commands_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let (adapter, heartbeat) = provider_with_a_background_command(
+            temp.path(),
+            "sleep 0.2\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\"}'",
+        );
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            adapter.execute(RunRequest::new("go", temp.path()), None),
+        )
+        .await
+        .expect("a leftover command must not keep the run from finishing")
+        .unwrap();
+        assert!(output.success);
+        assert!(
+            heartbeat_has_stopped(&heartbeat).await,
+            "the agent's background command outlived the run"
+        );
+    }
+
+    /// Esc drops the future that owns the run. The agent dies with it, and so
+    /// must everything the agent started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_run_stops_the_agents_commands_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let (adapter, heartbeat) = provider_with_a_background_command(temp.path(), "sleep 30");
+        let cwd = temp.path().to_path_buf();
+        let run = tokio::spawn(async move {
+            adapter
+                .execute(RunRequest::new("go", &cwd), None)
+                .await
+                .map(|output| output.success)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !heartbeat.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stand-in provider starts its background command");
+        run.abort();
+        let _ = run.await;
+        assert!(
+            heartbeat_has_stopped(&heartbeat).await,
+            "the agent's background command survived the cancelled run"
+        );
+    }
+
     #[test]
     fn finds_the_vibe_session_created_for_this_working_directory() {
         let temp = tempfile::tempdir().unwrap();

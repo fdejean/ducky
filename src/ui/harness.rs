@@ -194,6 +194,41 @@ impl Fixture {
         &self.working_directory
     }
 
+    /// Make the fixture directory a real repository with one commit, so that a
+    /// session can have a worktree. The marker [`new`](Fixture::new) leaves is
+    /// enough for the trust question and nothing else; `git worktree add` wants
+    /// the real thing. Git is run with the developer's own configuration kept
+    /// out of it, so a global hook or signing key cannot reach the test.
+    #[must_use]
+    pub fn with_repository(self) -> Self {
+        std::fs::remove_dir_all(self.working_directory.join(".git"))
+            .expect("replace the fixture's marker with a repository");
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.working_directory)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Ducky Fixture"]);
+        git(&["config", "user.email", "fixture@example.test"]);
+        std::fs::write(self.working_directory.join("README"), "fixture\n")
+            .expect("write a file to commit");
+        git(&["add", "README"]);
+        git(&["commit", "-qm", "fixture"]);
+        self
+    }
+
     /// Supply only temporary native history readers; defaults to none so a
     /// picker test cannot scan the machine's provider conversations.
     #[must_use]
@@ -479,6 +514,32 @@ impl Harness<'_> {
         self.app.workspace_trust_required = true;
         self.app.check_workspace_trust();
         self.draw();
+    }
+
+    /// Start the session the way the binary does, worktrees included: the
+    /// startup question first, and the session's checkout only once it is
+    /// answered. The fixture directory has to be a real repository for a
+    /// worktree to come of it — see [`Fixture::with_repository`].
+    pub async fn start_session_with_worktree(&mut self) {
+        self.app.workspace_trust_required = true;
+        self.app.worktrees = true;
+        self.app.workspace_ready = false;
+        self.app.prepare_workspace().await;
+        self.draw();
+    }
+
+    /// Leave, the way the event loop does on the way out: an unused checkout is
+    /// let go of and the conversation is written down. Returns the id the
+    /// binary would print as `ducky --resume <id>`, if there is one to print.
+    pub async fn leave(&mut self) -> Option<String> {
+        self.app.close().await.session_id
+    }
+
+    /// The directory the interface is working in right now — the session's
+    /// worktree once one has been made, the fixture directory before that.
+    #[must_use]
+    pub fn current_directory(&self) -> &std::path::Path {
+        &self.app.cwd
     }
     /// Simulate focus leaving while the terminal hides its caret independently.
     pub fn lose_window_focus(&mut self) {

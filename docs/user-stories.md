@@ -237,6 +237,14 @@ saved worktree or the original checkout. Quitting prints `ducky --resume <id>` t
 to this conversation later. Use `ducky --no-worktree` to keep new sessions in the original
 checkout.
 
+The worktree is made only after the workspace question (§3.4) is answered — it is a branch
+and a checkout written into the repository's `.git`, and whether Ducky may work in that
+repository is exactly the question — and the answer given for the directory covers the
+worktrees made from it (`Conversation::trust_root`). A session that is opened and closed
+with nothing said in it leaves no worktree, no branch, and no entry in `/resume`, so long
+as nothing in the checkout was touched by hand (`worktree::discard_session`). One that was
+edited by hand, or that had a conversation, stays.
+
 Ducky has one conversation at a time, by design. Restoring *is* switching here.
 
 Command: `/resume`, `/rename` · Key: `Ctrl+A` · `ui/picker.rs`, `session/mod.rs`
@@ -347,9 +355,13 @@ After consent Ducky confirms the native provider's workspace guard, using Vibe's
 **I want** a y/N before it spends a request and before it merges,
 **so that** automation can't quietly rewrite my working tree.
 
-`--yes` answers all of them. This is the **only** module in the crate that reads stdin;
-the TUI never routes through it, because a blocking `read_line` inside a full-screen
-terminal would corrupt the frame.
+`--yes` answers both of Ducky's own questions. It does not answer a *provider's* trust
+question (§3.4), and neither does turning `require_launch_approval` off: vouching for a
+directory is its own decision, and `ducky run --trust` is the only way to make it without
+a terminal. Without it the question is put on the terminal, and a run with no terminal to
+answer on declines. This is the **only** module in the crate that reads stdin; the TUI
+never routes through it, because a blocking `read_line` inside a full-screen terminal
+would corrupt the frame.
 
 `confirm.rs` (`Confirmations`) · `config.toml` → `[policy]`
 
@@ -732,11 +744,13 @@ CLI: `ducky config` · `config.rs`
 
 ### 7.1 Run one task, non-interactively
 **As** someone wiring Ducky into a script or CI,
-**I want** `ducky run "<task>" [--agent X] [--cwd P] [--yes]`,
+**I want** `ducky run "<task>" [--agent X] [--cwd P] [--yes] [--trust]`,
 **so that** the same routing and review I get in the TUI is available headless.
 
 Prints the session id, the provider that led, whether the work was integrated, and the
-worktree path.
+worktree path if one was kept. The lead's worktree is removed once its changes are applied
+to the checkout, or when it changed nothing; one whose changes you declined stays, and the
+run says where.
 
 CLI: `ducky run` · `orchestrator.rs`
 

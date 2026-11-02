@@ -15,7 +15,7 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Approve Ducky launch and integration prompts"
+        help = "Approve Ducky's own launch and integration prompts (not a provider's trust question; see --trust)"
     )]
     yes: bool,
     #[arg(
@@ -56,6 +56,11 @@ enum Commands {
         agent: Option<ProviderId>,
         #[arg(long, default_value = ".")]
         cwd: PathBuf,
+        /// Vouch for the directory, for a provider that needs it: Codex's
+        /// git guard is waived for this run, Vibe is passed --trust, and
+        /// Cursor is passed --trust, which Cursor itself remembers.
+        #[arg(long)]
+        trust: bool,
     },
     Status,
     /// What is wrong with this machine, and what to type to fix it.
@@ -103,11 +108,16 @@ async fn main() -> Result<()> {
                 path.display()
             );
         }
-        Some(Commands::Run { task, agent, cwd }) => {
+        Some(Commands::Run {
+            task,
+            agent,
+            cwd,
+            trust,
+        }) => {
             let prompt = task.join(" ");
             anyhow::ensure!(!prompt.trim().is_empty(), "task must not be empty");
             let cwd = project_directory(cwd)?;
-            let result = orchestrator()?.run(&prompt, agent, &cwd).await?;
+            let result = orchestrator()?.run(&prompt, agent, &cwd, trust).await?;
             println!(
                 "\nSession: {}\nLead: {}\nIntegrated: {}",
                 result.session_id, result.decision.lead, result.integrated
@@ -238,12 +248,28 @@ mod tests {
         ])
         .unwrap();
         assert!(parsed.path.is_none());
-        let Some(Commands::Run { task, agent, cwd }) = parsed.command else {
+        let Some(Commands::Run {
+            task,
+            agent,
+            cwd,
+            trust,
+        }) = parsed.command
+        else {
             panic!("run was not parsed")
         };
         assert_eq!(task, ["fix", "the", "bug"]);
         assert_eq!(agent, Some(ProviderId::Codex));
         assert_eq!(cwd, PathBuf::from("/tmp/project"));
+        assert!(!trust, "trust is never implied");
+        let trusted = Cli::try_parse_from(["ducky", "run", "--trust", "fix"]).unwrap();
+        assert!(matches!(
+            trusted.command,
+            Some(Commands::Run { trust: true, .. })
+        ));
+        assert!(
+            Cli::try_parse_from(["ducky", "--trust", "/tmp"]).is_err(),
+            "--trust belongs to `run`: the interface asks its own question"
+        );
         let interactive = Cli::try_parse_from(["ducky", "/tmp/project"]).unwrap();
         assert_eq!(interactive.path, Some(PathBuf::from("/tmp/project")));
     }

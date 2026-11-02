@@ -38,6 +38,17 @@ impl WorkspaceConsent {
     pub fn matches(&self, directory: &Path) -> bool {
         directory.canonicalize().ok().as_deref() == Some(self.directory.as_path())
     }
+
+    /// This consent, as it applies to a session worktree of the directory it
+    /// was given for. The caller has established that `directory` is one (see
+    /// [`crate::session::Conversation::trust_root`]); this only puts the
+    /// worktree's own path on it, which is the path a native CLI is opened in
+    /// and the path its workspace guard will name.
+    pub fn extended_to(&self, directory: &Path) -> Option<Self> {
+        Some(Self {
+            directory: directory.canonicalize().ok()?,
+        })
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

@@ -241,7 +241,7 @@ async fn preserving_vibe_context_keeps_it_out_of_subscription_routing() {
                 used_percent: Some(25.0),
                 window_minutes: None,
                 resets_at: None,
-                source: QuotaSource::ProviderReported,
+                source: QuotaSource::SessionContext,
             }],
         },
     );

@@ -67,22 +67,28 @@ pub fn codex_app_server() -> Box<dyn Transcoder> {
     Box::new(codex_app_server::AppServer::default())
 }
 
-/// Collect every event a recorded stream produces. Used by the fixture tests and
-/// by any caller that wants a whole run rather than a live feed.
 /// Replay a provider's recorded wire format through the same stream parser used
-/// live. Its CLI stdout and ACP output are different protocols.
+/// live, for a caller that has the whole log rather than a live feed.
+///
+/// A log is JSON-RPC or it is the CLI's own stdout, and JSON-RPC from Codex is
+/// its app-server — which is *not* ACP, however alike the two look. This used
+/// to hand every JSON-RPC log to the ACP transcoder, so an interactive Codex
+/// turn's `thread/tokenUsage/updated` was never read and the ledger recorded
+/// the turn as costing nothing, while the footer beside it — fed by the right
+/// transcoder live — showed the real count. Nothing failed; the figures just
+/// disagreed. See [`codex_app_server`] for the same mistake made the other way.
 pub(crate) fn normalized_output(
     provider: ProviderId,
     events: &[crate::provider::AgentEvent],
 ) -> Vec<RunEvent> {
     use crate::provider::AgentEvent;
-    let is_acp = events
+    let json_rpc = events
         .iter()
         .any(|event| matches!(event, AgentEvent::Json(value) if value.get("jsonrpc").is_some()));
-    let mut transcoder = if is_acp {
-        acp()
-    } else {
-        for_provider(provider)
+    let mut transcoder = match (json_rpc, provider) {
+        (true, ProviderId::Codex) => codex_app_server(),
+        (true, _) => acp(),
+        (false, _) => for_provider(provider),
     };
     let mut normalized = Vec::new();
     for event in events {
@@ -178,6 +184,45 @@ mod tests {
                 "{provider} echoed its system prompt into the transcript"
             );
         }
+    }
+
+    /// A recorded interactive Codex turn is JSON-RPC, and so is a recorded ACP
+    /// turn. They are not the same protocol, and the replay has to know which
+    /// one it is holding: the app-server's token report is not an ACP
+    /// `usage_update`, and reading it as one loses the whole count.
+    #[test]
+    fn a_codex_json_rpc_log_is_replayed_as_the_app_server_not_as_acp() {
+        use crate::provider::AgentEvent;
+        use serde_json::json;
+        let log = [
+            AgentEvent::Json(json!({"type": "thread.started", "thread_id": "t1"})),
+            AgentEvent::Json(
+                json!({"jsonrpc": "2.0", "method": "item/completed", "params": {
+                "threadId": "t1", "turnId": "u1",
+                "item": {"id": "i1", "type": "agentMessage", "text": "done"}}}),
+            ),
+            AgentEvent::Json(
+                json!({"jsonrpc": "2.0", "method": "thread/tokenUsage/updated", "params": {
+                "threadId": "t1", "turnId": "u1", "tokenUsage": {
+                    "last": {"inputTokens": 1200, "cachedInputTokens": 300, "outputTokens": 80},
+                    "total": {"inputTokens": 1200, "cachedInputTokens": 300, "outputTokens": 80}}}}),
+            ),
+        ];
+        let events = normalized_output(ProviderId::Codex, &log);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Text { chunk, .. } if chunk == "done")),
+            "the agent's message was not read as prose: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                RunEvent::Usage { sample, .. }
+                    if sample.input_tokens == 900 && sample.output_tokens == 80 && sample.cache_tokens == 300
+            )),
+            "the app-server's token report was lost: {events:?}"
+        );
     }
 
     /// Providers without sub-agents must still produce a well-formed run: all

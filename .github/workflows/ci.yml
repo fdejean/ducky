@@ -45,6 +45,24 @@ jobs:
           ducky_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           cargo test --locked --all-features --manifest-path "target/package/ducky-cli-${ducky_version}/Cargo.toml"
 
+  # The lockfile is checked against the RustSec advisory database. Nothing else
+  # in the pipeline looks at what the dependencies are known to be wrong with;
+  # `cargo test` proves Ducky's own code and says nothing about theirs.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
+        with:
+          toolchain: 1.99.0
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit --deny warnings
+
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 30

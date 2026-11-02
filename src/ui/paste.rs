@@ -102,8 +102,31 @@ pub(super) fn enable_bracketed_paste() {
 /// Give the mode back. A terminal left in it after Ducky exits hands the
 /// `\e[200~` wrapper to whatever the user runs next, which is Ducky's mess in
 /// somebody else's program.
-pub(super) fn disable_bracketed_paste() {
+fn disable_bracketed_paste() {
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+}
+
+/// Bracketed paste, held for exactly as long as this lives.
+///
+/// A guard rather than a pair of calls so that a panic gives the mode back
+/// too. Ratatui's own panic hook leaves the alternate screen and raw mode, and
+/// knows nothing about this one — so a crash used to leave the shell wrapping
+/// every paste in `\e[200~`, which is the one terminal mess Ducky's exit path
+/// otherwise takes care never to make. Unwinding runs this destructor; the
+/// hook does not have to know.
+pub(super) struct Capture;
+
+impl Capture {
+    pub(super) fn new() -> Self {
+        enable_bracketed_paste();
+        Self
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        disable_bracketed_paste();
+    }
 }
 
 impl<'a> App<'a> {

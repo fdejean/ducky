@@ -341,10 +341,10 @@ impl QuotaSnapshot {
 }
 
 /// A quota window that describes the subscription account rather than the
-/// context of one session.
+/// context of one session. The window says which it is ([`QuotaSource`]);
+/// nothing here reads its label.
 fn is_account_window(window: &QuotaWindow) -> bool {
     window.source == QuotaSource::ProviderReported
-        && !window.label.eq_ignore_ascii_case("session context")
 }
 
 /// Everything the policy needs about one routing request.
@@ -1062,6 +1062,8 @@ mod tests {
         assert_eq!(selected.provider, ProviderId::Mistral);
     }
 
+    /// A context window is excluded by what it *is*, not by what it is called:
+    /// the label here is deliberately not the one the collectors use.
     #[test]
     fn session_context_usage_is_not_account_quota() {
         let metadata = [(
@@ -1069,18 +1071,21 @@ mod tests {
             ProviderMetadata {
                 model: None,
                 quota_windows: vec![QuotaWindow {
-                    label: "session context".into(),
+                    label: "context".into(),
                     used_percent: Some(80.0),
                     window_minutes: None,
-                    resets_at: None,
-                    source: QuotaSource::ProviderReported,
+                    resets_at: Some(2_000),
+                    source: QuotaSource::SessionContext,
                 }],
             },
         )]
         .into_iter()
         .collect();
         let snapshot = QuotaSnapshot::from_metadata(&metadata);
-        assert!(snapshot.is_empty());
+        assert!(
+            snapshot.is_empty(),
+            "a session-context window steered routing: {snapshot:?}"
+        );
     }
 
     #[test]

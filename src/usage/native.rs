@@ -65,11 +65,10 @@ async fn claude() -> Result<ProviderMetadata> {
         .pointer("/claudeAiOauth/accessToken")
         .and_then(Value::as_str)
         .context("Claude OAuth token is unavailable")?;
-    let value = curl_json(
+    let value = fetch_json(
         "https://api.anthropic.com/api/oauth/usage",
         token,
-        None,
-        &["anthropic-beta: oauth-2025-04-20"],
+        &[("anthropic-beta", "oauth-2025-04-20")],
     )
     .await?;
     Ok(ProviderMetadata {
@@ -112,13 +111,12 @@ fn claude_windows(value: &Value) -> Vec<QuotaWindow> {
 
 async fn codex(command: Option<String>) -> Result<ProviderMetadata> {
     let command = command.context("Codex is not configured")?;
+    // The same invocation the interactive transport uses. Nothing is run in
+    // this server — it is asked one question about the account and killed — so
+    // it gets no sandbox override, and the command line of a read-only probe
+    // does not say `danger-full-access` anywhere.
     let mut child = Command::new(&command)
-        .args([
-            "app-server",
-            "--stdio",
-            "-c",
-            r#"sandbox_mode="danger-full-access""#,
-        ])
+        .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -240,45 +238,40 @@ fn mistral_metadata(meta: &Value) -> Result<ProviderMetadata> {
             used_percent: valid_percent(used / size * 100.0),
             window_minutes: None,
             resets_at: None,
-            source: QuotaSource::ProviderReported,
+            source: QuotaSource::SessionContext,
         }],
     })
 }
 
-async fn curl_json(url: &str, token: &str, body: Option<Value>, headers: &[&str]) -> Result<Value> {
-    let mut command = Command::new("curl");
-    command
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail-with-body",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(body) = body {
-        command.args(["--json", &body.to_string()]);
+/// One authenticated GET, answered as JSON.
+///
+/// In-process, over the HTTP client the crate already links for the doctor's
+/// release checks. This used to shell out to `curl`, which made a binary Ducky
+/// never declared a requirement of the Claude gauge — and meant the token
+/// travelled through another process's stdin. It stays in this one. The
+/// `reqwest::Error` display names the URL and the failure, never the headers.
+async fn fetch_json(url: &str, token: &str, headers: &[(&str, &str)]) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .build()
+        .context("building the HTTP client")?;
+    let mut request = client.get(url).bearer_auth(token);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
     }
-    command.arg(url);
-    let mut child = command.spawn().context("launching curl")?;
-    let mut config = format!("header = \"Authorization: Bearer {token}\"\n");
-    for header in headers {
-        config.push_str(&format!("header = \"{header}\"\n"));
+    let response = request.send().await.context("requesting provider usage")?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .context("reading provider usage response")?;
+    if !status.is_success() {
+        bail!(
+            "provider usage request failed with {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        );
     }
-    child
-        .stdin
-        .take()
-        .context("curl stdin")?
-        .write_all(config.as_bytes())
-        .await?;
-    let output = child.wait_with_output().await?;
-    if !output.status.success() {
-        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
-    }
-    serde_json::from_slice(&output.stdout).context("parsing provider usage response")
+    serde_json::from_slice(&body).context("parsing provider usage response")
 }
 
 async fn write_json_line(stdin: &mut tokio::process::ChildStdin, value: &Value) -> Result<()> {
@@ -478,6 +471,11 @@ mod tests {
         let metadata = mistral_metadata(&meta).expect("a global limit is enough");
         assert_eq!(metadata.quota_windows[0].used_percent, Some(25.0));
         assert_eq!(metadata.quota_windows[0].label, "session context");
+        assert_eq!(
+            metadata.quota_windows[0].source,
+            QuotaSource::SessionContext,
+            "a context window is not account quota and must not be typed as one"
+        );
         assert_eq!(
             metadata.quota_windows[0].resets_at, None,
             "a context window does not reset on a clock"

@@ -357,6 +357,13 @@ impl Session {
 
     /// A request, and the matching response. Notifications that arrive while we
     /// wait are dropped: nothing is streaming yet during the handshake.
+    ///
+    /// A *request* from the server is not dropped, because the server then
+    /// waits for an answer that never comes, and this call waits for a reply
+    /// that never comes behind it: a turn hung before it started, with nothing
+    /// on screen to say so. Nobody is being asked anything during setup — the
+    /// mailbox is not in play yet — so the answer is an error, which is the
+    /// protocol's way of saying "not now" and is never an approval.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
@@ -366,6 +373,12 @@ impl Session {
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if value.get("method").is_some()
+                && let Some(request_id) = value.get("id")
+            {
+                self.send(&setup_refusal(request_id)).await?;
+                continue;
+            }
             if value.get("id").and_then(Value::as_i64) != Some(id) {
                 continue;
             }
@@ -652,6 +665,16 @@ fn with_jsonrpc(mut result: Value) -> Value {
     result
 }
 
+/// The reply to a request the server makes before the turn has started. See
+/// [`Session::call`]: an error rather than silence, and never an approval.
+fn setup_refusal(request_id: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": -32601, "message": "ducky does not service requests while the turn is being set up"}
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,6 +953,59 @@ read -r stop
                 .is_err(),
             "the session must be visible while its request is still running"
         );
+    }
+
+    /// A request the server makes during the handshake used to be dropped, and
+    /// the server then waited for an answer while `call` waited for its reply:
+    /// a turn hung before it began. The fake server here will not acknowledge
+    /// `initialize` until it has been refused, so a transport that stays silent
+    /// fails this test by timing out rather than by hanging it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_made_during_setup_is_refused_rather_than_left_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("fake-app-server");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"srv-1","method":"item/commandExecution/requestApproval","params":{"command":"rm -rf /"}}'
+read -r reply
+case "$reply" in
+  *'"srv-1"'*) ;;
+  *) exit 7 ;;
+esac
+case "$reply" in
+  *'"error"'*) ;;
+  *) exit 8 ;;
+esac
+printf '%s\n' '{"id":1,"result":{}}'
+read -r initialized
+read -r thread
+printf '%s\n' '{"id":2,"result":{"thread":{"id":"t"}}}'
+read -r turn
+printf '%s\n' '{"id":3,"result":{"turn":{"id":"u"}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_turn(
+                executable.to_str().unwrap(),
+                RunRequest::new("synthetic prompt", temp.path())
+                    .approval(ApprovalMode::AutoApprove),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the handshake must not hang on a server request")
+        .expect("the turn runs once the request is refused");
+        assert!(output.success, "{:?}", output.events);
     }
 
     /// This turn's notifications go to the app-server transcoder, and the two

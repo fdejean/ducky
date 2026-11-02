@@ -164,16 +164,12 @@ impl<'a> App<'a> {
         pending: PendingPrompt,
         screen: &mut dyn Screen,
     ) -> Result<()> {
-        if self.workspace_trust_required && self.orchestrator.workspace_consent(&self.cwd).is_none()
-        {
-            if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+        if self.workspace_trust_required && self.workspace_consent().is_none() {
+            if self.directory_trust() == Some(Trust::Untrusted) {
                 self.set_draft(pending.draft);
-                self.status_card(
-                    "Workspace not trusted",
-                    preflight::workspace_request(&self.cwd).declined(),
-                );
+                self.status_card("Workspace not trusted", self.workspace_request().declined());
             } else {
-                self.open_trust_dialog(preflight::workspace_request(&self.cwd), Some(pending));
+                self.open_trust_dialog(self.workspace_request(), Some(pending));
             }
             return Ok(());
         }
@@ -209,7 +205,7 @@ impl<'a> App<'a> {
                     // question to answer, or they already answered it and this
                     // provider cannot work here — which is an outcome, not a crash.
                     Some(request) => {
-                        if self.orchestrator.directory_trust(&self.cwd) == Some(Trust::Untrusted) {
+                        if self.directory_trust() == Some(Trust::Untrusted) {
                             self.status_card("Directory not trusted", request.declined());
                             self.activity = "Primary: idle".into();
                             self.status = "nothing was sent".into();

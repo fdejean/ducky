@@ -3,10 +3,22 @@ use crate::{AgentEvent, AgentOutput, ProviderId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Where a [`QuotaWindow`]'s figure came from, which decides what it may be
+/// used for.
+///
+/// Only [`ProviderReported`](Self::ProviderReported) describes the account, and
+/// only the account may steer routing. [`SessionContext`](Self::SessionContext)
+/// is a provider's own number too, but about one conversation's context window
+/// rather than the subscription behind it — Vibe reports nothing else — and a
+/// routing policy that read it as quota would move work off a provider for
+/// having a long chat. The distinction used to hang on the window's label
+/// reading `"session context"`, which is to say on a string nobody checks;
+/// it is a variant so that the compiler does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaSource {
     ProviderReported,
+    SessionContext,
     ConfiguredEstimate,
     ObservedLocally,
 }
@@ -159,7 +171,7 @@ fn mistral(output: &AgentOutput) -> ProviderMetadata {
                 used_percent: percent(Some(used / size * 100.0)),
                 window_minutes: None,
                 resets_at: None,
-                source: QuotaSource::ProviderReported,
+                source: QuotaSource::SessionContext,
             })
         })
         .collect();
@@ -234,5 +246,10 @@ mod tests {
         ));
         assert_eq!(m.quota_windows[0].label, "session context");
         assert_eq!(m.quota_windows[0].used_percent, Some(25.0));
+        assert_eq!(
+            m.quota_windows[0].source,
+            QuotaSource::SessionContext,
+            "a context window must say what it is, or routing reads it as quota"
+        );
     }
 }

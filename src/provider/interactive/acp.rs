@@ -279,6 +279,12 @@ impl Session {
     /// Used for the handshake, and for loading a session — which the agent
     /// answers only after replaying the whole conversation at us, none of which
     /// is news to Ducky.
+    ///
+    /// A *request* from the agent is not ignored: the agent would wait for an
+    /// answer, this call would wait for its reply behind it, and the turn would
+    /// hang before it started. Nobody can be asked anything during setup — the
+    /// mailbox is not in play yet — so it is answered with an error, which is
+    /// "not now" in the protocol's own words and never an approval.
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
@@ -288,6 +294,17 @@ impl Session {
             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if value.get("method").is_some()
+                && let Some(request_id) = value.get("id")
+            {
+                let refusal = json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32601, "message": "ducky does not service requests while the session is being set up"}
+                });
+                self.send(&refusal).await?;
+                continue;
+            }
             if value.get("id").and_then(Value::as_i64) != Some(id) {
                 // Retain only the latest counter baseline, never replayed prose.
                 if value.get("method").and_then(Value::as_str) == Some("session/update")
@@ -556,8 +573,10 @@ pub async fn run_turn(
                 .as_ref()
                 .and_then(|value| value.pointer("/params/update/_meta"))
                 .is_none()
+                && let Some(home) = request.provider_home
             {
-                session.startup_usage = persisted_vibe_baseline(&session_id);
+                session.startup_usage =
+                    persisted_vibe_baseline_in(&session_id, &home.join("logs/session"));
             }
         }
         if let Some(baseline) = session.startup_usage.take() {
@@ -654,13 +673,10 @@ async fn select_config(
 /// while still reporting cumulative session totals in `result.usage`. When a
 /// session is resumed, read its persisted `meta.json` baseline so the resumed
 /// turn's final counters subtract prior spend instead of dropping or doubling it.
-fn persisted_vibe_baseline(session_id: &str) -> Option<Value> {
-    let vibe_home = std::env::var_os("VIBE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".vibe")))?;
-    persisted_vibe_baseline_in(session_id, &vibe_home.join("logs/session"))
-}
-
+///
+/// `save_dir` is Vibe's `logs/session`, reached through
+/// [`RunRequest::provider_home`] — a request not told where Vibe lives reads
+/// nothing, which is what keeps a test out of the developer's own sessions.
 fn persisted_vibe_baseline_in(session_id: &str, save_dir: &std::path::Path) -> Option<Value> {
     if session_id.is_empty()
         || session_id.len() > 128
@@ -1151,6 +1167,56 @@ mod tests {
     #[test]
     fn nothing_to_reject_with_is_answered_by_cancelling() {
         assert_eq!(reject(&[]), None);
+    }
+
+    /// An agent that asks something during `initialize` used to be ignored, and
+    /// then waited for an answer while `call` waited for its reply behind it.
+    /// The fake agent here withholds its handshake until it has been refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_made_during_setup_is_refused_rather_than_left_hanging() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("fake-acp");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"agent-1","method":"fs/read_text_file","params":{"path":"/etc/passwd"}}'
+read -r reply
+case "$reply" in
+  *'"agent-1"'*) ;;
+  *) exit 7 ;;
+esac
+case "$reply" in
+  *'"error"'*) ;;
+  *) exit 8 ;;
+esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
+read -r new_session
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+read -r prompt
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_turn(
+                executable.to_str().unwrap(),
+                ProviderId::Mistral,
+                RunRequest::new("synthetic prompt", temp.path()),
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("the handshake must not hang on an agent request")
+        .expect("the turn runs once the request is refused");
+        assert!(output.success, "{:?}", output.events);
     }
 
     #[test]

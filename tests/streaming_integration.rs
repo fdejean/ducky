@@ -39,7 +39,6 @@ fn slow_provider(directory: &Path) -> ProviderConfig {
         args: Vec::new(),
         review_args: Vec::new(),
         strengths: Vec::new(),
-        daily_request_limit: None,
     }
 }
 

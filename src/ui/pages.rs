@@ -39,10 +39,7 @@ impl<'a> App<'a> {
             // Codex declines an untracked directory and Vibe drops AGENTS.md in
             // one it does not trust, so say so here rather than letting the user
             // meet it as a failed request.
-            match (
-                is_version_controlled(&self.cwd),
-                self.orchestrator.directory_trust(&self.cwd),
-            ) {
+            match (is_version_controlled(&self.cwd), self.directory_trust()) {
                 (true, _) => row("Version control", "git".to_owned(), theme().text_muted),
                 (false, Some(Trust::Trusted)) => row(
                     "Version control",
@@ -296,11 +293,6 @@ impl<'a> App<'a> {
                     theme().text_muted,
                 ));
                 text.push_line(row(
-                    "Network tools",
-                    policy.allow_network_tools.to_string(),
-                    theme().text_muted,
-                ));
-                text.push_line(row(
                     "Worktree base",
                     config.interface.worktree_base.label().to_owned(),
                     theme().text_muted,
@@ -337,13 +329,6 @@ impl<'a> App<'a> {
                         text.push_line(row(
                             "  strengths",
                             settings.strengths.join(", "),
-                            theme().text_subtle,
-                        ));
-                    }
-                    if let Some(limit) = settings.daily_request_limit {
-                        text.push_line(row(
-                            "  daily limit",
-                            format!("{limit} requests"),
                             theme().text_subtle,
                         ));
                     }

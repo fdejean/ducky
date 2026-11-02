@@ -26,14 +26,14 @@ use crate::{
     provider::metadata::ModelIdentity,
     provider::{
         AgentAdapter, AgentOutput, CommandAdapter, EventSink, ImageAttachment, InteractionReceiver,
-        ProviderId, ProviderStatus, RunRequest,
+        ProviderHomes, ProviderId, ProviderStatus, RunRequest,
         doctor::{Doctor, DoctorReport, Version},
     },
     routing::policy::{ProviderPolicy, QuotaSnapshot},
     routing::{RouteDecision, RouteRequest, route},
     session::{Conversation, Turn},
     store::{ConversationSummary, DuckyStatistics, SessionRecord, SessionStatus, Store},
-    trust::preflight,
+    trust::preflight::{self, TrustRequest},
     trust::{Trust, TrustStore},
     usage::quota::ProviderMetadata,
     worktree::WorktreeManager,
@@ -44,6 +44,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::{
     sync::mpsc,
@@ -57,6 +58,22 @@ const UI_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// The same probe when routing depends on the answer. Longer, because picking
 /// the wrong provider costs more than the wait.
 const ROUTING_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a probe's answer stands before routing asks the CLIs again.
+///
+/// Every turn used to run `<cli> --version` for all five providers before it
+/// was routed — a second of Node start-up, per turn, to learn what the previous
+/// turn had learned. The answer changes when a CLI is installed or removed,
+/// which is a thing that happens on the scale of minutes; this is the longest
+/// such a change can go unnoticed, and `r` in the status panel asks at once.
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// What the provider CLIs said when last asked, and when that was.
+#[derive(Clone)]
+struct ProbedStatuses {
+    at: Instant,
+    statuses: BTreeMap<ProviderId, ProviderStatus>,
+}
+
 pub struct Orchestrator {
     config: Config,
     adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>,
@@ -66,8 +83,14 @@ pub struct Orchestrator {
     /// Routing inputs that change while Ducky runs: the quota the providers
     /// last reported, and a session override of the configured policy.
     routing: Mutex<RoutingState>,
+    /// The last probe of the provider CLIs, shared with the panel's own refresh
+    /// so a turn sent right after one does not ask the same question again.
+    statuses: Arc<Mutex<Option<ProbedStatuses>>>,
     /// The directories the user has vouched for, and those they have refused.
     trust: Mutex<TrustStore>,
+    /// Where the provider CLIs keep their own state, for the little Ducky reads
+    /// of it. Nowhere, unless [`Orchestrator::new`] says.
+    homes: ProviderHomes,
     /// Where to read observed usage from. `None` is this machine's own ledger.
     usage_database: Option<PathBuf>,
     native_usage_enabled: bool,
@@ -269,13 +292,20 @@ pub struct RunResult {
     pub decision: RouteDecision,
     pub lead: AgentOutput,
     pub review: Option<AgentOutput>,
+    /// The lead's worktree, when it was kept: it holds changes the user declined
+    /// to apply, and is the only copy of them. Applied or empty work leaves no
+    /// worktree behind.
     pub worktree: Option<PathBuf>,
     pub integrated: bool,
 }
 
 impl Orchestrator {
+    /// The orchestrator the binary runs: this machine's ledger, the user's
+    /// remembered trust answers, and the provider CLIs' real homes.
     pub fn new(config: Config, assume_yes: bool) -> Result<Self> {
-        Ok(Self::with_store(config, assume_yes, Store::open()?).with_trust(TrustStore::load()))
+        Ok(Self::with_store(config, assume_yes, Store::open()?)
+            .with_trust(TrustStore::load())
+            .with_provider_homes(ProviderHomes::from_environment()))
     }
 
     /// An orchestrator writing to a store of the caller's choosing. Tests use it
@@ -283,19 +313,13 @@ impl Orchestrator {
     ///
     /// The trust store it starts with is **in memory**, for the same reason: the
     /// ledger is not the only file an orchestrator writes to, and a seam that
-    /// isolates one of the two is a seam that reads like it isolated both.
-    /// [`Orchestrator::new`] asks for the user's remembered answers explicitly.
+    /// isolates one of the two is a seam that reads like it isolated both. The
+    /// providers' homes start as **nowhere** for the same reason again — the
+    /// files Ducky reads of a provider's are the developer's own in a test.
+    /// [`Orchestrator::new`] asks for all three explicitly.
     pub fn with_store(config: Config, assume_yes: bool, store: Store) -> Self {
-        let adapters = config
-            .providers
-            .iter()
-            .map(|(id, provider)| {
-                (
-                    *id,
-                    Arc::new(CommandAdapter::new(*id, provider.clone())) as Arc<dyn AgentAdapter>,
-                )
-            })
-            .collect();
+        let homes = ProviderHomes::none();
+        let adapters = command_adapters(&config, &homes);
         Self {
             confirm: Confirmations::new(config.policy.clone(), assume_yes),
             config,
@@ -303,10 +327,26 @@ impl Orchestrator {
             store,
             catalog: ModelCatalog::default(),
             routing: Mutex::new(RoutingState::default()),
+            statuses: Arc::new(Mutex::new(None)),
             trust: Mutex::new(TrustStore::default()),
+            homes,
             usage_database: None,
             native_usage_enabled: true,
         }
+    }
+
+    /// Where the provider CLIs keep their state, for what Ducky reads of it:
+    /// Vibe's trusted folders and saved sessions. See [`ProviderHomes`].
+    ///
+    /// Rebuilds the command adapters, since they are what read a provider's
+    /// saved session — so this comes before [`with_adapters`](Self::with_adapters)
+    /// when a test supplies its own.
+    #[must_use]
+    pub fn with_provider_homes(mut self, homes: ProviderHomes) -> Self {
+        self.adapters = command_adapters(&self.config, &homes);
+        self.statuses = Arc::new(Mutex::new(None));
+        self.homes = homes;
+        self
     }
 
     /// Read the usage ledger from `path` rather than from this machine's own.
@@ -357,12 +397,22 @@ impl Orchestrator {
     #[must_use]
     pub fn with_adapters(mut self, adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>) -> Self {
         self.adapters = adapters;
+        // Whatever was learned about the old adapters says nothing about these.
+        self.statuses = Arc::new(Mutex::new(None));
         self
     }
 
     /// The user's answer for `cwd`, if they have given one.
     pub fn directory_trust(&self, cwd: &Path) -> Option<Trust> {
         self.trust_store().decision(cwd)
+    }
+
+    /// The question `provider` raises about working in `cwd`, if it raises one.
+    /// See [`preflight::request`]; the interface asks here rather than
+    /// `preflight` directly, because answering needs to know where the provider
+    /// keeps its own trust file, and only the orchestrator does.
+    pub fn trust_request(&self, provider: ProviderId, cwd: &Path) -> Option<TrustRequest> {
+        preflight::request(provider, cwd, &self.homes)
     }
 
     pub fn workspace_consent(&self, cwd: &Path) -> Option<crate::trust::WorkspaceConsent> {
@@ -456,9 +506,27 @@ impl Orchestrator {
     pub fn config(&self) -> &Config {
         &self.config
     }
+    /// Asks every provider CLI what it is, off the thread that is drawing. This
+    /// is the panel's refresh: it always asks, and what it learns is kept for
+    /// the next turn to route by.
     pub fn spawn_statuses(&self) -> JoinHandle<BTreeMap<ProviderId, ProviderStatus>> {
         let adapters = self.adapters.clone();
-        tokio::spawn(async move { probe_statuses(adapters, UI_STATUS_TIMEOUT).await })
+        let cache = Arc::clone(&self.statuses);
+        tokio::spawn(async move {
+            let statuses = probe_statuses(adapters, UI_STATUS_TIMEOUT).await;
+            remember_statuses(&cache, &statuses);
+            statuses
+        })
+    }
+
+    /// The last probe, if it is recent enough to route by.
+    fn fresh_statuses(&self) -> Option<BTreeMap<ProviderId, ProviderStatus>> {
+        self.statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|probed| probed.at.elapsed() < STATUS_CACHE_TTL)
+            .map(|probed| probed.statuses.clone())
     }
     /// The executable configured for each provider. Anything that spawns a
     /// provider CLI outside of an [`AgentAdapter`] must go through this rather
@@ -474,13 +542,25 @@ impl Orchestrator {
     /// whether it is serving. A provider that ran out of quota is *installed and
     /// not serving*, which is a state `ProviderStatus` already knows how to be.
     pub async fn statuses(&self) -> BTreeMap<ProviderId, ProviderStatus> {
-        let mut result = probe_statuses(self.adapters.clone(), ROUTING_STATUS_TIMEOUT).await;
+        let mut result = match self.fresh_statuses() {
+            Some(statuses) => statuses,
+            None => {
+                let statuses = probe_statuses(self.adapters.clone(), ROUTING_STATUS_TIMEOUT).await;
+                remember_statuses(&self.statuses, &statuses);
+                for status in statuses.values() {
+                    let _ = self.store.observe(status);
+                }
+                statuses
+            }
+        };
+        // Cooldowns are laid over the answer rather than kept in it: a provider
+        // that ran out of quota a minute into the hour is still installed, and
+        // the cache must not remember it as anything else.
         let cooldowns = self.cooldowns();
         for status in result.values_mut() {
             if let Some(until) = cooldowns.get(&status.id) {
                 status.cooldown_until = Some(*until);
             }
-            let _ = self.store.observe(status);
         }
         result
     }
@@ -532,7 +612,7 @@ impl Orchestrator {
             let decision = self
                 .decide_images(&conversation, input, !request.images.is_empty(), &statuses)
                 .map_err(|error| exhausted_everything(error, &failovers))?;
-            let trusted = self.vouched_for(decision.lead, &cwd)?;
+            let trusted = self.vouched_for(decision.lead, &conversation)?;
             let attempt = self
                 .attempt(&conversation, &request, &decision, trusted)
                 .await?;
@@ -796,16 +876,21 @@ impl Orchestrator {
         })
     }
 
-    /// The user's answer about this directory, as a provider needs it.
+    /// The user's answer about this conversation's directory, as a provider
+    /// needs it.
     ///
-    /// A provider that needs this directory vouched for raises a question the
-    /// user answers, not an exit code they have to decode afterwards.
-    fn vouched_for(&self, provider: ProviderId, cwd: &Path) -> Result<bool> {
-        let trust = self.directory_trust(cwd);
+    /// A provider that needs the directory vouched for raises a question the
+    /// user answers, not an exit code they have to decode afterwards. The answer
+    /// is looked up for the conversation's [`trust root`](Conversation::trust_root)
+    /// — a session worktree is covered by the directory it was made from — while
+    /// the provider's own need is judged where it will actually run.
+    fn vouched_for(&self, provider: ProviderId, conversation: &Conversation) -> Result<bool> {
+        let cwd = conversation.cwd.as_path();
+        let trust = self.directory_trust(conversation.trust_root());
         if trust == Some(Trust::Trusted) {
             return Ok(true);
         }
-        match (preflight::request(provider, cwd), trust) {
+        match (self.trust_request(provider, cwd), trust) {
             // Unanswered, or refused and this provider cannot work without it.
             // Either way the request carries the whole question, and the UI knows
             // from the recorded answer whether to ask it or report the refusal.
@@ -865,7 +950,9 @@ impl Orchestrator {
         // A reviewer is an enhancement, so one that cannot run here is dropped
         // rather than failing a primary run that is otherwise fine.
         let reviewer = decision.reviewer.filter(|reviewer| {
-            trusted || preflight::trust_need(*reviewer, cwd) != Some(preflight::TrustNeed::Refuses)
+            trusted
+                || preflight::trust_need(*reviewer, cwd, &self.homes)
+                    != Some(preflight::TrustNeed::Refuses)
         });
         let Some(provider) = reviewer else {
             notify(progress, ChatProgress::ReviewerSkipped);
@@ -960,11 +1047,17 @@ impl Orchestrator {
         })
     }
 
+    /// `ducky run`: one task, headless. `trust` is `--trust`, the user vouching
+    /// for the directory up front for any provider that needs it; without it a
+    /// provider's trust question is put on the terminal, and a run with no
+    /// terminal declines it. `--yes` does not stand in for it — see
+    /// [`crate::confirm`].
     pub async fn run(
         &self,
         prompt: &str,
         forced: Option<ProviderId>,
         cwd: &Path,
+        trust: bool,
     ) -> Result<RunResult> {
         anyhow::ensure!(!prompt.trim().is_empty(), "task must not be empty");
         anyhow::ensure!(
@@ -1000,7 +1093,7 @@ impl Orchestrator {
             .store
             .create_session(prompt, decision.lead, decision.reviewer)?;
         let result = self
-            .execute(&session_id, prompt, decision.clone(), cwd)
+            .execute(&session_id, prompt, decision.clone(), cwd, trust)
             .await;
         if result.is_err() {
             let _ = self
@@ -1015,21 +1108,22 @@ impl Orchestrator {
         prompt: &str,
         decision: RouteDecision,
         cwd: &Path,
+        trust: bool,
     ) -> Result<RunResult> {
         let manager = WorktreeManager::discover(cwd).await?;
-        let (lead_dir, isolated) = if let Some(ref manager) = manager {
+        let (lead_dir, lead_branch) = if let Some(ref manager) = manager {
             let (path, branch) = manager.create("lead").await?;
             eprintln!("Lead worktree: {} ({branch})", path.display());
-            (path, true)
+            (path, Some(branch))
         } else {
-            (cwd.to_path_buf(), false)
+            (cwd.to_path_buf(), None)
         };
         if self.directory_trust(cwd) == Some(Trust::Untrusted)
             || self.directory_trust(&lead_dir) == Some(Trust::Untrusted)
         {
             bail!(
                 "{}",
-                preflight::request(decision.lead, cwd)
+                self.trust_request(decision.lead, cwd)
                     .unwrap_or_else(|| preflight::workspace_request(cwd))
                     .declined()
             );
@@ -1038,8 +1132,8 @@ impl Orchestrator {
             || self.directory_trust(&lead_dir) == Some(Trust::Trusted)
         {
             true
-        } else if let Some(request) = preflight::request(decision.lead, &lead_dir) {
-            let approved = self.confirm.approve_trust(&request)?;
+        } else if let Some(request) = self.trust_request(decision.lead, &lead_dir) {
+            let approved = self.confirm.approve_trust(&request, trust)?;
             if !approved
                 && matches!(
                     request.need,
@@ -1085,9 +1179,16 @@ impl Orchestrator {
             }
         }
         let mut integrated = false;
-        if let Some(ref manager) = manager {
+        // The worktree stays only while it is the sole copy of something: work
+        // the user declined to apply. Applied work is in the checkout, and no
+        // work is nothing to keep — either way a worktree and a branch left
+        // behind would be one more of each on every run.
+        let mut kept = None;
+        if let (Some(manager), Some(branch)) = (&manager, &lead_branch) {
             let diff = manager.diff(&lead_dir).await?;
-            if !diff.trim().is_empty() {
+            if diff.trim().is_empty() {
+                manager.remove(&lead_dir, branch).await?;
+            } else {
                 let summary = format!(
                     "Worktree {} produced {} diff lines.",
                     lead_dir.display(),
@@ -1097,8 +1198,13 @@ impl Orchestrator {
                     manager.apply_to_primary(&diff).await?;
                     integrated = true;
                     eprintln!("Changes applied to the primary checkout.");
+                    manager.remove(&lead_dir, branch).await?;
                 } else {
-                    eprintln!("Changes remain isolated at {}.", lead_dir.display());
+                    eprintln!(
+                        "Changes remain isolated at {} on {branch}.",
+                        lead_dir.display()
+                    );
+                    kept = Some(lead_dir.clone());
                 }
             }
         }
@@ -1109,7 +1215,7 @@ impl Orchestrator {
             decision,
             lead,
             review,
-            worktree: isolated.then_some(lead_dir),
+            worktree: kept,
             integrated,
         })
     }
@@ -1139,6 +1245,12 @@ impl Orchestrator {
 
     pub fn load_conversation(&self, id: &str) -> Result<Conversation> {
         self.store.load_conversation(id)
+    }
+
+    /// Forgets a stored conversation that never became one. See
+    /// [`Store::delete_conversation`].
+    pub fn forget_conversation(&self, id: &str) -> Result<()> {
+        self.store.delete_conversation(id)
     }
 }
 
@@ -1272,6 +1384,44 @@ fn narrate(
     }
 }
 
+/// One [`CommandAdapter`] per configured provider, each told where its provider
+/// lives.
+fn command_adapters(
+    config: &Config,
+    homes: &ProviderHomes,
+) -> BTreeMap<ProviderId, Arc<dyn AgentAdapter>> {
+    config
+        .providers
+        .iter()
+        .map(|(id, provider)| {
+            (
+                *id,
+                Arc::new(CommandAdapter::new(*id, provider.clone()).with_homes(homes))
+                    as Arc<dyn AgentAdapter>,
+            )
+        })
+        .collect()
+}
+
+/// Keeps a probe's answer for [`STATUS_CACHE_TTL`] — unless a provider could not
+/// be asked. A timeout or a launch error is a fact about that moment, not about
+/// the machine, and remembering it would keep a provider out of routing for a
+/// minute over a hiccup; those are asked again next time, as they always were.
+fn remember_statuses(
+    cache: &Mutex<Option<ProbedStatuses>>,
+    statuses: &BTreeMap<ProviderId, ProviderStatus>,
+) {
+    if statuses.values().any(|status| status.last_error.is_some()) {
+        return;
+    }
+    *cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ProbedStatuses {
+        at: Instant::now(),
+        statuses: statuses.clone(),
+    });
+}
+
 async fn probe_statuses(
     adapters: BTreeMap<ProviderId, Arc<dyn AgentAdapter>>,
     status_timeout: Duration,
@@ -1343,6 +1493,9 @@ mod tests {
         seen: Arc<Mutex<Vec<String>>>,
         seen_images: Arc<Mutex<Vec<Vec<ImageAttachment>>>>,
         seen_trusted: Arc<Mutex<Vec<bool>>>,
+        /// How many times this provider was asked what it is. Each probe of a
+        /// real CLI is a process, so routing is expected to remember the answer.
+        probes: std::sync::atomic::AtomicUsize,
         failure: Option<String>,
     }
 
@@ -1354,6 +1507,7 @@ mod tests {
                 seen: Arc::new(Mutex::new(Vec::new())),
                 seen_images: Arc::new(Mutex::new(Vec::new())),
                 seen_trusted: Arc::new(Mutex::new(Vec::new())),
+                probes: std::sync::atomic::AtomicUsize::new(0),
                 failure: None,
             })
         }
@@ -1365,6 +1519,7 @@ mod tests {
                 seen: Arc::new(Mutex::new(Vec::new())),
                 seen_images: Arc::new(Mutex::new(Vec::new())),
                 seen_trusted: Arc::new(Mutex::new(Vec::new())),
+                probes: std::sync::atomic::AtomicUsize::new(0),
                 failure: Some(reason.into()),
             })
         }
@@ -1376,6 +1531,10 @@ mod tests {
         fn trusted(&self) -> Vec<bool> {
             self.seen_trusted.lock().unwrap().clone()
         }
+
+        fn probes(&self) -> usize {
+            self.probes.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait::async_trait]
@@ -1385,6 +1544,8 @@ mod tests {
         }
 
         async fn status(&self) -> ProviderStatus {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ProviderStatus {
                 id: self.id,
                 enabled: true,
@@ -1461,6 +1622,53 @@ mod tests {
         });
         conversation.record(Turn::new("fix the parser".into(), vec![run]));
         conversation
+    }
+
+    /// Asking a CLI what it is costs a process, and the answer does not change
+    /// between one turn and the next. Routing remembers it; the panel's own
+    /// refresh always asks, and what it learns is what the next turn routes by.
+    #[tokio::test]
+    async fn provider_statuses_are_probed_once_and_reused_by_the_turns_that_follow() {
+        let temp = tempfile::tempdir().unwrap();
+        let claude = FakeProvider::new(ProviderId::Claude, "ok");
+        let orchestrator = Orchestrator::with_store(
+            Config::default(),
+            true,
+            Store::open_at(temp.path().join("test.db")).unwrap(),
+        )
+        .without_native_usage()
+        .with_adapters(adapters(vec![claude.clone()]));
+
+        orchestrator.statuses().await;
+        orchestrator.statuses().await;
+        assert_eq!(
+            claude.probes(),
+            1,
+            "routing asked the CLI again for an answer it had"
+        );
+
+        // The panel's refresh is a deliberate "ask again", and routing reuses it.
+        orchestrator.spawn_statuses().await.unwrap();
+        assert_eq!(claude.probes(), 2);
+        orchestrator.statuses().await;
+        assert_eq!(
+            claude.probes(),
+            2,
+            "a turn re-asked what the refresh had just learned"
+        );
+
+        // A cooldown is laid over the remembered answer, not lost to it.
+        orchestrator.begin_cooldown(&Exhaustion {
+            provider: ProviderId::Claude,
+            reason: "out of quota".into(),
+            resets_at: None,
+        });
+        let statuses = orchestrator.statuses().await;
+        assert!(
+            !statuses[&ProviderId::Claude].available(),
+            "a provider in cooldown read as available from the cache"
+        );
+        assert_eq!(claude.probes(), 2);
     }
 
     #[tokio::test]
@@ -1738,6 +1946,7 @@ mod tests {
                 "audit this for security vulnerabilities",
                 Some(ProviderId::Claude),
                 &conversation.cwd,
+                false,
             )
             .await
             .expect("scripted review failure must also retain the primary result");
@@ -1922,11 +2131,12 @@ mod tests {
     #[test]
     fn vouched_for_refuses_cursor_in_an_untrusted_directory() {
         let (temp, orchestrator) = orchestrator();
+        let conversation = Conversation::new(temp.path().to_path_buf());
         orchestrator
             .answer_directory_trust(temp.path(), Trust::Untrusted, false)
             .unwrap();
         let error = orchestrator
-            .vouched_for(ProviderId::Cursor, temp.path())
+            .vouched_for(ProviderId::Cursor, &conversation)
             .expect_err("Cursor requires workspace trust and must be refused when untrusted");
         let request = error
             .downcast_ref::<preflight::TrustRequest>()
@@ -1939,8 +2149,42 @@ mod tests {
             .unwrap();
         assert!(
             orchestrator
-                .vouched_for(ProviderId::Cursor, temp.path())
+                .vouched_for(ProviderId::Cursor, &conversation)
                 .unwrap()
+        );
+    }
+
+    /// A session worktree is Ducky's own checkout of the directory the user
+    /// vouched for, so that answer covers it — a turn in the worktree does not
+    /// raise the question a second time, under a path the user never typed.
+    #[test]
+    fn a_session_worktree_is_covered_by_the_answer_for_the_directory_it_came_from() {
+        let (temp, orchestrator) = orchestrator();
+        let original = temp.path().join("project");
+        let worktree = temp.path().join(".git/ducky-worktrees/abc/project");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut conversation = Conversation::new(worktree.clone());
+        conversation.worktree = Some(crate::worktree::SessionWorktree {
+            original_directory: original.clone(),
+            path: worktree,
+            branch: "ducky/abc".into(),
+            base: String::new(),
+        });
+        assert!(
+            orchestrator
+                .vouched_for(ProviderId::Cursor, &conversation)
+                .is_err(),
+            "nothing has been answered yet"
+        );
+        orchestrator
+            .answer_directory_trust(&original, Trust::Trusted, false)
+            .unwrap();
+        assert!(
+            orchestrator
+                .vouched_for(ProviderId::Cursor, &conversation)
+                .unwrap(),
+            "the answer for the original directory did not reach its worktree"
         );
     }
 
@@ -1962,6 +2206,7 @@ mod tests {
                 "audit this for security vulnerabilities",
                 Some(ProviderId::Codex),
                 &cwd,
+                false,
             )
             .await
             .err()
@@ -1978,6 +2223,7 @@ mod tests {
                 "audit this for security vulnerabilities",
                 Some(ProviderId::Codex),
                 &cwd,
+                false,
             )
             .await
             .expect("trusted directory should run");

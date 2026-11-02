@@ -94,7 +94,7 @@ impl<'a> App<'a> {
                 return;
             }
         };
-        spec = spec.with_workspace_consent(self.orchestrator.workspace_consent(&self.cwd));
+        spec = spec.with_workspace_consent(self.workspace_consent());
         let captured = screen.capture_native_handoff(session.provider, native_id);
         let simulated = if captured {
             let outcome = screen.native_handoff_outcome();
@@ -251,8 +251,7 @@ impl<'a> App<'a> {
     pub(super) fn prewarm_session(&mut self, index: usize) {
         if !self.native_cli_enabled
             || self.active_run.is_some()
-            || (self.workspace_trust_required
-                && self.orchestrator.workspace_consent(&self.cwd).is_none())
+            || (self.workspace_trust_required && self.workspace_consent().is_none())
         {
             return;
         }
@@ -284,7 +283,7 @@ impl<'a> App<'a> {
         ) else {
             return;
         };
-        spec = spec.with_workspace_consent(self.orchestrator.workspace_consent(&self.cwd));
+        spec = spec.with_workspace_consent(self.workspace_consent());
         let size = crossterm::terminal::size().unwrap_or((80, 24));
         match PreparedNativeSession::spawn(&spec, native_id, &self.cwd, size) {
             Ok(prepared) => self.prepared_session = Some(prepared),

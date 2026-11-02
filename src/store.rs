@@ -248,6 +248,15 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets a conversation. For one that never became a conversation: a
+    /// session opened and closed, whose only reason to be stored was a worktree
+    /// that has since been discarded. Deleting what is not there is not an error.
+    pub fn delete_conversation(&self, id: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM conversations WHERE id=?1", [id])?;
+        Ok(())
+    }
+
     /// Reads a conversation back exactly as it was left.
     pub fn load_conversation(&self, id: &str) -> Result<Conversation> {
         let document: String = self
@@ -509,6 +518,19 @@ mod tests {
             Some("native-1"),
             "the provider session behind the conversation survives the restart"
         );
+    }
+
+    /// A session that was opened and closed has nothing to resume once its
+    /// worktree is gone, and is not offered.
+    #[test]
+    fn a_forgotten_conversation_is_gone_and_forgetting_it_twice_is_fine() {
+        let (_temp, store) = store();
+        let conversation = spoken_for("/work/app", "fix the parser", ProviderId::Codex);
+        store.save_conversation(&conversation).unwrap();
+        store.delete_conversation(&conversation.id).unwrap();
+        assert!(store.load_conversation(&conversation.id).is_err());
+        assert!(store.recent_conversations(None, 10).unwrap().is_empty());
+        store.delete_conversation(&conversation.id).unwrap();
     }
 
     /// Saving is idempotent: a conversation is one row that grows, not a new row

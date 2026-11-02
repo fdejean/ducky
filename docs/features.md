@@ -44,21 +44,26 @@ rarely; the two above changed thirty times in a week.
 |---|---|---|
 | `--no-worktree` | interactive | Keep new sessions in the original directory |
 | `--resume <SESSION_ID>` | interactive | Restore the conversation, including provider sessions and settings |
-| `--yes` | any | Approve Ducky's launch and integration prompts without asking |
+| `--yes` | any | Approve Ducky's own launch and integration prompts without asking. Not a provider's trust question |
 | `--agent <provider>` | `run` | Lead with this provider instead of routing |
 | `--cwd <path>` | `run` | Where to run it (default `.`) |
+| `--trust` | `run` | Vouch for the directory for a provider that needs it: Codex's git guard is waived for the run, Vibe and Cursor are passed `--trust` (Cursor remembers it). Without it the question is asked on the terminal, and a run with no terminal declines |
 | `--version`, `--help` | any | As usual |
 
 `ducky run` prints the session id, the provider that led, whether the work was integrated,
-and the worktree path if it made one.
+and the worktree path if it kept one: a lead worktree whose changes were applied, or that
+changed nothing, is removed; one whose changes were declined stays, and the run says where.
 
 ---
 
 Interactive sessions create a persistent Git worktree by default, starting from the
-repository's default branch. Uncommitted edits remain in the original checkout. Set
-`interface.worktree_base` to `current` to start from the branch Ducky was started on.
-Without Git or that branch, Ducky explains why it is using the original directory. `/new`
-creates another checkout.
+repository's default branch — after the workspace question is answered, never before, and
+the answer for the directory covers the worktrees made from it. Uncommitted edits remain in
+the original checkout. Set `interface.worktree_base` to `current` to start from the branch
+Ducky was started on. Without Git or that branch, Ducky explains why it is using the
+original directory. `/new` creates another checkout. A session closed with nothing said in
+it takes its worktree and branch with it, unless something in the checkout was changed by
+hand.
 `/resume` lists sessions across all directories and asks whether to continue in the saved
 worktree or original checkout. Missing worktrees can be resumed in the original checkout.
 On exit Ducky prints `ducky --resume <SESSION_ID>` for a saved conversation.
@@ -205,9 +210,8 @@ the standing answer, and nothing in the TUI writes to it.
 | `routing.provider_policy.avoid` | `[]` | Providers to try last |
 | `routing.provider_policy.require_tier_model` | `true` | Only use a provider that has a model at the asked-for tier |
 | `routing.provider_policy.tier_providers` | `{}` | Per-tier provider lists |
-| `policy.require_launch_approval` | `true` | Ask before launching a provider |
-| `policy.require_integration_approval` | `true` | Ask before integrating a worktree |
-| `policy.allow_network_tools` | `false` | Whether a provider may reach the network |
+| `policy.require_launch_approval` | `true` | `ducky run`: ask before launching a provider |
+| `policy.require_integration_approval` | `true` | `ducky run`: ask before integrating a worktree |
 | `providers.<id>.enabled` | `true` | Whether Ducky may use it |
 | `providers.<id>.command` | per provider | The binary to run |
 | `providers.<id>.args` | per provider | Its arguments; `{prompt}` is substituted |

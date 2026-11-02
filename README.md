@@ -243,7 +243,7 @@ Interactive provider cancellation stops the request's Unix process group, includ
 
 The picker opens over the transcript and lists chats across all directories, newest first. Type to filter by title, provider, directory, or ID; `Ctrl-A` toggles between the current directory and every directory; `↑/↓` selects; `Enter` restores; `Esc` closes. `/resume <provider>` lists one provider's chats.
 
-New sessions create a persistent Git worktree from the repository's default branch. Uncommitted edits stay in the original checkout. Set `interface.worktree_base = "current"` to start from the branch Ducky was started on instead. Use `ducky --no-worktree` to work in the original directory. Resuming a session offers its saved worktree or the original checkout. On exit, Ducky prints `ducky --resume <session-id>` so you can return to it. If Git or a branch is unavailable, Ducky explains why it is using the original directory.
+New sessions create a persistent Git worktree from the repository's default branch, once you have answered the workspace question — nothing is written into a repository you have not vouched for, and the answer you give for the directory covers the worktrees Ducky makes from it. Uncommitted edits stay in the original checkout. Set `interface.worktree_base = "current"` to start from the branch Ducky was started on instead. Use `ducky --no-worktree` to work in the original directory. Resuming a session offers its saved worktree or the original checkout. On exit, Ducky prints `ducky --resume <session-id>` so you can return to it. A session you opened and closed without saying anything leaves nothing behind: its worktree and branch are removed, provided nothing was changed in them by hand, and it is not offered for resumption. If Git or a branch is unavailable, Ducky explains why it is using the original directory.
 
 Restoring replaces the transcript with the stored conversation and pins the next prompt to that chat, which the provider then continues with its own context — Ducky does not replay the transcript as text. The restored chat also joins the session strip, so `Enter` on it opens the same conversation in the provider's interactive CLI.
 
@@ -344,10 +344,17 @@ The status page refreshes provider-specific usage in the background and lists ea
 ducky run "Implement pagination and add tests"
 ducky run --agent claude "Review authentication"
 ducky --yes run "Fix the parser bug"
+ducky --yes run --trust "Fix the parser bug"   # a directory a provider needs vouched for
 ducky providers doctor
 ```
 
-`ducky run` retains isolated Git worktrees, adaptive review, and central integration approval.
+`ducky run` works in an isolated Git worktree, with adaptive review and central integration
+approval. `--yes` answers Ducky's own two questions — launch, and apply the changes. It does
+not answer a provider's trust question: that is `--trust`, which waives Codex's git guard for
+the run and passes Vibe and Cursor their `--trust` (Cursor remembers it). Without `--trust`
+the question is asked on the terminal, and a run with no terminal to answer on declines.
+The lead's worktree is removed once its changes are applied, or when it made none; a
+worktree whose changes you declined stays, and the run prints where.
 
 ## Taking a turn back
 

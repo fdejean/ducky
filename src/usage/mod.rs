@@ -71,12 +71,15 @@ pub fn capture_at(
 /// turn goes, so summing raw counters would count tokens repeatedly.
 fn sample(output: &AgentOutput) -> UsageSample {
     // OpenCode's one-shot counters describe individual model steps, not running
-    // totals. Reuse its transcoder rather than another parser or recursive max.
-    let is_acp = output
+    // totals, and every JSON-RPC transport — ACP, and Codex's app-server — reports
+    // deltas. Reuse the transcoder that read the stream live rather than add
+    // another parser or a recursive max; `normalized_output` picks the one that
+    // speaks the protocol the log is in.
+    let json_rpc = output
         .events
         .iter()
         .any(|event| matches!(event, AgentEvent::Json(value) if value.get("jsonrpc").is_some()));
-    if matches!(output.provider, ProviderId::OpenCode | ProviderId::Cursor) || is_acp {
+    if matches!(output.provider, ProviderId::OpenCode | ProviderId::Cursor) || json_rpc {
         let events = crate::transcode::normalized_output(output.provider, &output.events);
         let mut total = UsageSample::default();
         let mut observed = false;
@@ -89,7 +92,7 @@ fn sample(output: &AgentOutput) -> UsageSample {
                 total.cost_usd += sample.cost_usd;
             }
         }
-        if observed || is_acp || output.provider == ProviderId::Cursor {
+        if observed || json_rpc || output.provider == ProviderId::Cursor {
             return total;
         }
         // Legacy OpenCode recordings may expose counters under common names.
@@ -396,6 +399,55 @@ mod tests {
         let usage = sample(&output);
         assert_eq!(usage.input_tokens, 300);
         assert_eq!(usage.output_tokens, 25);
+    }
+
+    /// The interactive Codex transport records its turn as app-server JSON-RPC,
+    /// and the app-server's token report is not an ACP `usage_update`. Read with
+    /// the ACP transcoder — which is what every JSON-RPC log used to get — the
+    /// turn recorded as costing nothing while the footer beside it showed the
+    /// real count. The same tokens in `exec --json` shape always recorded; the
+    /// two shapes must agree.
+    #[test]
+    fn an_interactive_codex_turn_records_the_tokens_its_app_server_reported() {
+        let mut interactive = run(vec![
+            json!({"type": "thread.started", "thread_id": "t1"}),
+            json!({"jsonrpc": "2.0", "method": "item/completed", "params": {
+                "threadId": "t1", "turnId": "u1",
+                "item": {"id": "i1", "type": "agentMessage", "text": "done"}}}),
+            json!({"jsonrpc": "2.0", "method": "thread/tokenUsage/updated", "params": {
+                "threadId": "t1", "turnId": "u1", "tokenUsage": {
+                    "last": {"inputTokens": 1200, "cachedInputTokens": 300, "outputTokens": 80},
+                    "total": {"inputTokens": 1200, "cachedInputTokens": 300, "outputTokens": 80}}}}),
+            json!({"jsonrpc": "2.0", "method": "turn/completed", "params": {
+                "threadId": "t1", "turn": {"id": "u1", "status": "completed"}}}),
+        ]);
+        interactive.provider = ProviderId::Codex;
+        let recorded = sample(&interactive);
+        assert_eq!(
+            (
+                recorded.input_tokens,
+                recorded.cache_tokens,
+                recorded.output_tokens
+            ),
+            (900, 300, 80),
+            "the app-server's report was not read: {recorded:?}"
+        );
+
+        let mut one_shot = run(vec![
+            json!({"type": "thread.started", "thread_id": "t2"}),
+            json!({"type": "turn.completed", "usage": {
+                "input_tokens": 1200, "cached_input_tokens": 300, "output_tokens": 80}}),
+        ]);
+        one_shot.provider = ProviderId::Codex;
+        let legacy = sample(&one_shot);
+        // `exec --json` reports input inclusive of the cached part, where the
+        // app-server transcoder splits the two; the split must add back up.
+        assert_eq!(
+            recorded.input_tokens + recorded.cache_tokens,
+            legacy.input_tokens,
+            "the two shapes of the same turn disagree about what was spent"
+        );
+        assert_eq!(recorded.output_tokens, legacy.output_tokens);
     }
 
     #[test]

@@ -49,13 +49,24 @@ pub(super) fn set_title(title: &str) -> Result<()> {
 /// way to ask what the title was and so no way to put it back itself. A terminal
 /// without the stack ignores both and keeps whatever Ducky last set — which is
 /// the same thing that happens today, so nothing is lost by asking.
-pub(super) fn push_title() {
-    let _ = write!(std::io::stdout(), "\x1b[22;2t");
+///
+/// A guard, so that the title comes back on a panic as well as on the way out:
+/// unwinding runs the destructor, and ratatui's panic hook does not know the
+/// title was ever borrowed.
+pub(super) struct TitleLease;
+
+impl TitleLease {
+    pub(super) fn new() -> Self {
+        let _ = write!(std::io::stdout(), "\x1b[22;2t");
+        Self
+    }
 }
 
-pub(super) fn pop_title() {
-    let _ = write!(std::io::stdout(), "\x1b[23;2t");
-    let _ = std::io::stdout().flush();
+impl Drop for TitleLease {
+    fn drop(&mut self) {
+        let _ = write!(std::io::stdout(), "\x1b[23;2t");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 fn write_title(out: &mut impl Write, title: &str) -> Result<()> {
