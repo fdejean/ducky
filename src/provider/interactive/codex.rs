@@ -306,6 +306,18 @@ fn thread_call(
     }
 }
 
+fn app_server_args(cwd: &Path, trusted: bool) -> Vec<String> {
+    let mut args = vec!["app-server".into()];
+    if trusted {
+        args.push("-c".into());
+        args.push(format!(
+            "projects.{}.trust_level=\"trusted\"",
+            toml::Value::String(cwd.to_string_lossy().into_owned())
+        ));
+    }
+    args
+}
+
 /// A live app-server connection: the child, its pipes, and the JSON-RPC id counter.
 struct Session {
     process: Process,
@@ -315,9 +327,9 @@ struct Session {
 }
 
 impl Session {
-    async fn spawn(command: &str) -> Result<Self> {
+    async fn spawn(command: &str, cwd: &Path, trusted: bool) -> Result<Self> {
         let mut child = Process::command(command)
-            .arg("app-server")
+            .args(app_server_args(cwd, trusted))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -397,7 +409,7 @@ pub async fn run_turn(
         bail!("{}", sandbox::explain(reason));
     }
 
-    let mut session = Session::spawn(command).await?;
+    let mut session = Session::spawn(command, request.cwd, request.trusted).await?;
 
     session
         .call(
@@ -845,6 +857,29 @@ mod tests {
         assert_eq!(params["cwd"], "/work");
         assert_eq!(params["approvalPolicy"], "untrusted");
         assert!(params.get("threadId").is_none());
+    }
+
+    #[test]
+    fn app_server_args_forward_trust_override_only_when_trusted() {
+        assert_eq!(
+            app_server_args(Path::new("/work/app"), false),
+            ["app-server"]
+        );
+        assert_eq!(
+            app_server_args(Path::new("/work/app"), true),
+            [
+                "app-server",
+                "-c",
+                "projects.\"/work/app\".trust_level=\"trusted\""
+            ]
+        );
+        let overrides = app_server_args(Path::new("/work/\"quoted\" app"), true);
+        assert_eq!(&overrides[..2], ["app-server", "-c"]);
+        let value: toml::Table = toml::from_str(&overrides[2]).unwrap();
+        assert_eq!(
+            value["projects"]["/work/\"quoted\" app"]["trust_level"].as_str(),
+            Some("trusted")
+        );
     }
 
     #[cfg(unix)]

@@ -45,6 +45,16 @@ impl Confirmations {
             "{summary}\nApply these changes to the primary checkout?"
         ))
     }
+
+    pub fn approve_trust(&self, request: &crate::trust::preflight::TrustRequest) -> Result<bool> {
+        if !self.config.require_launch_approval || self.assume_yes {
+            return Ok(true);
+        }
+        confirm(&format!(
+            "{}\nTrust this directory for this run?",
+            request.body()
+        ))
+    }
 }
 
 fn confirm(prompt: &str) -> Result<bool> {

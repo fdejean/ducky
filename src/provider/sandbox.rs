@@ -180,15 +180,19 @@ async fn probe(bwrap: &Path) -> Health {
     }
 }
 
+/// The health of Codex's sandbox in `codex_home`, without consulting or
+/// populating the process-wide cache.
+pub async fn codex_health_in(codex_home: Option<&Path>) -> Health {
+    match codex_home.and_then(bundled_bwrap) {
+        Some(bwrap) => probe(&bwrap).await,
+        None => Health::Unknown,
+    }
+}
+
 /// The health of Codex's sandbox on this machine, asked once and remembered.
 pub async fn codex_health() -> &'static Health {
     HEALTH
-        .get_or_init(|| async {
-            match codex_home().as_deref().and_then(bundled_bwrap) {
-                Some(bwrap) => probe(&bwrap).await,
-                None => Health::Unknown,
-            }
-        })
+        .get_or_init(|| async { codex_health_in(codex_home().as_deref()).await })
         .await
 }
 
@@ -249,6 +253,13 @@ mod tests {
     fn an_installation_with_no_bundled_bwrap_is_unknown_rather_than_broken() {
         let empty = tempfile::tempdir().expect("temp dir");
         assert_eq!(bundled_bwrap(empty.path()), None);
+    }
+
+    #[tokio::test]
+    async fn codex_health_in_an_empty_home_is_unknown() {
+        let empty = tempfile::tempdir().expect("temp dir");
+        assert_eq!(codex_health_in(Some(empty.path())).await, Health::Unknown);
+        assert_eq!(codex_health_in(None).await, Health::Unknown);
     }
 
     /// Pins Codex's real packaging layout: several releases can be installed at

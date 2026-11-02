@@ -151,11 +151,11 @@ sent, including the failed ones.
 
 Command: `/retry` · `ui/command.rs` (`retry`)
 
-OpenCode is selected with `/provider opencode` or an exact `/model opencode/openai/gpt-6.1-sol`. Its models include a backend prefix; availability depends on its configured authentication. Native handoff resumes that same session using standalone mode. Subscription quota remains unknown, and sharing an OpenAI account with Codex does not create a second quota pool.
+OpenCode is selected with `/use opencode` or an exact `/model opencode/openai/gpt-6.1-sol`. Its models include a backend prefix; availability depends on its configured authentication. Native handoff resumes that same session using standalone mode. Subscription quota remains unknown, and sharing an OpenAI account with Codex does not create a second quota pool.
 
 `provider/catalog.rs` · `provider/mod.rs` (`native_resume_args`) · `provider/interactive/acp.rs`
 
-Cursor CLI is selected with `/provider cursor` or `/model cursor/composer-2.5`, using the login created by `cursor-agent login`. It can ask multiple-choice questions and present a plan for review while a turn runs. These requests wait for the user; cancellation or a malformed answer never grants permission. Ducky Ask means editable Agent mode with Cursor’s permission defaults, while Cursor’s own Ask mode is read-only Q&A. Subscription quota remains unknown. ACP conversations resume in Ducky; native CLI takeover is unavailable because Cursor keeps ACP sessions in a separate store.
+Cursor CLI is selected with `/use cursor` or `/model cursor/composer-2.5`, using the login created by `cursor-agent login`. It can ask multiple-choice questions and present a plan for review while a turn runs. These requests wait for the user; cancellation or a malformed answer never grants permission. Ducky Ask means editable Agent mode with Cursor’s permission defaults, while Cursor’s own Ask mode is read-only Q&A. Subscription quota remains unknown. ACP conversations resume in Ducky; native CLI takeover is unavailable because Cursor keeps ACP sessions in a separate store.
 
 `provider/interactive/acp.rs` · `provider/interactive/cursor.rs` · `provider/catalog.rs`
 

@@ -257,8 +257,8 @@
   <div class="w">
     <div class="tag rv">type <b>/</b></div>
     <div class="keys rv">
-      <span>/provider</span><span>/model</span><span>/tier</span><span>/routing</span><span>/resume</span>
-      <span>/session</span><span>/providers</span><span>/usage</span><span>/status</span><span>/agents</span>
+      <span>/use</span><span>/model</span><span>/tier</span><span>/routing</span><span>/resume</span>
+      <span>/session</span><span>/stats</span><span>/usage</span><span>/status</span><span>/agents</span>
       <span>/config</span><span>/details</span><span>/new</span><span>/quit</span>
     </div>
   </div>
@@ -332,19 +332,19 @@
           vibe  :{q:null,v:'analysis · picked',pick:1},
           opencode:{q:null,v:'quota unknown'},
           cursor:{q:null,v:'quota unknown'} } },
-    { ask:'/provider vibe',
+    { ask:'/use vibe',
       s:{ claude:{q:88,v:'locked out by you',block:1},
           codex :{q:62,v:'locked out by you',block:1},
           vibe  :{q:null,v:'your lock always wins',pick:1},
           opencode:{q:null,v:'locked out by you',block:1},
           cursor:{q:null,v:'locked out by you',block:1} } },
-    { ask:'/provider opencode',
+    { ask:'/use opencode',
       s:{ claude:{q:88,v:'locked out by you',block:1},
           codex:{q:62,v:'locked out by you',block:1},
           vibe:{q:null,v:'locked out by you',block:1},
           opencode:{q:null,v:'your lock always wins',pick:1},
           cursor:{q:null,v:'locked out by you',block:1} } },
-    { ask:'/provider cursor',
+    { ask:'/use cursor',
       s:{ claude:{q:88,v:'locked out by you',block:1},
           codex:{q:62,v:'locked out by you',block:1},
           vibe:{q:null,v:'locked out by you',block:1},

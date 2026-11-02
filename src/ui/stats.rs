@@ -676,7 +676,9 @@ mod tests {
     fn render(statistics: DuckyStatistics, activity: Activity, section: usize) -> String {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_at(temp.path().join("test.db")).unwrap();
-        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temp.path().join("usage.db"))
+            .without_native_usage();
         let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
         app.statistics = statistics;
         app.usage_activity = activity;

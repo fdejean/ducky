@@ -811,7 +811,10 @@ impl Orchestrator {
             // from the recorded answer whether to ask it or report the refusal.
             (Some(request), None) => Err(request.into()),
             (Some(request), Some(Trust::Untrusted))
-                if request.need == preflight::TrustNeed::Refuses =>
+                if matches!(
+                    request.need,
+                    preflight::TrustNeed::Refuses | preflight::TrustNeed::Workspace
+                ) =>
             {
                 Err(request.into())
             }
@@ -1021,11 +1024,39 @@ impl Orchestrator {
         } else {
             (cwd.to_path_buf(), false)
         };
+        if self.directory_trust(cwd) == Some(Trust::Untrusted)
+            || self.directory_trust(&lead_dir) == Some(Trust::Untrusted)
+        {
+            bail!(
+                "{}",
+                preflight::request(decision.lead, cwd)
+                    .unwrap_or_else(|| preflight::workspace_request(cwd))
+                    .declined()
+            );
+        }
+        let trusted = if self.directory_trust(cwd) == Some(Trust::Trusted)
+            || self.directory_trust(&lead_dir) == Some(Trust::Trusted)
+        {
+            true
+        } else if let Some(request) = preflight::request(decision.lead, &lead_dir) {
+            let approved = self.confirm.approve_trust(&request)?;
+            if !approved
+                && matches!(
+                    request.need,
+                    preflight::TrustNeed::Refuses | preflight::TrustNeed::Workspace
+                )
+            {
+                bail!("{}", request.declined());
+            }
+            approved
+        } else {
+            false
+        };
         let lead = self
             .adapters
             .get(&decision.lead)
             .context("lead adapter missing")?
-            .run(prompt, &lead_dir, false)
+            .execute(RunRequest::new(prompt, &lead_dir).trusted(trusted), None)
             .await?;
         print_output(&lead);
         if !lead.success {
@@ -1040,7 +1071,7 @@ impl Orchestrator {
             );
         }
         let (review, _) = self
-            .review(&decision, prompt, &[], &lead_dir, false, &None)
+            .review(&decision, prompt, &[], &lead_dir, trusted, &None)
             .await;
         if let Some(output) = &review {
             if output.success {
@@ -1311,6 +1342,7 @@ mod tests {
         /// anything — and it is invisible from the outside otherwise.
         seen: Arc<Mutex<Vec<String>>>,
         seen_images: Arc<Mutex<Vec<Vec<ImageAttachment>>>>,
+        seen_trusted: Arc<Mutex<Vec<bool>>>,
         failure: Option<String>,
     }
 
@@ -1321,6 +1353,7 @@ mod tests {
                 answer: answer.to_owned(),
                 seen: Arc::new(Mutex::new(Vec::new())),
                 seen_images: Arc::new(Mutex::new(Vec::new())),
+                seen_trusted: Arc::new(Mutex::new(Vec::new())),
                 failure: None,
             })
         }
@@ -1331,12 +1364,17 @@ mod tests {
                 answer: String::new(),
                 seen: Arc::new(Mutex::new(Vec::new())),
                 seen_images: Arc::new(Mutex::new(Vec::new())),
+                seen_trusted: Arc::new(Mutex::new(Vec::new())),
                 failure: Some(reason.into()),
             })
         }
 
         fn prompts(&self) -> Vec<String> {
             self.seen.lock().unwrap().clone()
+        }
+
+        fn trusted(&self) -> Vec<bool> {
+            self.seen_trusted.lock().unwrap().clone()
         }
     }
 
@@ -1374,6 +1412,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(request.images.to_vec());
+            self.seen_trusted.lock().unwrap().push(request.trusted);
             if let Some(reason) = &self.failure {
                 bail!("{reason}");
             }
@@ -1878,5 +1917,72 @@ mod tests {
             store.recent_sessions(1).unwrap()[0].status,
             SessionStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn vouched_for_refuses_cursor_in_an_untrusted_directory() {
+        let (temp, orchestrator) = orchestrator();
+        orchestrator
+            .answer_directory_trust(temp.path(), Trust::Untrusted, false)
+            .unwrap();
+        let error = orchestrator
+            .vouched_for(ProviderId::Cursor, temp.path())
+            .expect_err("Cursor requires workspace trust and must be refused when untrusted");
+        let request = error
+            .downcast_ref::<preflight::TrustRequest>()
+            .expect("returns the TrustRequest");
+        assert_eq!(request.provider, ProviderId::Cursor);
+        assert_eq!(request.need, preflight::TrustNeed::Workspace);
+
+        orchestrator
+            .answer_directory_trust(temp.path(), Trust::Trusted, false)
+            .unwrap();
+        assert!(
+            orchestrator
+                .vouched_for(ProviderId::Cursor, temp.path())
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn scripted_run_refuses_untrusted_directory_and_forwards_trust_to_lead_and_reviewer() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_path_buf();
+        let store = Store::open_at(cwd.join("test.db")).unwrap();
+        let codex = FakeProvider::new(ProviderId::Codex, "fixed");
+        let claude = FakeProvider::new(ProviderId::Claude, "reviewed");
+        let orchestrator = Orchestrator::with_store(Config::default(), true, store)
+            .with_adapters(adapters(vec![codex.clone(), claude.clone()]));
+
+        orchestrator
+            .answer_directory_trust(&cwd, Trust::Untrusted, false)
+            .unwrap();
+        let error = orchestrator
+            .run(
+                "audit this for security vulnerabilities",
+                Some(ProviderId::Codex),
+                &cwd,
+            )
+            .await
+            .err()
+            .expect("an untrusted directory must be refused before running the provider");
+        assert!(error.to_string().contains("will not run in this directory"));
+        assert!(codex.prompts().is_empty());
+        assert!(claude.prompts().is_empty());
+
+        orchestrator
+            .answer_directory_trust(&cwd, Trust::Trusted, false)
+            .unwrap();
+        let result = orchestrator
+            .run(
+                "audit this for security vulnerabilities",
+                Some(ProviderId::Codex),
+                &cwd,
+            )
+            .await
+            .expect("trusted directory should run");
+        assert_eq!(result.lead.display_text(false), "fixed");
+        assert_eq!(codex.trusted(), vec![true]);
+        assert_eq!(claude.trusted(), vec![true]);
     }
 }

@@ -776,8 +776,21 @@ fn write_hint(
         "\x1b7\x1b[1;{}r\x1b[{};1H\x1b[0;7m\x1b[2K{}\x1b8",
         rows - 1,
         rows,
-        &hint[..hint.len().min(usize::from(columns))]
+        truncate_to_columns(hint, columns)
     )
+}
+
+fn truncate_to_columns(text: &str, columns: u16) -> &str {
+    let budget = usize::from(columns);
+    let mut used = 0;
+    for (index, ch) in text.char_indices() {
+        let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + width > budget {
+            return &text[..index];
+        }
+        used += width;
+    }
+    text
 }
 
 struct NativeTerminalGuard;
@@ -1355,5 +1368,32 @@ mod tests {
         let mut filter = ProviderOutputFilter::default();
         assert_eq!(filter.push(b"\x1b[2J\x1b[Hhello"), b"\x1b[2J\x1b[Hhello");
         assert!(filter.finish().is_empty());
+    }
+
+    #[test]
+    fn write_hint_truncates_multibyte_and_wide_utf8_characters_safely_by_display_width() {
+        let hint = "Ducky · Starting… 🦆";
+        for columns in 0..=24 {
+            let mut output = Vec::new();
+            write_hint(&mut output, (columns, 24), hint).unwrap();
+            let rendered = String::from_utf8(output).expect("hint output must remain valid UTF-8");
+            let body = rendered
+                .strip_prefix("\x1b7\x1b[1;23r\x1b[24;1H\x1b[0;7m\x1b[2K")
+                .and_then(|rest| rest.strip_suffix("\x1b8"))
+                .expect("hint control sequences");
+            let width: usize = body
+                .chars()
+                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                .sum();
+            assert!(
+                width <= usize::from(columns),
+                "display width {width} exceeded {columns} columns for {body:?}"
+            );
+        }
+        assert_eq!(truncate_to_columns("·…🦆", 0), "");
+        assert_eq!(truncate_to_columns("·…🦆", 1), "·");
+        assert_eq!(truncate_to_columns("·…🦆", 2), "·…");
+        assert_eq!(truncate_to_columns("·…🦆", 3), "·…");
+        assert_eq!(truncate_to_columns("·…🦆", 4), "·…🦆");
     }
 }

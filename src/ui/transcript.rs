@@ -889,7 +889,9 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Orchestrator) {
         let temp = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open_at(temp.path().join("test.db")).unwrap();
-        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temp.path().join("usage.db"))
+            .without_native_usage();
         (temp, orchestrator)
     }
 
@@ -1609,7 +1611,9 @@ mod tests {
     fn drawing_records_the_height_a_page_key_needs() {
         let temp = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open_at(temp.path().join("t.db")).unwrap();
-        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temp.path().join("usage.db"))
+            .without_native_usage();
         let app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
         assert_eq!(app.half_page(), 1, "never zero, however short the terminal");
 

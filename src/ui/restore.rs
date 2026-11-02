@@ -237,6 +237,7 @@ impl<'a> App<'a> {
         self.queued.clear();
         self.files.clear();
         self.pastes.clear();
+        self.image_pastes.clear();
         self.checkpoint = None;
         self.changed = None;
         self.focused = None;
@@ -351,6 +352,7 @@ impl<'a> App<'a> {
         self.queued.clear();
         self.files.clear();
         self.pastes.clear();
+        self.image_pastes.clear();
         self.checkpoint = None;
         self.changed = None;
         self.focused = None;

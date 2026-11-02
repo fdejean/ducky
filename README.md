@@ -170,12 +170,22 @@ Ctrl+D              Exit
 /routing reset      Restore the configured policy
 /agents auto|off    Control adaptive reviewer sub-agents
 /agents             Open the panel on agent activity
+/review [mode]      Have a second provider check this work
 /trust              Answer, or revise, whether you trust this directory
 /resume [provider]  Restore a stored chat from any provider
 /session [provider] Resume a Ducky chat in its provider CLI
+/rewind             Take back what a turn did to your files, or put it back
+/fork               Branch a new conversation from before a message
+/rename <name>      Name this conversation something you'll recognise
+/retry [provider]   Send the last prompt again, here or elsewhere
+/stash              Park the draft; Ctrl+Q brings it back
 /copy               Copy the transcript to the clipboard
+/export [path]      Write the conversation to a file
 /diff               Review what this conversation changed
 /details            Expand thinking, sub-agents, protocol, or long code
+/theme [dark|light] Switch between the dark and light appearance
+/timestamps         Show when each message happened
+/animations         Toggle startup, surface, and spinner animations
 /new                Clear the conversation
 /quit               Exit
 ```
@@ -267,9 +277,9 @@ Availability depends on the installed CLI, subscription, region, and rollout. Di
 
 Older Ducky configs gain the OpenCode default automatically; an explicit disabled or customized OpenCode entry is preserved.
 
-OpenCode 2.x is supported (verified with [2.0.26](https://github.com/anomalyco/opencode/tree/v2.0.26/packages/cli/src/acp)). `/provider opencode` locks it, and `/model opencode/openai/gpt-6.1-sol` selects an exact provider-qualified model. Authenticate through OpenCode itself; Ducky reuses that account and does not import credentials. These suggestions do not prove account access. OpenCode can use the same OpenAI account as Codex, so the two CLIs are not necessarily separate quota pools. OpenCode’s existing native saved tool permissions still apply in Ask mode. Ducky never chooses OpenCode’s permanent “Always allow” response; its approval dialog offers allow once or reject.
+OpenCode 2.x is supported (verified with [2.0.26](https://github.com/anomalyco/opencode/tree/v2.0.26/packages/cli/src/acp)). `/use opencode` locks it, and `/model opencode/openai/gpt-6.1-sol` selects an exact provider-qualified model. Authenticate through OpenCode itself; Ducky reuses that account and does not import credentials. These suggestions do not prove account access. OpenCode can use the same OpenAI account as Codex, so the two CLIs are not necessarily separate quota pools. OpenCode’s existing native saved tool permissions still apply in Ask mode. Ducky never chooses OpenCode’s permanent “Always allow” response; its approval dialog offers allow once or reject.
 
-Cursor CLI is supported through [ACP](https://prod.cursor.com/docs/cli/acp) (verified with `2026.10.01-e373342`). Authenticate using `cursor-agent login`, then select `/provider cursor` or `/model cursor/composer-2.5`. Ducky uses that existing login; it does not start a browser login flow during a turn. Cursor models are suggestions, checked against the installed CLI, and account access can vary. Cursor ACP chats resume inside Ducky. Native CLI takeover is unavailable because Cursor stores ACP and native chats separately; Ducky reports that limitation rather than opening an unrelated chat. Cursor’s native `ask` mode is read-only Q&A; Ducky’s Ask approval setting uses Cursor’s editable Agent mode with its ordinary permission prompts. Ducky never selects Cursor’s permanent “Allow always” response.
+Cursor CLI is supported through [ACP](https://prod.cursor.com/docs/cli/acp) (verified with `2026.10.01-e373342`). Authenticate using `cursor-agent login`, then select `/use cursor` or `/model cursor/composer-2.5`. Ducky uses that existing login; it does not start a browser login flow during a turn. Cursor models are suggestions, checked against the installed CLI, and account access can vary. Cursor ACP chats resume inside Ducky. Native CLI takeover is unavailable because Cursor stores ACP and native chats separately; Ducky reports that limitation rather than opening an unrelated chat. Cursor’s native `ask` mode is read-only Q&A; Ducky’s Ask approval setting uses Cursor’s editable Agent mode with its ordinary permission prompts. Ducky never selects Cursor’s permanent “Allow always” response.
 
 These defaults were checked on October 9, 2026 against the [official Codex model recommendations](https://learn.chatgpt.com/docs/models) and the installed CLI's model list. Claude's `opus`, `sonnet`, and `haiku` aliases follow the [current Claude Code versions](https://code.claude.com/docs/en/model-config). Vibe uses configured aliases (`mistral-medium-3.5` and `devstral-small`), rather than substituting [Mistral API model IDs](https://docs.mistral.ai/vibe/code/cli/configuration).
 
@@ -277,7 +287,7 @@ These defaults were checked on October 9, 2026 against the [official Codex model
 
 Automatic provider choice is governed by a policy you define, so Ducky can spend
 the subscription you want it to spend. The policy applies only when routing is
-automatic: a `/provider` or `/model` lock always wins.
+automatic: a `/use` or `/model` lock always wins.
 
 ```toml
 [routing.provider_policy]
@@ -440,7 +450,7 @@ and authenticate the provider CLIs you intend to use. Packaging creates
 [MIT licensed](LICENSE), with upstream theme attribution in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-The supported provider config keys are `claude`, `codex`, and `mistral`. Remove retired provider sections from existing config files; unknown provider keys are rejected. Use `/tier fast` to choose speed, rather than adding `fast` to a provider’s task strengths.
+The supported provider config keys are `claude`, `codex`, `mistral`, `opencode`, and `cursor`. Remove retired provider sections from existing config files; unknown provider keys are rejected. Use `/tier fast` to choose speed, rather than adding `fast` to a provider’s task strengths.
 
 `ducky providers doctor` checks every configured CLI version against Ducky's
 supported minimum and consults its public release registry for an available newer

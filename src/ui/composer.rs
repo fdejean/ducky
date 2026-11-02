@@ -200,6 +200,20 @@ pub(super) fn cursor_position(value: &str, cursor: usize, columns: u16) -> (usiz
     (row, 0)
 }
 
+/// Terminal display width of the first `cursor_column` characters of `cursor_row`.
+pub(super) fn visual_cursor_column(
+    rows: &[(usize, String)],
+    cursor_row: usize,
+    cursor_column: usize,
+) -> u16 {
+    rows.get(cursor_row).map_or(cursor_column, |(_, row)| {
+        row.chars()
+            .take(cursor_column)
+            .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+            .sum()
+    }) as u16
+}
+
 /// The logical line around the cursor: the span between the newlines either side
 /// of it, or the ends of the input.
 ///
@@ -1434,7 +1448,7 @@ impl<'a> App<'a> {
         if self.composer_focus == ComposerFocus::Input
             && self.transcript_selection.borrow().is_none()
         {
-            let column = cursor_column as u16;
+            let column = visual_cursor_column(&rows, cursor_row, cursor_column);
             let row = (cursor_row - first) as u16;
             frame.set_cursor_position((
                 (input.x + 2 + column).min(input.right().saturating_sub(2)),
@@ -1537,7 +1551,9 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Orchestrator) {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_at(temp.path().join("test.db")).unwrap();
-        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temp.path().join("usage.db"))
+            .without_native_usage();
         (temp, orchestrator)
     }
 
@@ -2366,6 +2382,30 @@ mod tests {
         assert_eq!(cursor_position("a\nb", 3, 40), (1, 1));
         // At the end of a line, not the start of the next.
         assert_eq!(cursor_position("a\nb", 1, 40), (0, 1));
+    }
+
+    #[test]
+    fn the_caret_advances_by_display_width_over_wide_characters() {
+        let rows = wrap_rows("a🦆b", 40);
+        assert_eq!(visual_cursor_column(&rows, 0, 0), 0);
+        assert_eq!(visual_cursor_column(&rows, 0, 1), 1);
+        assert_eq!(visual_cursor_column(&rows, 0, 2), 3);
+        assert_eq!(visual_cursor_column(&rows, 0, 3), 4);
+
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+
+        app.input = "a🦆b".into();
+        app.cursor = 2;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(terminal.backend().cursor_position().x, 5);
+
+        app.input = "資料".into();
+        app.cursor = 2;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(terminal.backend().cursor_position().x, 6);
     }
 
     #[test]

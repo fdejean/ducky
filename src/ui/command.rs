@@ -313,7 +313,10 @@ impl<'a> App<'a> {
                 self.workspace_ready = false;
                 self.queued.clear();
                 self.files.clear();
-                self.pastes.clear();
+                if self.input.is_empty() {
+                    self.pastes.clear();
+                    self.image_pastes.clear();
+                }
                 self.checkpoint = None;
                 self.changed = None;
                 self.focused = None;
@@ -476,7 +479,10 @@ impl<'a> App<'a> {
                 Some(Ok(provider)) => self.open_resume_picker(Some(provider)),
                 Some(Err(_)) => self.status_card(
                     "Restore a chat",
-                    "Choose claude, codex, or mistral, or run /resume for every provider.",
+                    format!(
+                        "{} Or run /resume for every provider.",
+                        choose_one_of("", ProviderId::ALL)
+                    ),
                 ),
                 None => self.open_resume_picker(None),
             },
@@ -897,6 +903,7 @@ impl<'a> App<'a> {
         self.queued.clear();
         self.files.clear();
         self.pastes.clear();
+        self.image_pastes.clear();
         self.checkpoint = None;
         self.changed = None;
         self.prepared_session = None;
@@ -1258,8 +1265,10 @@ impl<'a> App<'a> {
                         | "/model"
                         | "/tier"
                         | "/agents"
+                        | "/review"
                         | "/usage"
                         | "/session"
+                        | "/resume"
                         | "/details"
                         | "/theme"
                         | "/retry"
@@ -1591,7 +1600,10 @@ fn transcript_to_string(text: &Text<'static>) -> String {
 /// Built from the enum rather than written out, so a new provider or tier cannot
 /// leave a stale hint behind in a help message. `extra` is a non-enum choice the
 /// command also accepts, such as `auto`; pass `""` for none.
-fn choose_one_of<T: std::fmt::Display, const N: usize>(extra: &str, options: [T; N]) -> String {
+pub(super) fn choose_one_of<T: std::fmt::Display, const N: usize>(
+    extra: &str,
+    options: [T; N],
+) -> String {
     let mut words: Vec<String> = Vec::with_capacity(N + 1);
     if !extra.is_empty() {
         words.push(extra.to_owned());
@@ -1612,7 +1624,9 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Orchestrator) {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_at(temp.path().join("test.db")).unwrap();
-        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temp.path().join("usage.db"))
+            .without_native_usage();
         (temp, orchestrator)
     }
 
@@ -1654,6 +1668,52 @@ mod tests {
             "/details protocol|",
             "including the halves of /details, which now takes one"
         );
+        assert_eq!(complete("/res"), "/resume |");
+        assert_eq!(complete("/rev"), "/review |");
+    }
+
+    #[tokio::test]
+    async fn resume_with_an_unknown_provider_names_every_provider() {
+        let (_temp, orchestrator) = fixture();
+        let mut app = App::new(&orchestrator, std::path::PathBuf::from("/work"));
+        let mut screen = super::screen::TestScreen::new(80, 24);
+
+        app.command("/resume invalid", &mut screen).await;
+
+        let Some(Entry::Status(card)) = app.entries.last() else {
+            panic!("expected status card");
+        };
+        for provider in ProviderId::ALL {
+            assert!(
+                card.contains(&provider.to_string()),
+                "missing {provider} in {card:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_keeps_pastes_for_an_active_draft_and_clears_them_when_empty() {
+        let (_temp, orchestrator) = fixture();
+        let work = tempfile::tempdir().unwrap();
+        let mut app = App::new(&orchestrator, work.path().to_path_buf());
+        let mut screen = super::screen::TestScreen::new(80, 24);
+
+        let body = (0..20)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.paste(body.clone());
+        app.command("/new", &mut screen).await;
+        assert_eq!(
+            app.expand_pastes(&app.input),
+            body,
+            "a draft still in the composer keeps its paste chip across a queued /new"
+        );
+
+        app.reset_draft();
+        app.command("/new", &mut screen).await;
+        assert!(app.pastes.is_empty());
+        assert!(app.image_pastes.is_empty());
     }
 
     /// `/copy` with a message marked copies that message. The clipboard itself

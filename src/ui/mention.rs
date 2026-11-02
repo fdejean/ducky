@@ -317,7 +317,9 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, Orchestrator) {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_at(temp.path().join("test.db")).unwrap();
-        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store);
+        let orchestrator = Orchestrator::with_store(crate::Config::default(), true, store)
+            .with_usage_database(temp.path().join("usage.db"))
+            .without_native_usage();
         (temp, orchestrator)
     }
 

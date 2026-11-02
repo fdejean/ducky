@@ -2,7 +2,10 @@
 //! before a request is spent finding out the hard way.
 
 use crate::provider::ProviderId;
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 /// What a provider does in a directory the user has not vouched for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +184,14 @@ fn read_git_reference(path: &Path) -> Option<String> {
 /// Read only to avoid asking a question Vibe has already asked and had answered.
 /// Ducky never writes this file: Vibe's trust is Vibe's to keep.
 fn vibe_trusts(cwd: &Path) -> bool {
-    let Some(path) = dirs::home_dir().map(|home| home.join(".vibe/trusted_folders.toml")) else {
+    let vibe_home = std::env::var_os("VIBE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".vibe")));
+    vibe_trusts_in(cwd, vibe_home.as_deref())
+}
+
+fn vibe_trusts_in(cwd: &Path, vibe_home: Option<&Path>) -> bool {
+    let Some(path) = vibe_home.map(|home| home.join("trusted_folders.toml")) else {
         return false;
     };
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -199,7 +209,7 @@ fn vibe_trusts(cwd: &Path) -> bool {
 #[derive(serde::Deserialize)]
 struct VibeTrustedFolders {
     #[serde(default)]
-    trusted: Vec<std::path::PathBuf>,
+    trusted: Vec<PathBuf>,
 }
 
 #[cfg(test)]
@@ -315,5 +325,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(trust_need(ProviderId::Claude, dir.path()), None);
         assert_eq!(request(ProviderId::Claude, dir.path()), None);
+    }
+
+    #[test]
+    fn vibe_trusts_in_reads_trusted_folders_from_isolated_vibe_home() {
+        let vibe_home = tempfile::tempdir().unwrap();
+        let trusted_root = tempfile::tempdir().unwrap();
+        let nested = trusted_root.path().join("src/module");
+        let untrusted = tempfile::tempdir().unwrap();
+
+        assert!(!vibe_trusts_in(trusted_root.path(), None));
+        assert!(!vibe_trusts_in(trusted_root.path(), Some(vibe_home.path())));
+
+        let config = format!(
+            "trusted = [{}]\n",
+            toml::Value::String(trusted_root.path().to_string_lossy().into_owned())
+        );
+        fs::write(vibe_home.path().join("trusted_folders.toml"), config).unwrap();
+
+        assert!(vibe_trusts_in(trusted_root.path(), Some(vibe_home.path())));
+        assert!(vibe_trusts_in(&nested, Some(vibe_home.path())));
+        assert!(!vibe_trusts_in(untrusted.path(), Some(vibe_home.path())));
     }
 }

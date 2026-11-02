@@ -233,14 +233,14 @@ averaging them.
 | Subscription quota | Native account windows | Native account windows | Unknown; session context is separate | Unknown | Unknown |
 | Todo state | Not transcoded | Not transcoded | Not transcoded | Not transcoded | Not transcoded |
 
-OpenCode is selected with `/provider opencode`. Exact models retain their backend prefix:
+OpenCode is selected with `/use opencode`. Exact models retain their backend prefix:
 `/model opencode/openai/gpt-6.1-sol`. Ducky reuses the installed CLI's authentication;
 a suggested model is not proof that the account can use it. OpenCode and Codex can share
 an OpenAI account, so they must not be treated as independent subscription quota pools. OpenCode’s existing native saved tool permissions still apply in Ask mode. Ducky never chooses OpenCode’s permanent “Always allow” response; its approval dialog offers allow once or reject.
 OpenCode native chats can be restored from its local SQLite store, and terminal handoff
 resumes the same session with `opencode --standalone --session ID`.
 
-Cursor is selected with `/provider cursor` or `/model cursor/composer-2.5`. Run
+Cursor is selected with `/use cursor` or `/model cursor/composer-2.5`. Run
 `cursor-agent login` before starting Ducky. Its ACP question and plan-review extensions
 wait for your answer; an unanswered request is declined. Ducky Ask uses editable Agent
 mode, rather than Cursor’s read-only native Ask mode. Existing native permissions apply,

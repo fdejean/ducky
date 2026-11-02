@@ -1118,7 +1118,7 @@ impl<'a> App<'a> {
             let requested = match parts.next().map(str::parse::<ProviderId>) {
                 Some(Err(_)) => {
                     self.reset_draft();
-                    self.status_card("Native session", "Choose claude, codex, or mistral.");
+                    self.status_card("Native session", choose_one_of("", ProviderId::ALL));
                     return None;
                 }
                 Some(Ok(provider)) => Some(provider),

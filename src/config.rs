@@ -186,6 +186,21 @@ impl Config {
                 "removing the obsolete Mistral `fast` strength; choose speed with the Fast tier",
             );
         }
+        if let Some(review_args) = value
+            .get_mut("providers")
+            .and_then(|providers| providers.get_mut("codex"))
+            .and_then(|provider| provider.get_mut("review_args"))
+            .and_then(toml::Value::as_array_mut)
+            && review_args
+                .iter()
+                .map(toml::Value::as_str)
+                .eq([Some("review"), Some("--uncommitted")])
+        {
+            review_args.clear();
+            notices.push(
+                "removing the obsolete Codex `review --uncommitted` review_args; reviews now use the standard JSON exec stream",
+            );
+        }
         let mut config: Self = value.try_into()?;
         // Older saved configurations name every provider explicitly. Introduce
         // the new CLI without replacing a user's disabled or customized entry.
@@ -269,7 +284,7 @@ fn default_providers() -> BTreeMap<ProviderId, ProviderConfig> {
                     "workspace-write".into(),
                     "{prompt}".into(),
                 ],
-                review_args: vec!["review".into(), "--uncommitted".into()],
+                review_args: vec![],
                 strengths: vec!["implementation".into(), "debugging".into(), "review".into()],
                 daily_request_limit: None,
             },
@@ -404,6 +419,36 @@ mod tests {
             Config::parse_saved("[providers.mistral]\ncommand = 'vibe'\nstrengths = ['fats']")
                 .unwrap();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn codex_default_and_saved_legacy_review_args_use_standard_json_exec_stream() {
+        assert!(
+            default_providers()[&ProviderId::Codex]
+                .review_args
+                .is_empty()
+        );
+
+        let (config, notices) = Config::parse_saved(
+            "[providers.codex]\ncommand = 'codex'\nreview_args = ['review', '--uncommitted']\n",
+        )
+        .unwrap();
+        assert!(config.providers[&ProviderId::Codex].review_args.is_empty());
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("obsolete Codex `review --uncommitted` review_args"))
+        );
+
+        let (custom, notices) = Config::parse_saved(
+            "[providers.codex]\ncommand = 'codex'\nreview_args = ['exec', '--json', '{prompt}']\n",
+        )
+        .unwrap();
+        assert_eq!(
+            custom.providers[&ProviderId::Codex].review_args,
+            ["exec", "--json", "{prompt}"]
+        );
+        assert!(notices.is_empty());
     }
 
     /// `General`'s strength word is `analysis`, not `general` — the one task

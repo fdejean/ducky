@@ -92,7 +92,11 @@ async fn main() -> Result<()> {
     let orchestrator = || Orchestrator::new(Config::load()?, yes);
     match command {
         Some(Commands::Config { init }) => {
-            let path = Config::init()?;
+            let path = if init {
+                Config::init()?
+            } else {
+                Config::path()?
+            };
             println!(
                 "{}{}",
                 if init { "Initialized " } else { "Config: " },
