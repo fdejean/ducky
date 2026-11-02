@@ -86,8 +86,10 @@ pub(crate) fn normalized_output(
     };
     let mut normalized = Vec::new();
     for event in events {
-        if let AgentEvent::Json(value) = event {
-            transcoder.line(&value.to_string(), &mut normalized);
+        match event {
+            AgentEvent::Json(value) => transcoder.line(&value.to_string(), &mut normalized),
+            AgentEvent::Text(text) => transcoder.line(text, &mut normalized),
+            AgentEvent::Stderr(_) => {}
         }
     }
     normalized

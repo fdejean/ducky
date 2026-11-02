@@ -389,7 +389,7 @@ impl crate::provider::AgentAdapter for ScriptedProvider {
             id: self.id,
             enabled: true,
             installed: true,
-            version: Some("1.0.0".into()),
+            version: Some(crate::provider::doctor::minimum_version(self.id).to_string()),
             quota: crate::provider::QuotaKnowledge::Unknown,
             cooldown_until: None,
             last_error: None,

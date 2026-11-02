@@ -9,7 +9,11 @@ use std::collections::HashSet;
 
 impl AgentOutput {
     pub fn display_text(&self, details: bool) -> String {
-        if matches!(self.provider, ProviderId::OpenCode | ProviderId::Cursor) && !details {
+        if matches!(
+            self.provider,
+            ProviderId::Mistral | ProviderId::OpenCode | ProviderId::Cursor
+        ) && !details
+        {
             let mut run = crate::agent::tree::AgentRun::new(
                 crate::agent::tree::RunRole::Primary,
                 self.provider,

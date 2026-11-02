@@ -235,6 +235,9 @@ impl Session {
                 if let Some(model) = request.model {
                     process.env("VIBE_ACTIVE_MODEL", model);
                 }
+                if request.trusted {
+                    process.arg("--trust");
+                }
             }
             ProviderId::OpenCode => {
                 process.arg("acp");
@@ -548,6 +551,14 @@ pub async fn run_turn(
         // These local request records deliberately contain no prompt text.
         if request.resume.is_some() {
             usage_prelude.push(json!({"jsonrpc":"2.0", "method":"session/load", "params":{"sessionId":session_id}}));
+            if session
+                .startup_usage
+                .as_ref()
+                .and_then(|value| value.pointer("/params/update/_meta"))
+                .is_none()
+            {
+                session.startup_usage = persisted_vibe_baseline(&session_id);
+            }
         }
         if let Some(baseline) = session.startup_usage.take() {
             usage_prelude.push(baseline);
@@ -637,6 +648,73 @@ async fn select_config(
         "{provider} did not confirm the requested {id} “{value}”; this turn was not sent."
     );
     Ok(())
+}
+
+/// Vibe < 2.26 omits `_meta` token counters on its `usage_update` notifications
+/// while still reporting cumulative session totals in `result.usage`. When a
+/// session is resumed, read its persisted `meta.json` baseline so the resumed
+/// turn's final counters subtract prior spend instead of dropping or doubling it.
+fn persisted_vibe_baseline(session_id: &str) -> Option<Value> {
+    let vibe_home = std::env::var_os("VIBE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".vibe")))?;
+    persisted_vibe_baseline_in(session_id, &vibe_home.join("logs/session"))
+}
+
+fn persisted_vibe_baseline_in(session_id: &str, save_dir: &std::path::Path) -> Option<Value> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let short = &session_id[..session_id.len().min(8)];
+    let candidates = std::iter::once(save_dir.join("unified").join(session_id)).chain(
+        std::fs::read_dir(save_dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(short))
+            }),
+    );
+    for directory in candidates {
+        let Ok(raw) = std::fs::read_to_string(directory.join("meta.json")) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if meta.get("session_id").and_then(Value::as_str) != Some(session_id) {
+            continue;
+        }
+        let stats = meta.get("stats")?;
+        let prompt = stats.get("session_prompt_tokens")?.as_u64()?;
+        let completion = stats.get("session_completion_tokens")?.as_u64()?;
+        let cached = stats
+            .get("session_cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "_meta": {
+                        "promptTokens": prompt,
+                        "completionTokens": completion,
+                        "cachedTokens": cached,
+                    }
+                }
+            }
+        }));
+    }
+    None
 }
 
 /// The turn itself: narration out, permission requests in, until `session/prompt`
@@ -1073,5 +1151,37 @@ mod tests {
     #[test]
     fn nothing_to_reject_with_is_answered_by_cancelling() {
         assert_eq!(reject(&[]), None);
+    }
+
+    #[test]
+    fn persisted_vibe_baseline_reads_matching_session_counters_from_meta() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("session_20261102_17ce3c47");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(
+            session.join("meta.json"),
+            json!({
+                "session_id": "17ce3c47-3f0a-a475-496e-8ea063db493f",
+                "stats": {
+                    "session_prompt_tokens": 4998,
+                    "session_completion_tokens": 50,
+                    "session_cached_tokens": 120,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let baseline =
+            persisted_vibe_baseline_in("17ce3c47-3f0a-a475-496e-8ea063db493f", temp.path())
+                .unwrap();
+        assert_eq!(
+            baseline["params"]["update"]["_meta"],
+            json!({
+                "promptTokens": 4998,
+                "completionTokens": 50,
+                "cachedTokens": 120,
+            })
+        );
+        assert!(persisted_vibe_baseline_in("../escape", temp.path()).is_none());
     }
 }

@@ -113,9 +113,14 @@ pub struct ProviderStatus {
     pub last_error: Option<String>,
 }
 impl ProviderStatus {
+    pub fn supported(&self) -> bool {
+        doctor::version_supported(self.id, self.version.as_deref())
+    }
+
     pub fn available(&self) -> bool {
         self.enabled
             && self.installed
+            && self.supported()
             && self.cooldown_until.is_none_or(|until| until <= Utc::now())
     }
 }

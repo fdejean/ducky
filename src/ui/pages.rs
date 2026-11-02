@@ -367,6 +367,7 @@ impl<'a> App<'a> {
             Some(status) if status.available() => (theme().success, "available"),
             Some(status) if !status.installed => (theme().error, "not installed"),
             Some(status) if !status.enabled => (theme().text_subtle, "disabled"),
+            Some(status) if !status.supported() => (theme().error, "unsupported"),
             Some(_) => (theme().warning, "cooling down"),
         };
         let observed = self

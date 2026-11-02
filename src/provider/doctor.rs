@@ -231,7 +231,7 @@ fn result(
 }
 
 /// Minimum releases that support Ducky's non-interactive stream invocation.
-fn minimum_version(provider: ProviderId) -> Version {
+pub(crate) fn minimum_version(provider: ProviderId) -> Version {
     match provider {
         ProviderId::Claude => Version::new(1, 0, 0),
         ProviderId::Codex => Version::new(0, 1, 0),
@@ -239,6 +239,12 @@ fn minimum_version(provider: ProviderId) -> Version {
         ProviderId::OpenCode => Version::new(2, 0, 0),
         ProviderId::Cursor => Version::new(2026, 10, 1),
     }
+}
+
+pub(crate) fn version_supported(provider: ProviderId, version: Option<&str>) -> bool {
+    version
+        .and_then(Version::parse)
+        .is_none_or(|installed| installed >= minimum_version(provider))
 }
 
 pub struct RegistryLookup {

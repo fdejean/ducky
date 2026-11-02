@@ -41,6 +41,28 @@ impl Transcoder for Vibe {
             return;
         };
         let root = AgentPath::root();
+        if let Some(session_id) = value
+            .get("sessionId")
+            .or_else(|| value.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            out.push(RunEvent::Started {
+                session_id: Some(session_id.to_owned()),
+                model: None,
+            });
+        }
+        if value.get("type").and_then(Value::as_str) == Some("reasoning") {
+            if let Some(text) = value.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                out.push(RunEvent::Reasoning {
+                    path: root,
+                    chunk: text.to_owned(),
+                });
+            }
+            return;
+        }
         match value.get("role").and_then(Value::as_str) {
             Some("assistant") => {
                 if let Some(text) = value.get("reasoning_content").and_then(Value::as_str)
@@ -51,12 +73,12 @@ impl Transcoder for Vibe {
                         chunk: text.to_owned(),
                     });
                 }
-                if let Some(text) = value.get("content").and_then(Value::as_str)
+                if let Some(text) = content_text(value.get("content"))
                     && !text.is_empty()
                 {
                     out.push(RunEvent::Text {
                         path: root.clone(),
-                        chunk: text.to_owned(),
+                        chunk: text,
                     });
                 }
                 for call in value
@@ -95,6 +117,20 @@ impl Transcoder for Vibe {
             _ => out.push(RunEvent::Note(line.to_owned())),
         }
     }
+}
+
+fn content_text(content: Option<&Value>) -> Option<String> {
+    let content = content?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    let parts = content
+        .as_array()?
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(""))
 }
 
 /// Vibe passes tool arguments as a JSON string, so the subject has to be pulled
@@ -169,5 +205,30 @@ mod tests {
         assert!(events.iter().any(
             |event| matches!(event, RunEvent::Text { chunk, .. } if chunk == "just a sentence")
         ));
+    }
+
+    #[test]
+    fn unified_streaming_records_extract_only_assistant_text_blocks_and_reasoning() {
+        let stream = [
+            r#"{"sessionId":"vibe-unified","type":"message","role":"user","content":[{"type":"text","text":"User prompt must not echo"}]}"#,
+            r#"{"sessionId":"vibe-unified","type":"reasoning","text":"Private reasoning"}"#,
+            r#"{"sessionId":"vibe-unified","type":"message","role":"assistant","content":[{"type":"text","text":"QUACK"}]}"#,
+        ]
+        .join("\n");
+        let events = transcode_all(ProviderId::Mistral, &stream);
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::Text { chunk, .. } => Some(chunk.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "QUACK");
+        assert!(events.iter().any(|event| {
+            matches!(event, RunEvent::Reasoning { chunk, .. } if chunk == "Private reasoning")
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(event, RunEvent::Started { session_id: Some(id), .. } if id == "vibe-unified")
+        }));
     }
 }
